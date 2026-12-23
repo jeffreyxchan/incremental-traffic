@@ -4,14 +4,15 @@
 
 ---
 
-## Architecture Summary (Phase 1)
+## Architecture Summary
 
 | Module | Responsibility |
 | --- | --- |
-| `src/road_graph.rs` | Directional road network (`RoadGraph`), `IntersectionNode` (Yield, 4-Way Stop, Traffic Light, Roundabout), `RoadEdge`, `Lane`, and arc-length parameterized `Spline1D` curves. |
-| `src/vehicle.rs` | 1D lane-bound `Vehicle` state, zero-dependency `DeterministicRng`, and `TrafficSimulation` running a 60 Hz fixed-timestep Intelligent Driver Model (IDM-lite) car-following & intersection negotiation loop (no 2D rigid-body physics). |
-| `src/renderer.rs` | Hardware **GPU instanced renderer** built on Macroquad's underlying `miniquad::RenderingBackend` (`VertexStep::PerInstance`). Renders the grid, roads/markings, and all active vehicles in **<= 3 world draw calls**. |
-| `src/main.rs` | Primary game loop, camera pan/zoom controller, interactive intersection rule cycling, HUD telemetry, and 4x4 grid + 100-vehicle test scenario. |
+| `src/road_graph.rs` | Directional road network (`RoadGraph`), `IntersectionNode` (Yield, 4-Way Stop, Traffic Light, Roundabout), `RoadEdge`, `Lane`, arc-length parameterized `Spline1D` curves, and reverse-BFS shortest-path fields. |
+| `src/logistics.rs` | Supply-chain facilities (`LogisticsWorld`, `LogisticsFacility`, `BaySlot`, `CommodityKind::Circle`): **Circle Farm** (Source producing circles into inventory) and **Circle Market** (Destination demanding circles), each with truck loading/unloading bays. |
+| `src/vehicle.rs` | 1D lane-bound `Vehicle` state, zero-dependency `DeterministicRng`, and `TrafficSimulation` running a 60 Hz IDM-lite car-following loop plus delivery truck round trips (load to max or 10s source timeout; immediate exit after unloading or 10s empty wait at destination). |
+| `src/renderer.rs` | Hardware **GPU instanced renderer** built on Macroquad's underlying `miniquad::RenderingBackend` (`VertexStep::PerInstance`). Renders the grid, facilities, bays, roads/markings, live circle inventory/cargo, and all active vehicles in **<= 3 world draw calls**. |
+| `src/main.rs` | Primary game loop, camera pan/zoom controller, interactive intersection rule cycling, traffic + supply-chain HUD overlays, and 4x4 grid + 100-vehicle (12 delivery trucks + 88 ambient vehicles) simulation. |
 
 ---
 

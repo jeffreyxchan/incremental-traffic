@@ -1,20 +1,24 @@
-//! Incremental Traffic — Phase 1 Foundation
+//! Incremental Traffic — Phase 2 Logistics & 1D Traffic Simulation
 //!
 //! Lightweight 2D top-down traffic and logistics simulation built with Rust,
 //! Macroquad, and WebAssembly:
 //! - Deterministic 1D lane-bound simulation (zero 2D rigid-body physics)
 //! - Intelligent Driver Model (IDM-lite) car-following & intersection rules
+//! - Source (Circle Farm) & Destination (Circle Market) with truck bays,
+//!   inventory production, round-trip routing, and 10-second bay timeout rules
 //! - True GPU instanced rendering (<= 3 world draw calls per frame)
 
+mod logistics;
 mod renderer;
 mod road_graph;
 mod vehicle;
 
 use macroquad::prelude::*;
 
+use logistics::{FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS};
 use renderer::InstancedWorldRenderer;
 use road_graph::{NodeId, RoadGraph};
-use vehicle::TrafficSimulation;
+use vehicle::{TrafficSimulation, TRUCK_MAX_LOAD};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
 const FIXED_DT: f32 = 1.0 / 60.0;
@@ -23,7 +27,8 @@ const GRID_COLS: usize = 4;
 const GRID_ROWS: usize = 4;
 const BLOCK_SPACING_METERS: f32 = 95.0;
 const LANES_PER_DIRECTION: usize = 2;
-const INITIAL_VEHICLE_COUNT: usize = 100;
+const DELIVERY_TRUCK_COUNT: usize = 12;
+const AMBIENT_VEHICLE_COUNT: usize = 88;
 const SIMULATION_SEED: u64 = 0x5452_4146_4649_4331;
 
 /// Deep slate-navy backdrop color.
@@ -31,7 +36,7 @@ const BG_COLOR: Color = Color::new(0.068, 0.088, 0.122, 1.0);
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "Incremental Traffic — Phase 1".to_owned(),
+        window_title: "Incremental Traffic — Circle Logistics".to_owned(),
         window_width: 1280,
         window_height: 800,
         high_dpi: true,
@@ -130,7 +135,6 @@ impl CameraRig {
         // 3. Mouse wheel zoom anchored around the cursor's world coordinate.
         let (_, wheel_y) = mouse_wheel();
         if wheel_y.abs() > 0.001 {
-            // Normalize both desktop notch values (~1.0) and browser pixel wheel deltas.
             let step = wheel_y.signum() * wheel_y.abs().min(3.0);
             zoom_factor *= 1.12f32.powf(step);
         }
@@ -187,9 +191,61 @@ impl CameraRig {
     }
 }
 
-/// Draws a compact, readable telemetry & controls overlay in screen space.
+/// Draws crisp screen-space facility badges anchored cleanly beside the Farm & Market pads.
+fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
+    for facility in &logistics.facilities {
+        let anchor_offset = match facility.kind {
+            FacilityKind::Source => Vec2::new(0.0, facility.block_size * 0.5 - 3.5),
+            FacilityKind::Destination => Vec2::new(0.0, -facility.block_size * 0.5 + 3.5),
+        };
+        let screen_pos = camera.world_to_screen(facility.block_center + anchor_offset);
+
+        // Skip labels that fall completely offscreen.
+        if screen_pos.x < -120.0
+            || screen_pos.x > screen_width() + 120.0
+            || screen_pos.y < -40.0
+            || screen_pos.y > screen_height() + 40.0
+        {
+            continue;
+        }
+
+        let (tag, accent) = match facility.kind {
+            FacilityKind::Source => (
+                format!(
+                    "FARM [{}] {}/{}",
+                    facility.commodity.label(),
+                    facility.inventory,
+                    facility.max_inventory
+                ),
+                Color::new(0.30, 0.96, 0.58, 1.0),
+            ),
+            FacilityKind::Destination => (
+                format!(
+                    "MARKET [{}] {}",
+                    facility.commodity.label(),
+                    facility.total_delivered
+                ),
+                Color::new(0.98, 0.76, 0.24, 1.0),
+            ),
+        };
+
+        let dims = measure_text(&tag, None, 14, 1.0);
+        let pad_x = 6.0;
+        let box_w = dims.width + pad_x * 2.0;
+        let box_h = 20.0;
+        let bx = screen_pos.x - box_w * 0.5;
+        let by = screen_pos.y - box_h * 0.5;
+
+        draw_rectangle(bx, by, box_w, box_h, Color::new(0.04, 0.06, 0.09, 0.88));
+        draw_rectangle_lines(bx, by, box_w, box_h, 1.0, accent);
+        draw_text(&tag, bx + pad_x, by + 14.5, 14.0, accent);
+    }
+}
+
+/// Draws compact telemetry & logistics overlays in screen space.
 fn draw_hud(
     graph: &RoadGraph,
+    logistics: &LogisticsWorld,
     sim: &TrafficSimulation,
     renderer: &InstancedWorldRenderer,
     paused: bool,
@@ -201,7 +257,14 @@ fn draw_hud(
     let queued = sim.queued_vehicle_count();
     let total_instances = stats.grid_instances + stats.road_instances + stats.dynamic_instances;
 
-    // Top-left telemetry card
+    let title_color = Color::new(0.92, 0.95, 1.0, 1.0);
+    let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
+    let muted_color = Color::new(0.72, 0.79, 0.88, 1.0);
+    let farm_color = Color::new(0.30, 0.96, 0.58, 1.0);
+    let market_color = Color::new(0.98, 0.76, 0.24, 1.0);
+    let wait_color = Color::new(0.46, 0.72, 1.0, 1.0);
+
+    // --- Top-Left Engine & Traffic Telemetry Card ---
     let panel_x = 14.0;
     let panel_y = 14.0;
     let panel_w = 344.0;
@@ -211,7 +274,7 @@ fn draw_hud(
         panel_y,
         panel_w,
         panel_h,
-        Color::new(0.05, 0.07, 0.10, 0.84),
+        Color::new(0.05, 0.07, 0.10, 0.86),
     );
     draw_rectangle_lines(
         panel_x,
@@ -222,10 +285,6 @@ fn draw_hud(
         Color::new(0.24, 0.34, 0.46, 0.85),
     );
 
-    let title_color = Color::new(0.92, 0.95, 1.0, 1.0);
-    let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
-    let muted_color = Color::new(0.72, 0.79, 0.88, 1.0);
-
     let mode_label = if paused {
         "PAUSED".to_owned()
     } else {
@@ -233,10 +292,10 @@ fn draw_hud(
     };
 
     draw_text(
-        "INCREMENTAL TRAFFIC  [Phase 1]",
+        "INCREMENTAL TRAFFIC  [Logistics]",
         panel_x + 12.0,
         panel_y + 24.0,
-        20.0,
+        19.0,
         title_color,
     );
     draw_text(
@@ -305,13 +364,139 @@ fn draw_hud(
         );
     }
 
-    // Bottom compact controls bar
+    // --- Top-Right Supply Chain & Bay Logistics Card ---
+    let farm = logistics.source();
+    let market = logistics.destination();
+    let trucks = sim.truck_summary();
+
+    let log_w = 342.0;
+    let log_h = 198.0;
+    let log_x = (screen_width() - log_w - 14.0).max(panel_x + panel_w + 10.0);
+    let log_y = 14.0;
+    if log_x + log_w <= screen_width() + 2.0 {
+        draw_rectangle(
+            log_x,
+            log_y,
+            log_w,
+            log_h,
+            Color::new(0.05, 0.07, 0.10, 0.86),
+        );
+        draw_rectangle_lines(
+            log_x,
+            log_y,
+            log_w,
+            log_h,
+            1.5,
+            Color::new(0.24, 0.34, 0.46, 0.85),
+        );
+
+        draw_text(
+            "CIRCLE SUPPLY CHAIN",
+            log_x + 12.0,
+            log_y + 24.0,
+            18.0,
+            title_color,
+        );
+
+        // Source (Farm)
+        draw_text(
+            &format!(
+                "{} (#{:02}) - Produces: {}",
+                farm.name,
+                farm.host_node,
+                farm.commodity.label()
+            ),
+            log_x + 12.0,
+            log_y + 48.0,
+            15.0,
+            farm_color,
+        );
+        draw_text(
+            &format!(
+                "Stock: {:>2}/{}   Rate: {:.2}/s   Bays: {}/{}",
+                farm.inventory,
+                farm.max_inventory,
+                farm.production_rate,
+                farm.occupied_bays(),
+                farm.bays.len()
+            ),
+            log_x + 12.0,
+            log_y + 68.0,
+            15.0,
+            muted_color,
+        );
+
+        // Destination (Market)
+        draw_text(
+            &format!(
+                "{} (#{:02}) - Wants: {}",
+                market.name,
+                market.host_node,
+                market.commodity.label()
+            ),
+            log_x + 12.0,
+            log_y + 96.0,
+            15.0,
+            market_color,
+        );
+        draw_text(
+            &format!(
+                "Delivered: {:>3}   Bays: {}/{}   Trips: {}",
+                market.total_delivered,
+                market.occupied_bays(),
+                market.bays.len(),
+                trucks.total_round_trips
+            ),
+            log_x + 12.0,
+            log_y + 116.0,
+            15.0,
+            muted_color,
+        );
+
+        // Truck Fleet Status
+        draw_text(
+            &format!(
+                "TRUCKS: {}  (Max {} | {:.0}s Timeout)",
+                trucks.total_trucks, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
+            ),
+            log_x + 12.0,
+            log_y + 144.0,
+            16.0,
+            accent_color,
+        );
+        draw_text(
+            &format!(
+                "To Farm: {}  Loading: {}  To Mkt: {}",
+                trucks.to_source, trucks.loading, trucks.to_dest
+            ),
+            log_x + 12.0,
+            log_y + 164.0,
+            15.0,
+            muted_color,
+        );
+        draw_text(
+            &format!(
+                "Unloading: {}  Empty 10s Wait: {}  Cargo: {}",
+                trucks.unloading, trucks.waiting_empty, trucks.cargo_in_transit
+            ),
+            log_x + 12.0,
+            log_y + 184.0,
+            15.0,
+            if trucks.waiting_empty > 0 {
+                wait_color
+            } else {
+                muted_color
+            },
+        );
+    }
+
+    // --- Bottom Compact Controls Bar ---
     let controls_text = "WASD / Drag: Pan   |   Wheel / Q,E: Zoom   |   Click Node: Cycle Rule   |   Space: Pause   |   1-3: Speed   |   R: Reset";
     let text_dims = measure_text(controls_text, None, 15, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
     let bar_w = (text_dims.width + 24.0).min(screen_width() - 28.0);
-    draw_rectangle(14.0, bar_y, bar_w, bar_h, Color::new(0.05, 0.07, 0.10, 0.80));
+    draw_rectangle(14.0, bar_y, bar_w, bar_h, Color::new(0.05, 0.07, 0.10, 0.82));
     draw_rectangle_lines(
         14.0,
         bar_y,
@@ -325,15 +510,21 @@ fn draw_hud(
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    // 1. Initialize the 4x4 directional road network and spawn 100 vehicles.
+    // 1. Initialize the 4x4 directional road network, Farm/Market logistics hubs, and 100 vehicles.
     let mut graph = RoadGraph::new_grid(
         GRID_COLS,
         GRID_ROWS,
         BLOCK_SPACING_METERS,
         LANES_PER_DIRECTION,
     );
+    let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
     let mut sim = TrafficSimulation::new(SIMULATION_SEED);
-    sim.spawn_fleet(&graph, INITIAL_VEHICLE_COUNT);
+    sim.spawn_mixed_fleet(
+        &graph,
+        &mut logistics,
+        DELIVERY_TRUCK_COUNT,
+        AMBIENT_VEHICLE_COUNT,
+    );
 
     // 2. Initialize GPU instanced renderer directly against Macroquad's miniquad backend.
     let mut renderer = {
@@ -381,12 +572,12 @@ async fn main() {
             }
         }
 
-        // Deterministic fixed-timestep traffic simulation update
+        // Deterministic fixed-timestep traffic & logistics simulation update
         if !paused {
             accumulator += frame_dt * time_scale;
             let mut substeps = 0u32;
             while accumulator >= FIXED_DT && substeps < 8 {
-                sim.update(&mut graph, FIXED_DT);
+                sim.update(&mut graph, &mut logistics, FIXED_DT);
                 accumulator -= FIXED_DT;
                 substeps += 1;
             }
@@ -400,12 +591,28 @@ async fn main() {
         {
             let mut gl = unsafe { get_internal_gl() };
             gl.flush();
-            renderer.render(gl.quad_context, &camera, &graph, &sim, hovered_node);
+            renderer.render(
+                gl.quad_context,
+                &camera,
+                &graph,
+                &logistics,
+                &sim,
+                hovered_node,
+            );
         }
 
-        // Screen-space HUD overlay rendered via Macroquad's batched 2D UI layer.
+        // Screen-space facility badges & HUD telemetry rendered via Macroquad's batched 2D layer.
         set_default_camera();
-        draw_hud(&graph, &sim, &renderer, paused, time_scale, hovered_node);
+        draw_world_labels(&camera, &logistics);
+        draw_hud(
+            &graph,
+            &logistics,
+            &sim,
+            &renderer,
+            paused,
+            time_scale,
+            hovered_node,
+        );
 
         next_frame().await;
     }

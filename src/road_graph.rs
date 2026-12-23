@@ -691,6 +691,36 @@ impl RoadGraph {
         let half_h = 0.5 * self.grid_rows as f32 * self.block_spacing;
         (Vec2::new(-half_w, -half_h), Vec2::new(half_w, half_h))
     }
+
+    /// Computes hop-count shortest-path distances from every node to `target` using reverse BFS.
+    /// Unreachable nodes receive `u32::MAX`.
+    pub fn distances_to(&self, target: NodeId) -> Vec<u32> {
+        let mut dist = vec![u32::MAX; self.nodes.len()];
+        if target >= self.nodes.len() {
+            return dist;
+        }
+        dist[target] = 0;
+
+        let mut queue = Vec::with_capacity(self.nodes.len());
+        queue.push(target);
+        let mut head = 0usize;
+
+        while head < queue.len() {
+            let curr = queue[head];
+            head += 1;
+            let next_d = dist[curr] + 1;
+
+            for &in_edge_id in &self.nodes[curr].incoming_roads {
+                let prev = self.edges[in_edge_id].start_node;
+                if dist[prev] == u32::MAX {
+                    dist[prev] = next_d;
+                    queue.push(prev);
+                }
+            }
+        }
+
+        dist
+    }
 }
 
 #[cfg(test)]
