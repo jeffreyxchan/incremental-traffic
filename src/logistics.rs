@@ -19,6 +19,8 @@ pub const BAY_TIMEOUT_SECONDS: f32 = 10.0;
 /// Sampling window (seconds) for calculating destination delivery throughput (circles/min).
 pub const DELIVERY_RATE_WINDOW_SECONDS: f32 = 10.0;
 
+/// Number of truck bays a facility starts with at Level 1.
+pub const INITIAL_FACILITY_BAYS: usize = 1;
 /// Maximum number of truck bays a single facility can hold after upgrades.
 pub const MAX_FACILITY_BAYS: usize = 6;
 
@@ -437,7 +439,7 @@ impl LogisticsWorld {
             total_produced: 8,
             total_delivered: 0,
             activity_pulse: 0.0,
-            bays: (0..4)
+            bays: (0..INITIAL_FACILITY_BAYS)
                 .map(|_| BaySlot::new(farm_center, Vec2::new(0.0, -1.0)))
                 .collect(),
             distances_to_host: graph.distances_to(farm_host),
@@ -462,7 +464,7 @@ impl LogisticsWorld {
             total_produced: 0,
             total_delivered: 0,
             activity_pulse: 0.0,
-            bays: (0..4)
+            bays: (0..INITIAL_FACILITY_BAYS)
                 .map(|_| BaySlot::new(market_center, Vec2::new(0.0, 1.0)))
                 .collect(),
             distances_to_host: graph.distances_to(market_host),
@@ -993,14 +995,15 @@ mod tests {
         let src = world.source_id;
         let dst = world.dest_id;
         let old_rate = world.source().production_rate;
-        let old_bays = world.source().bays.len();
+        assert_eq!(world.source().bays.len(), 1);
+        assert_eq!(world.destination().bays.len(), 1);
         let rev_before = graph.geometry_revision;
 
         assert!(world.buy_upgrade(src, NodeUpgradeKind::ProductionSpeed, &mut graph));
         assert!((world.source().production_rate - (old_rate + 0.50)).abs() < 1e-4);
 
         assert!(world.buy_upgrade(src, NodeUpgradeKind::AddBay, &mut graph));
-        assert_eq!(world.source().bays.len(), old_bays + 1);
+        assert_eq!(world.source().bays.len(), 2);
         assert_ne!(graph.geometry_revision, rev_before);
 
         assert!(world.buy_upgrade(dst, NodeUpgradeKind::CirclePayout, &mut graph));

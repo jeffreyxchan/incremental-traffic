@@ -1,4 +1,4 @@
-//! Settings menu popup state, multi-tab layout, and interactive controls UI.
+//! Settings menu popup state, multi-tab layout, and interactive Controls & Cheats UI.
 
 use macroquad::prelude::*;
 
@@ -13,17 +13,25 @@ const SENSITIVITY_STEP: f32 = 0.10;
 /// Width of the HUD Settings button aligned in the bottom-right corner.
 pub const HUD_BUTTON_WIDTH: f32 = 132.0;
 
+/// Credits awarded each time the Give Money cheat button or hotkey is triggered.
+pub const CHEAT_MONEY_GRANT: u64 = 1_000;
+/// Default keyboard shortcut that grants cheat money (`M`).
+pub const DEFAULT_CHEAT_MONEY_KEY: KeyCode = KeyCode::M;
+
 /// Persistent user-configurable settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GameSettings {
     /// Multiplier applied to normalized mouse wheel / trackpad zoom deltas.
     pub scroll_sensitivity: f32,
+    /// Hotkey that triggers the Give Money cheat (defaults to `M`).
+    pub cheat_money_key: KeyCode,
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
             scroll_sensitivity: DEFAULT_SCROLL_SENSITIVITY,
+            cheat_money_key: DEFAULT_CHEAT_MONEY_KEY,
         }
     }
 }
@@ -48,29 +56,41 @@ impl GameSettings {
     pub fn is_controls_default(&self) -> bool {
         (self.scroll_sensitivity - DEFAULT_SCROLL_SENSITIVITY).abs() < 0.005
     }
+
+    pub fn set_cheat_money_key(&mut self, key: KeyCode) {
+        self.cheat_money_key = key;
+    }
+
+    pub fn reset_cheats(&mut self) {
+        self.cheat_money_key = DEFAULT_CHEAT_MONEY_KEY;
+    }
+
+    #[inline]
+    pub fn is_cheats_default(&self) -> bool {
+        self.cheat_money_key == DEFAULT_CHEAT_MONEY_KEY
+    }
 }
 
 /// Top-level tabs inside the settings popup rectangle.
-///
-/// Additional tabs can be appended here and to [`SettingsTab::ALL`] without
-/// altering the popup frame, modal pause lifecycle, or tab-bar layout logic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Controls,
+    Cheats,
 }
 
 impl SettingsTab {
-    pub const ALL: &'static [SettingsTab] = &[SettingsTab::Controls];
+    pub const ALL: &'static [SettingsTab] = &[SettingsTab::Controls, SettingsTab::Cheats];
 
     pub const fn label(self) -> &'static str {
         match self {
             SettingsTab::Controls => "Controls",
+            SettingsTab::Cheats => "Cheats",
         }
     }
 }
 
 /// Outcome returned by [`SettingsMenu::update`] so the main loop can coordinate
-/// simulation pause state and suppress background world input while the popup is active.
+/// simulation pause state, suppress background world input, and apply cheat grants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SettingsFrameOutcome {
     /// True whenever the settings popup is currently visible (game must remain paused).
@@ -79,6 +99,8 @@ pub struct SettingsFrameOutcome {
     pub just_opened: bool,
     /// True if world input (camera pan/zoom, map clicks, playback hotkeys) must be suppressed.
     pub consumes_world_input: bool,
+    /// Cheat credits granted on this frame via the Cheats tab button or hotkey.
+    pub cheat_money_grant: u64,
 }
 
 /// Screen-space geometry for the HUD button and centered popup rectangle.
@@ -96,6 +118,8 @@ struct PopupLayout {
     plus_button: Rect,
     slider_track: Rect,
     slider_hit: Rect,
+    give_money_button: Rect,
+    rebind_money_key_button: Rect,
 }
 
 /// Interactive tabbed settings popup controller.
@@ -104,6 +128,7 @@ pub struct SettingsMenu {
     pub is_open: bool,
     pub active_tab: SettingsTab,
     dragging_slider: bool,
+    listening_for_money_key: bool,
 }
 
 impl Default for SettingsMenu {
@@ -118,17 +143,20 @@ impl SettingsMenu {
             is_open: false,
             active_tab: SettingsTab::Controls,
             dragging_slider: false,
+            listening_for_money_key: false,
         }
     }
 
     pub fn open(&mut self) {
         self.is_open = true;
         self.dragging_slider = false;
+        self.listening_for_money_key = false;
     }
 
     pub fn dismiss(&mut self) {
         self.is_open = false;
         self.dragging_slider = false;
+        self.listening_for_money_key = false;
     }
 
     pub fn toggle(&mut self) {
@@ -143,6 +171,17 @@ impl SettingsMenu {
         if self.active_tab != tab {
             self.active_tab = tab;
             self.dragging_slider = false;
+            self.listening_for_money_key = false;
+        }
+    }
+
+    /// Checks whether the Give Money cheat hotkey was pressed while Settings is closed
+    /// (so pressing `M` works both in-world and while shopping inside a Node Menu).
+    pub fn poll_cheat_hotkeys(&self, settings: &GameSettings) -> u64 {
+        if !self.listening_for_money_key && is_key_pressed(settings.cheat_money_key) {
+            CHEAT_MONEY_GRANT
+        } else {
+            0
         }
     }
 
@@ -156,6 +195,23 @@ impl SettingsMenu {
         let left_down = is_mouse_button_down(MouseButton::Left);
         let was_open = self.is_open;
         let mut just_opened = false;
+        let mut cheat_money_grant = 0u64;
+
+        // If waiting for a new cheat keybind inside the Cheats tab, capture the next keypress.
+        if self.is_open && self.listening_for_money_key {
+            if is_key_pressed(KeyCode::Escape) || left_pressed {
+                self.listening_for_money_key = false;
+            } else if let Some(new_key) = detect_bindable_key_pressed() {
+                settings.set_cheat_money_key(new_key);
+                self.listening_for_money_key = false;
+            }
+            return SettingsFrameOutcome {
+                is_open: true,
+                just_opened: false,
+                consumes_world_input: true,
+                cheat_money_grant: 0,
+            };
+        }
 
         // Esc toggles the popup open or closed from anywhere.
         if is_key_pressed(KeyCode::Escape) {
@@ -165,10 +221,16 @@ impl SettingsMenu {
                 is_open: self.is_open,
                 just_opened,
                 consumes_world_input: was_open || self.is_open,
+                cheat_money_grant: 0,
             };
         }
 
-        // Handle HUD Settings button click when popup is closed (or toggle closed if clicked again).
+        // Trigger Give Money hotkey anytime (default `M`).
+        if is_key_pressed(settings.cheat_money_key) {
+            cheat_money_grant = cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
+        }
+
+        // Handle HUD Settings button click when popup is closed.
         if !self.is_open {
             if left_pressed && layout.hud_button.contains(mouse) {
                 self.open();
@@ -178,6 +240,7 @@ impl SettingsMenu {
                 is_open: self.is_open,
                 just_opened,
                 consumes_world_input: self.is_open,
+                cheat_money_grant,
             };
         }
 
@@ -202,6 +265,7 @@ impl SettingsMenu {
                     is_open: false,
                     just_opened: false,
                     consumes_world_input: true,
+                    cheat_money_grant,
                 };
             }
 
@@ -213,6 +277,7 @@ impl SettingsMenu {
                         is_open: true,
                         just_opened: false,
                         consumes_world_input: true,
+                        cheat_money_grant,
                     };
                 }
             }
@@ -221,6 +286,7 @@ impl SettingsMenu {
             if layout.reset_button.contains(mouse) {
                 match self.active_tab {
                     SettingsTab::Controls => settings.reset_controls(),
+                    SettingsTab::Cheats => settings.reset_cheats(),
                 }
             }
 
@@ -237,6 +303,13 @@ impl SettingsMenu {
                         settings.set_scroll_sensitivity(value);
                     }
                 }
+                SettingsTab::Cheats => {
+                    if layout.give_money_button.contains(mouse) {
+                        cheat_money_grant = cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
+                    } else if layout.rebind_money_key_button.contains(mouse) {
+                        self.listening_for_money_key = true;
+                    }
+                }
             }
         }
 
@@ -244,11 +317,12 @@ impl SettingsMenu {
             is_open: self.is_open,
             just_opened: false,
             consumes_world_input: true,
+            cheat_money_grant,
         }
     }
 
     /// Draws the HUD Settings button (always visible) and the modal popup rectangle when open.
-    pub fn draw(&self, settings: &GameSettings) {
+    pub fn draw(&self, settings: &GameSettings, current_credits: u64) {
         let sw = screen_width();
         let sh = screen_height();
         let layout = compute_layout(sw, sh);
@@ -414,8 +488,6 @@ impl SettingsMenu {
                 },
             );
             if active {
-                // Bottom cover so active tab connects seamlessly with the content panel,
-                // plus a crisp top accent bar.
                 draw_line(
                     tr.x + 1.0,
                     tr.y + tr.h,
@@ -437,7 +509,25 @@ impl SettingsMenu {
         // 5. Active tab content.
         match self.active_tab {
             SettingsTab::Controls => {
-                self.draw_controls_tab(layout, settings, mouse, title_color, accent_color, muted_color);
+                self.draw_controls_tab(
+                    layout,
+                    settings,
+                    mouse,
+                    title_color,
+                    accent_color,
+                    muted_color,
+                );
+            }
+            SettingsTab::Cheats => {
+                self.draw_cheats_tab(
+                    layout,
+                    settings,
+                    current_credits,
+                    mouse,
+                    title_color,
+                    accent_color,
+                    muted_color,
+                );
             }
         }
 
@@ -454,6 +544,7 @@ impl SettingsMenu {
 
         let is_default = match self.active_tab {
             SettingsTab::Controls => settings.is_controls_default(),
+            SettingsTab::Cheats => settings.is_cheats_default(),
         };
         let reset_hovered = !is_default && layout.reset_button.contains(mouse);
         draw_rectangle(
@@ -559,7 +650,6 @@ impl SettingsMenu {
         muted_color: Color,
     ) {
         let c = layout.content;
-        // Setting card container
         let card = Rect::new(c.x, c.y, c.w, 126.0);
         draw_rectangle(
             card.x,
@@ -612,12 +702,9 @@ impl SettingsMenu {
             muted_color,
         );
 
-        // Minus (-) button
         draw_step_button(layout.minus_button, false, mouse, accent_color, muted_color);
-        // Plus (+) button
         draw_step_button(layout.plus_button, true, mouse, accent_color, muted_color);
 
-        // Slider track
         let tr = layout.slider_track;
         let t = value_to_slider_t(settings.scroll_sensitivity);
         let knob_x = tr.x + t * tr.w;
@@ -647,7 +734,6 @@ impl SettingsMenu {
             Color::new(0.26, 0.38, 0.52, 0.85),
         );
 
-        // Tick mark at default 1.00x
         let default_t = value_to_slider_t(DEFAULT_SCROLL_SENSITIVITY);
         let default_x = tr.x + default_t * tr.w;
         draw_line(
@@ -659,9 +745,13 @@ impl SettingsMenu {
             Color::new(0.72, 0.79, 0.88, 0.65),
         );
 
-        // Slider knob
         let knob_r = if slider_hovered { 9.5 } else { 8.0 };
-        draw_circle(knob_x, knob_y, knob_r + 1.5, Color::new(0.05, 0.08, 0.12, 0.95));
+        draw_circle(
+            knob_x,
+            knob_y,
+            knob_r + 1.5,
+            Color::new(0.05, 0.08, 0.12, 0.95),
+        );
         draw_circle(
             knob_x,
             knob_y,
@@ -676,7 +766,6 @@ impl SettingsMenu {
         );
         draw_circle_lines(knob_x, knob_y, knob_r, 1.5, accent_color);
 
-        // Range labels beneath slider
         let label_y = tr.y + tr.h + 21.0;
         let dim_label = Color::new(0.56, 0.64, 0.74, 1.0);
         draw_text("0.10x (Slow)", tr.x, label_y, 13.0, dim_label);
@@ -701,6 +790,277 @@ impl SettingsMenu {
             dim_label,
         );
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cheats_tab(
+        &self,
+        layout: PopupLayout,
+        settings: &GameSettings,
+        current_credits: u64,
+        mouse: Vec2,
+        title_color: Color,
+        accent_color: Color,
+        muted_color: Color,
+    ) {
+        let c = layout.content;
+        let emerald = Color::new(0.30, 0.96, 0.58, 1.0);
+        let amber = Color::new(0.98, 0.76, 0.24, 1.0);
+
+        let card = Rect::new(c.x, c.y, c.w, 126.0);
+        draw_rectangle(
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            Color::new(0.08, 0.115, 0.168, 0.85),
+        );
+        draw_rectangle_lines(
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            1.0,
+            Color::new(0.20, 0.30, 0.42, 0.70),
+        );
+
+        draw_text("Give Money", card.x + 16.0, card.y + 28.0, 18.0, title_color);
+
+        // Live Funds pill on top right of card.
+        let funds_str = format!("Funds: ${}", current_credits);
+        let funds_dims = measure_text(&funds_str, None, 15, 1.0);
+        let badge_w = (funds_dims.width + 20.0).max(96.0);
+        let funds_badge = Rect::new(card.x + card.w - badge_w - 16.0, card.y + 11.0, badge_w, 24.0);
+        draw_rectangle(
+            funds_badge.x,
+            funds_badge.y,
+            funds_badge.w,
+            funds_badge.h,
+            Color::new(0.18, 0.72, 0.44, 0.16),
+        );
+        draw_rectangle_lines(
+            funds_badge.x,
+            funds_badge.y,
+            funds_badge.w,
+            funds_badge.h,
+            1.0,
+            Color::new(0.30, 0.90, 0.56, 0.65),
+        );
+        draw_centered_text(&funds_str, funds_badge, 15.0, emerald);
+
+        draw_text(
+            &format!(
+                "Grants +${} immediately. Works anytime via hotkey [{}].",
+                CHEAT_MONEY_GRANT,
+                key_label(settings.cheat_money_key)
+            ),
+            card.x + 16.0,
+            card.y + 50.0,
+            14.0,
+            muted_color,
+        );
+
+        // Give Money action button.
+        let gm = layout.give_money_button;
+        let gm_hovered = gm.contains(mouse);
+        draw_rectangle(
+            gm.x,
+            gm.y,
+            gm.w,
+            gm.h,
+            if gm_hovered {
+                Color::new(0.20, 0.72, 0.46, 0.38)
+            } else {
+                Color::new(0.16, 0.58, 0.36, 0.24)
+            },
+        );
+        draw_rectangle_lines(
+            gm.x,
+            gm.y,
+            gm.w,
+            gm.h,
+            1.4,
+            if gm_hovered {
+                Color::new(0.46, 1.0, 0.70, 1.0)
+            } else {
+                emerald
+            },
+        );
+        draw_centered_text(
+            &format!("+ Give ${}", CHEAT_MONEY_GRANT),
+            gm,
+            16.0,
+            emerald,
+        );
+
+        // Keybind selector on right of action row.
+        let rb = layout.rebind_money_key_button;
+        let rb_hovered = rb.contains(mouse);
+        draw_text(
+            "Hotkey:",
+            rb.x - 58.0,
+            rb.y + rb.h * 0.5 + 5.0,
+            14.0,
+            muted_color,
+        );
+        draw_rectangle(
+            rb.x,
+            rb.y,
+            rb.w,
+            rb.h,
+            if self.listening_for_money_key {
+                Color::new(0.96, 0.78, 0.30, 0.22)
+            } else if rb_hovered {
+                Color::new(0.14, 0.22, 0.32, 0.95)
+            } else {
+                Color::new(0.10, 0.145, 0.21, 0.92)
+            },
+        );
+        draw_rectangle_lines(
+            rb.x,
+            rb.y,
+            rb.w,
+            rb.h,
+            1.2,
+            if self.listening_for_money_key {
+                amber
+            } else if rb_hovered {
+                accent_color
+            } else {
+                Color::new(0.26, 0.38, 0.52, 0.85)
+            },
+        );
+        let key_text = if self.listening_for_money_key {
+            "Press key...".to_owned()
+        } else {
+            format!("[{}]", key_label(settings.cheat_money_key))
+        };
+        draw_centered_text(
+            &key_text,
+            rb,
+            14.0,
+            if self.listening_for_money_key {
+                amber
+            } else {
+                title_color
+            },
+        );
+    }
+}
+
+/// Human-readable short key label for HUD & keybind UI badges.
+pub const fn key_label(key: KeyCode) -> &'static str {
+    match key {
+        KeyCode::A => "A",
+        KeyCode::B => "B",
+        KeyCode::C => "C",
+        KeyCode::D => "D",
+        KeyCode::E => "E",
+        KeyCode::F => "F",
+        KeyCode::G => "G",
+        KeyCode::H => "H",
+        KeyCode::I => "I",
+        KeyCode::J => "J",
+        KeyCode::K => "K",
+        KeyCode::L => "L",
+        KeyCode::M => "M",
+        KeyCode::N => "N",
+        KeyCode::O => "O",
+        KeyCode::P => "P",
+        KeyCode::Q => "Q",
+        KeyCode::R => "R",
+        KeyCode::S => "S",
+        KeyCode::T => "T",
+        KeyCode::U => "U",
+        KeyCode::V => "V",
+        KeyCode::W => "W",
+        KeyCode::X => "X",
+        KeyCode::Y => "Y",
+        KeyCode::Z => "Z",
+        KeyCode::Key0 => "0",
+        KeyCode::Key1 => "1",
+        KeyCode::Key2 => "2",
+        KeyCode::Key3 => "3",
+        KeyCode::Key4 => "4",
+        KeyCode::Key5 => "5",
+        KeyCode::Key6 => "6",
+        KeyCode::Key7 => "7",
+        KeyCode::Key8 => "8",
+        KeyCode::Key9 => "9",
+        KeyCode::F1 => "F1",
+        KeyCode::F2 => "F2",
+        KeyCode::F3 => "F3",
+        KeyCode::F4 => "F4",
+        KeyCode::F5 => "F5",
+        KeyCode::F6 => "F6",
+        KeyCode::F7 => "F7",
+        KeyCode::F8 => "F8",
+        KeyCode::F9 => "F9",
+        KeyCode::F10 => "F10",
+        KeyCode::F11 => "F11",
+        KeyCode::F12 => "F12",
+        KeyCode::Tab => "Tab",
+        KeyCode::Backslash => "\\",
+        KeyCode::GraveAccent => "`",
+        _ => "Key",
+    }
+}
+
+const BINDABLE_KEYS: &[KeyCode] = &[
+    KeyCode::A,
+    KeyCode::B,
+    KeyCode::C,
+    KeyCode::D,
+    KeyCode::E,
+    KeyCode::F,
+    KeyCode::G,
+    KeyCode::H,
+    KeyCode::I,
+    KeyCode::J,
+    KeyCode::K,
+    KeyCode::L,
+    KeyCode::M,
+    KeyCode::N,
+    KeyCode::O,
+    KeyCode::P,
+    KeyCode::Q,
+    KeyCode::R,
+    KeyCode::S,
+    KeyCode::T,
+    KeyCode::U,
+    KeyCode::V,
+    KeyCode::W,
+    KeyCode::X,
+    KeyCode::Y,
+    KeyCode::Z,
+    KeyCode::Key0,
+    KeyCode::Key1,
+    KeyCode::Key2,
+    KeyCode::Key3,
+    KeyCode::Key4,
+    KeyCode::Key5,
+    KeyCode::Key6,
+    KeyCode::Key7,
+    KeyCode::Key8,
+    KeyCode::Key9,
+    KeyCode::F1,
+    KeyCode::F2,
+    KeyCode::F3,
+    KeyCode::F4,
+    KeyCode::F5,
+    KeyCode::F6,
+    KeyCode::F7,
+    KeyCode::F8,
+    KeyCode::F9,
+    KeyCode::F10,
+    KeyCode::F11,
+    KeyCode::F12,
+    KeyCode::Tab,
+    KeyCode::Backslash,
+    KeyCode::GraveAccent,
+];
+
+fn detect_bindable_key_pressed() -> Option<KeyCode> {
+    BINDABLE_KEYS.iter().copied().find(|&k| is_key_pressed(k))
 }
 
 fn draw_step_button(
@@ -809,6 +1169,18 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
     );
     let slider_hit = Rect::new(track_x - 8.0, row_y - 4.0, track_w + 16.0, btn_size + 8.0);
 
+    // Cheats tab action row geometry inside content card
+    let cheat_row_y = content.y + 72.0;
+    let cheat_btn_h = 34.0;
+    let give_money_button = Rect::new(content.x + 16.0, cheat_row_y, 168.0, cheat_btn_h);
+    let rebind_w = 104.0;
+    let rebind_money_key_button = Rect::new(
+        content.x + content.w - 16.0 - rebind_w,
+        cheat_row_y,
+        rebind_w,
+        cheat_btn_h,
+    );
+
     PopupLayout {
         hud_button,
         popup,
@@ -822,6 +1194,8 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
         plus_button,
         slider_track,
         slider_hit,
+        give_money_button,
+        rebind_money_key_button,
     }
 }
 
@@ -832,8 +1206,6 @@ fn tab_rects(tab_bar: Rect) -> Vec<(SettingsTab, Rect)> {
     let h = tab_bar.h - 6.0;
     for &tab in SettingsTab::ALL {
         let label = tab.label();
-        // Estimate label width safely in headless tests without requiring GL font atlas if needed,
-        // or use a deterministic fallback if default font isn't initialized in unit tests.
         let text_w = label.len() as f32 * 9.0;
         let w = (text_w + 34.0).max(108.0);
         result.push((tab, Rect::new(x, y, w, h)));
@@ -852,7 +1224,6 @@ pub fn value_to_slider_t(value: f32) -> f32 {
 pub fn slider_x_to_value(mouse_x: f32, track: Rect) -> f32 {
     let t = ((mouse_x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
     let raw = MIN_SCROLL_SENSITIVITY + t * (MAX_SCROLL_SENSITIVITY - MIN_SCROLL_SENSITIVITY);
-    // Snap smoothly to 0.05 increments so displayed sensitivity matches actual multiplier cleanly.
     let snapped = (raw * 20.0).round() / 20.0;
     snapped.clamp(MIN_SCROLL_SENSITIVITY, MAX_SCROLL_SENSITIVITY)
 }
@@ -884,16 +1255,38 @@ mod tests {
     }
 
     #[test]
+    fn game_settings_defaults_cheat_money_key_to_m_and_resets() {
+        let mut settings = GameSettings::default();
+        assert_eq!(settings.cheat_money_key, KeyCode::M);
+        assert_eq!(key_label(settings.cheat_money_key), "M");
+        assert!(settings.is_cheats_default());
+
+        settings.set_cheat_money_key(KeyCode::G);
+        assert_eq!(settings.cheat_money_key, KeyCode::G);
+        assert!(!settings.is_cheats_default());
+
+        settings.reset_cheats();
+        assert_eq!(settings.cheat_money_key, KeyCode::M);
+        assert!(settings.is_cheats_default());
+    }
+
+    #[test]
     fn settings_menu_tracks_open_dismiss_and_tabs() {
         let mut menu = SettingsMenu::new();
         assert!(!menu.is_open);
         assert_eq!(menu.active_tab, SettingsTab::Controls);
-        assert_eq!(SettingsTab::ALL, &[SettingsTab::Controls]);
+        assert_eq!(
+            SettingsTab::ALL,
+            &[SettingsTab::Controls, SettingsTab::Cheats]
+        );
         assert_eq!(SettingsTab::Controls.label(), "Controls");
+        assert_eq!(SettingsTab::Cheats.label(), "Cheats");
 
         menu.open();
         assert!(menu.is_open);
 
+        menu.select_tab(SettingsTab::Cheats);
+        assert_eq!(menu.active_tab, SettingsTab::Cheats);
         menu.select_tab(SettingsTab::Controls);
         assert_eq!(menu.active_tab, SettingsTab::Controls);
 
@@ -907,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn slider_mapping_round_trips_and_clamps_endpoints() {
+    fn slider_and_cheats_layout_fit_cleanly_inside_popup() {
         let layout = compute_layout(1280.0, 800.0);
         let track = layout.slider_track;
 
@@ -921,8 +1314,20 @@ mod tests {
         assert!((slider_x_to_value(default_x, track) - DEFAULT_SCROLL_SENSITIVITY).abs() < 1e-5);
 
         let tabs = tab_rects(layout.tab_bar);
-        assert_eq!(tabs.len(), SettingsTab::ALL.len());
+        assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[0].0, SettingsTab::Controls);
+        assert_eq!(tabs[1].0, SettingsTab::Cheats);
         assert!(layout.popup.contains(tabs[0].1.point()));
+        assert!(layout.popup.contains(tabs[1].1.point()));
+
+        // Verify Give Money button and Hotkey rebind button sit cleanly inside content with no overlap.
+        assert!(layout.content.contains(layout.give_money_button.point()));
+        assert!(layout
+            .content
+            .contains(layout.rebind_money_key_button.point()));
+        assert!(
+            layout.give_money_button.x + layout.give_money_button.w
+                < layout.rebind_money_key_button.x - 60.0
+        );
     }
 }

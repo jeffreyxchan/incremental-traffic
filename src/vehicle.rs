@@ -2152,27 +2152,34 @@ mod tests {
 
     #[test]
     fn purchasing_route_trucks_spawns_into_bays_and_falls_back_to_road() {
-        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         logistics.credits = 2000;
         let mut sim = TrafficSimulation::new(99);
         sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        assert_eq!(logistics.source().bays.len(), 1);
+        assert_eq!(logistics.source().occupied_bays(), 1);
         assert_eq!(sim.trucks_on_route(logistics.source_id, logistics.dest_id), 1);
 
-        // Purchase 4 more trucks: first 3 fill remaining Farm bays (4 total), 5th spawns on road.
-        for expected in 2..=5 {
-            assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
-            assert_eq!(
-                sim.trucks_on_route(logistics.source_id, logistics.dest_id),
-                expected
-            );
-        }
-        assert_eq!(logistics.source().occupied_bays(), 4);
-        assert!(sim.vehicles[4].is_on_road());
+        // Single Level 1 bay is occupied, so Truck #2 spawns cleanly on an approach road.
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
+        assert_eq!(sim.trucks_on_route(logistics.source_id, logistics.dest_id), 2);
+        assert!(sim.vehicles[1].is_on_road());
         assert_eq!(
-            sim.vehicles[4].as_truck().unwrap().phase,
+            sim.vehicles[1].as_truck().unwrap().phase,
             TruckPhase::HeadingToSource
         );
+
+        // Upgrading Farm to 2 bays lets Truck #3 spawn directly into the newly opened bay.
+        assert!(logistics.buy_upgrade(
+            logistics.source_id,
+            crate::logistics::NodeUpgradeKind::AddBay,
+            &mut graph
+        ));
+        assert_eq!(logistics.source().bays.len(), 2);
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
+        assert_eq!(logistics.source().occupied_bays(), 2);
+        assert!(!sim.vehicles[2].is_on_road());
     }
 
     #[test]

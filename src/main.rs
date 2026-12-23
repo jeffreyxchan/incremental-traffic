@@ -1377,7 +1377,10 @@ async fn main() {
         } else if node_menu.is_open() {
             node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
             if node_outcome.consumed_escape || node_outcome.is_open {
-                SettingsFrameOutcome::default()
+                SettingsFrameOutcome {
+                    cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
+                    ..Default::default()
+                }
             } else {
                 // Node popup just closed via outside click; check if that click hit the Settings button.
                 settings_menu.update(&mut settings)
@@ -1388,6 +1391,14 @@ async fn main() {
         } else {
             settings_menu.update(&mut settings)
         };
+
+        // Ignore cheat keyboard hotkeys while the user is typing into the Seed text box.
+        let allow_cheat_grant = settings_menu.is_open || !seed_outcome.block_camera_keys;
+        if allow_cheat_grant && settings_outcome.cheat_money_grant > 0 {
+            logistics.credits = logistics
+                .credits
+                .saturating_add(settings_outcome.cheat_money_grant);
+        }
 
         if settings_outcome.just_opened {
             node_menu.dismiss();
@@ -1520,7 +1531,7 @@ async fn main() {
             hovered_facility,
         );
         node_menu.draw(&logistics, &sim);
-        settings_menu.draw(&settings);
+        settings_menu.draw(&settings, logistics.credits);
 
         next_frame().await;
     }
