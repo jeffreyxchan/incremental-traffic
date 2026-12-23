@@ -984,6 +984,128 @@ pub enum RouteDirection {
     ToSource,
 }
 
+/// Licensed delivery truck tiers with increasing cargo capacity and chassis dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TruckType {
+    /// Default starting truck holding 2 items.
+    Light = 0,
+    /// Second truck tier holding 4 items.
+    Medium = 1,
+    /// Third truck tier holding 6 items.
+    Heavy = 2,
+}
+
+impl TruckType {
+    pub const COUNT: usize = 3;
+    pub const DEFAULT: Self = Self::Light;
+    pub const ALL: [Self; Self::COUNT] = [Self::Light, Self::Medium, Self::Heavy];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Heavy => "heavy",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "light" => Some(Self::Light),
+            "medium" => Some(Self::Medium),
+            "heavy" => Some(Self::Heavy),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light Truck",
+            Self::Medium => "Box Truck",
+            Self::Heavy => "Heavy Truck",
+        }
+    }
+
+    #[inline]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Medium => "Box",
+            Self::Heavy => "Heavy",
+        }
+    }
+
+    #[inline]
+    pub const fn capacity(self) -> u32 {
+        match self {
+            Self::Light => 2,
+            Self::Medium => 4,
+            Self::Heavy => 6,
+        }
+    }
+
+    #[inline]
+    pub const fn license_cost(self) -> u64 {
+        match self {
+            Self::Light => 0,
+            Self::Medium => 120,
+            Self::Heavy => 300,
+        }
+    }
+
+    #[inline]
+    pub const fn cost_multiplier(self) -> f32 {
+        match self {
+            Self::Light => 1.0,
+            Self::Medium => 1.6,
+            Self::Heavy => 2.4,
+        }
+    }
+
+    #[inline]
+    pub const fn length(self) -> f32 {
+        match self {
+            Self::Light => 6.4,
+            Self::Medium => 7.4,
+            Self::Heavy => 8.4,
+        }
+    }
+
+    #[inline]
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Light => 2.25,
+            Self::Medium => 2.45,
+            Self::Heavy => 2.60,
+        }
+    }
+
+    #[inline]
+    pub const fn chassis_color(self) -> [f32; 4] {
+        match self {
+            Self::Light => [0.95, 0.96, 0.98, 1.0],
+            Self::Medium => [0.84, 0.93, 1.0, 1.0],
+            Self::Heavy => [0.98, 0.90, 0.70, 1.0],
+        }
+    }
+
+    #[inline]
+    pub const fn accent_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Light => [0.66, 0.80, 0.94, 1.0],
+            Self::Medium => [0.36, 0.78, 0.98, 1.0],
+            Self::Heavy => [0.98, 0.76, 0.24, 1.0],
+        }
+    }
+}
+
 /// A logistics route linking a Source facility to a Destination facility.
 #[derive(Clone, Debug)]
 pub struct LogisticsRoute {
@@ -994,6 +1116,8 @@ pub struct LogisticsRoute {
     pub commodity: CommodityKind,
     pub base_truck_cost: u64,
     pub trucks_purchased: u32,
+    /// Uniform truck type currently assigned to all trucks on this route.
+    pub truck_type: TruckType,
     /// Single ordered directed road path from `source_id` to `dest_id`.
     pub to_dest_path: Vec<RoadId>,
     /// Single ordered directed road path from `dest_id` back to `source_id`.
@@ -1005,9 +1129,36 @@ pub struct LogisticsRoute {
 }
 
 impl LogisticsRoute {
-    /// Cost to add the next delivery truck to this route (scales smoothly per purchase).
+    /// Base per-truck cost for `kind` on this route, rounded cleanly to `$5` increments.
+    pub fn unit_base_cost(&self, kind: TruckType) -> u64 {
+        let raw = self.base_truck_cost as f32 * kind.cost_multiplier();
+        ((raw / 5.0).round() as u64 * 5).max(self.base_truck_cost)
+    }
+
+    /// Cost to add the next delivery truck of `kind` to this route.
+    pub fn next_truck_cost_for(&self, kind: TruckType) -> u64 {
+        scaled_cost(self.unit_base_cost(kind), self.trucks_purchased, 1.35)
+    }
+
+    /// Cost to add the next delivery truck of the route's current uniform type.
     pub fn next_truck_cost(&self) -> u64 {
-        scaled_cost(self.base_truck_cost, self.trucks_purchased, 1.35)
+        self.next_truck_cost_for(self.truck_type)
+    }
+
+    /// Cost per existing truck to upgrade this route from `self.truck_type` to `to_type`.
+    pub fn upgrade_per_truck_cost(&self, to_type: TruckType) -> u64 {
+        if to_type <= self.truck_type {
+            0
+        } else {
+            self.unit_base_cost(to_type)
+                .saturating_sub(self.unit_base_cost(self.truck_type))
+        }
+    }
+
+    /// Total cost to upgrade all `active_trucks` currently on this route to `to_type`.
+    pub fn upgrade_all_trucks_cost(&self, active_trucks: usize, to_type: TruckType) -> u64 {
+        self.upgrade_per_truck_cost(to_type)
+            .saturating_mul(active_trucks as u64)
     }
 
     #[inline]
@@ -1039,6 +1190,15 @@ impl LogisticsRoute {
 pub const DRIVEWAY_LANE_OFFSET: f32 = 1.9;
 /// Distance (meters) along the bay exit path before a departing truck releases its bay stall.
 pub const BAY_STALL_EXIT_CLEARANCE: f32 = 8.5;
+
+/// A newly purchased delivery truck waiting in a facility's spawn queue until a bay opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedTruckSpawn {
+    pub source_id: FacilityId,
+    pub dest_id: FacilityId,
+    pub commodity: CommodityKind,
+    pub truck_type: TruckType,
+}
 
 /// A logistics hub (Farm, Processor, or Destination) linked to a host [`IntersectionNode`] on the road graph.
 #[derive(Clone, Debug)]
@@ -1078,6 +1238,10 @@ pub struct LogisticsFacility {
     pub activity_pulse: f32,
     /// Truck loading/unloading bays owned by this facility.
     pub bays: Vec<BaySlot>,
+    /// FIFO queue of newly purchased trucks waiting to spawn once a bay opens at this facility.
+    pub spawn_queue: Vec<QueuedTruckSpawn>,
+    /// Fair alternation flag between `spawn_queue` and incoming driveway trucks when bays open.
+    pub prefer_spawn_queue: bool,
     /// Cached shortest-path hop distances from every graph node to `host_node`.
     pub distances_to_host: Vec<u32>,
     /// Upgrade levels purchased on this facility node.
@@ -1345,6 +1509,20 @@ impl LogisticsFacility {
         self.bays.iter().filter(|b| !b.is_free()).count()
     }
 
+    /// Number of newly purchased trucks waiting in this facility's spawn queue.
+    #[inline]
+    pub fn queued_spawn_count(&self) -> usize {
+        self.spawn_queue.len()
+    }
+
+    /// Number of newly purchased trucks in this facility's spawn queue assigned to `(source_id, dest_id)`.
+    pub fn queued_spawns_for_route(&self, source_id: FacilityId, dest_id: FacilityId) -> usize {
+        self.spawn_queue
+            .iter()
+            .filter(|q| q.source_id == source_id && q.dest_id == dest_id)
+            .count()
+    }
+
     /// Symmetrically distributes bay stalls inside the facility's loading courtyard and builds
     /// smooth entry/exit splines connecting each stall to the gate while preserving occupants.
     pub fn relayout_bays(&mut self) {
@@ -1489,6 +1667,8 @@ pub struct LogisticsWorld {
     pub delivery_rates: [DeliveryRateTracker; CommodityKind::COUNT],
     /// Active multi-tier progression goals (Goals 1-4) and completion event queue.
     pub progression: GoalProgression,
+    /// Which [`TruckType`] tiers have been licensed for purchase/route upgrades.
+    pub licensed_trucks: [bool; TruckType::COUNT],
     cached_graph_revision: u64,
 }
 
@@ -1944,6 +2124,8 @@ impl LogisticsWorld {
                 bays: (0..INITIAL_FACILITY_BAYS)
                     .map(|_| BaySlot::new(block_center, Vec2::Y))
                     .collect(),
+                spawn_queue: Vec::new(),
+                prefer_spawn_queue: true,
                 distances_to_host: graph.distances_to(host_node),
                 upgrades: FacilityUpgrades::default(),
             };
@@ -1977,6 +2159,8 @@ impl LogisticsWorld {
             bays: (0..INITIAL_FACILITY_BAYS)
                 .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
                 .collect(),
+            spawn_queue: Vec::new(),
+            prefer_spawn_queue: true,
             distances_to_host: graph.distances_to(dst_host),
             upgrades: FacilityUpgrades::default(),
         };
@@ -1996,6 +2180,7 @@ impl LogisticsWorld {
                 commodity: starting_commodity,
                 base_truck_cost,
                 trucks_purchased: 0,
+                truck_type: TruckType::DEFAULT,
                 to_dest_path: fwd,
                 to_source_path: rev,
                 to_dest_custom: false,
@@ -2024,6 +2209,7 @@ impl LogisticsWorld {
             base_unloading_speed,
             delivery_rates,
             progression: GoalProgression::new(default_goals_for(starting_commodity)),
+            licensed_trucks: [true, false, false],
             cached_graph_revision: graph.geometry_revision,
         }
     }
@@ -2628,6 +2814,8 @@ impl LogisticsWorld {
                 bays: (0..bay_cnt)
                     .map(|_| BaySlot::new(block_center, init_heading))
                     .collect(),
+                spawn_queue: Vec::new(),
+                prefer_spawn_queue: true,
                 distances_to_host: Vec::new(),
                 upgrades: FacilityUpgrades::default(),
             };
@@ -2655,6 +2843,7 @@ impl LogisticsWorld {
                 commodity,
                 base_truck_cost: commodity.base_truck_cost(),
                 trucks_purchased: 0,
+                truck_type: TruckType::DEFAULT,
                 to_dest_path: fwd,
                 to_source_path: rev,
                 to_dest_custom: false,
@@ -2972,6 +3161,28 @@ impl LogisticsWorld {
         self.routes
             .iter()
             .find(|r| r.source_id == source_id && r.dest_id == dest_id)
+    }
+
+    /// Total newly purchased trucks currently queued across facilities for `(source_id, dest_id)`.
+    pub fn queued_spawns_for_route(&self, source_id: FacilityId, dest_id: FacilityId) -> usize {
+        self.facilities
+            .iter()
+            .map(|f| f.queued_spawns_for_route(source_id, dest_id))
+            .sum()
+    }
+
+    /// Total newly purchased trucks currently queued across facilities for `commodity`.
+    pub fn queued_spawns_for_commodity(&self, commodity: CommodityKind) -> usize {
+        self.facilities
+            .iter()
+            .flat_map(|f| f.spawn_queue.iter())
+            .filter(|q| q.commodity == commodity)
+            .count()
+    }
+
+    /// Total newly purchased trucks waiting in spawn queues across all facilities.
+    pub fn total_queued_spawns(&self) -> usize {
+        self.facilities.iter().map(|f| f.spawn_queue.len()).sum()
     }
 
     /// Returns the active single directed path for a truck belonging to `(source_id, dest_id)`
@@ -3329,11 +3540,88 @@ impl LogisticsWorld {
         true
     }
 
-    /// Deducts credits for adding a truck to `route_id` and increments the route's purchase counter.
+    /// Returns whether `kind` has been licensed for deployment and route upgrades.
+    #[inline]
+    pub fn is_truck_licensed(&self, kind: TruckType) -> bool {
+        self.licensed_trucks
+            .get(kind.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Number of currently licensed truck tiers.
+    #[inline]
+    pub fn licensed_truck_count(&self) -> usize {
+        self.licensed_trucks.iter().filter(|&&v| v).count()
+    }
+
+    /// Purchases a license for `kind` if not already owned and affordable.
+    pub fn license_truck(&mut self, kind: TruckType) -> bool {
+        if self.is_truck_licensed(kind) {
+            return false;
+        }
+        let cost = kind.license_cost();
+        if self.credits < cost {
+            return false;
+        }
+        self.credits -= cost;
+        self.licensed_trucks[kind.index()] = true;
+        true
+    }
+
+    /// Switches an empty route (`active_trucks_on_route == 0`) to any licensed `kind` at no cost.
+    pub fn set_empty_route_truck_type(
+        &mut self,
+        route_id: RouteId,
+        kind: TruckType,
+        active_trucks_on_route: usize,
+    ) -> bool {
+        if active_trucks_on_route != 0 || !self.is_truck_licensed(kind) {
+            return false;
+        }
+        let Some(route) = self.routes.get_mut(route_id) else {
+            return false;
+        };
+        route.truck_type = kind;
+        true
+    }
+
+    /// Deducts credits to upgrade all existing trucks on `route_id` uniformly to `to_type`.
+    pub fn try_upgrade_route_trucks(
+        &mut self,
+        route_id: RouteId,
+        active_trucks_on_route: usize,
+        to_type: TruckType,
+    ) -> Option<(FacilityId, FacilityId, TruckType, u64)> {
+        if !self.is_truck_licensed(to_type) {
+            return None;
+        }
+        let route = self.routes.get_mut(route_id)?;
+        if active_trucks_on_route == 0 {
+            route.truck_type = to_type;
+            return Some((route.source_id, route.dest_id, to_type, 0));
+        }
+        if to_type <= route.truck_type {
+            return None;
+        }
+        let cost = route.upgrade_all_trucks_cost(active_trucks_on_route, to_type);
+        if self.credits < cost {
+            return None;
+        }
+        self.credits -= cost;
+        route.truck_type = to_type;
+        Some((route.source_id, route.dest_id, to_type, cost))
+    }
+
+    /// Deducts credits for adding a truck of the route's current uniform type to `route_id`.
     pub fn try_purchase_route_truck(
         &mut self,
         route_id: RouteId,
-    ) -> Option<(FacilityId, FacilityId, CommodityKind)> {
+    ) -> Option<(FacilityId, FacilityId, CommodityKind, TruckType)> {
+        let truck_type = self.routes.get(route_id)?.truck_type;
+        if !self.is_truck_licensed(truck_type) {
+            return None;
+        }
         let route = self.routes.get_mut(route_id)?;
         let cost = route.next_truck_cost();
         if self.credits < cost {
@@ -3341,7 +3629,7 @@ impl LogisticsWorld {
         }
         self.credits -= cost;
         route.trucks_purchased = route.trucks_purchased.saturating_add(1);
-        Some((route.source_id, route.dest_id, route.commodity))
+        Some((route.source_id, route.dest_id, route.commodity, truck_type))
     }
 
     /// Returns true if a circle centered at `pt` with radius `pad_radius` overlaps any facility pad or driveway.
@@ -3402,20 +3690,41 @@ fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
         return (0, 0);
     }
 
+    let pad_clear: Vec<bool> = (0..n)
+        .map(|u| try_find_clear_facility_center(graph, u, 70.0, false, &[], None).is_some())
+        .collect();
+
     let mut best_pair = (0usize, n - 1);
     let mut best_score = f32::NEG_INFINITY;
 
     for target in 0..n {
         let dists = graph.distances_to(target);
+        let target_bank = graph
+            .river
+            .as_ref()
+            .map(|r| r.side_of(graph.nodes[target].position));
         for start in (target + 1)..n {
             let hops = dists[start];
             if hops == u32::MAX {
                 continue;
             }
+            let pad_bonus = if pad_clear[start] && pad_clear[target] {
+                200_000.0
+            } else {
+                0.0
+            };
+            let cross_bank_bonus = match (target_bank, graph.river.as_ref()) {
+                (Some(tb), Some(river))
+                    if river.side_of(graph.nodes[start].position) != tb =>
+                {
+                    50_000.0
+                }
+                _ => 0.0,
+            };
             let euclid = graph.nodes[start]
                 .position
                 .distance(graph.nodes[target].position);
-            let score = hops as f32 * 1000.0 + euclid;
+            let score = pad_bonus + cross_bank_bonus + hops as f32 * 1000.0 + euclid;
             if score > best_score {
                 best_score = score;
                 best_pair = (start, target);
@@ -3441,6 +3750,12 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
         return (src1, src1, dst);
     }
 
+    let mut sim_pads: Vec<(Vec2, f32, NodeId)> = Vec::new();
+    let src1_center = find_clear_facility_center(graph, src1, 70.0, true, &sim_pads);
+    sim_pads.push((src1_center, 70.0, src1));
+    let dst_center = find_clear_facility_center(graph, dst, 70.0, false, &sim_pads);
+    sim_pads.push((dst_center, 70.0, dst));
+
     let dists_to_dst = graph.distances_to(dst);
     let src1_pos = graph.nodes[src1].position;
     let dst_pos = graph.nodes[dst].position;
@@ -3456,6 +3771,12 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
         if hops == u32::MAX {
             continue;
         }
+        let pad_bonus =
+            if try_find_clear_facility_center(graph, u, 70.0, true, &sim_pads, None).is_some() {
+                200_000.0
+            } else {
+                0.0
+            };
         let pu = graph.nodes[u].position;
         let dist_dst = pu.distance(dst_pos);
         let dist_src1 = pu.distance(src1_pos);
@@ -3466,7 +3787,8 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
             0.0
         };
 
-        let score = hops as f32 * 500.0 + dist_dst * 0.75 + dist_src1 * 0.65 - crowd_penalty;
+        let score =
+            pad_bonus + hops as f32 * 500.0 + dist_dst * 0.75 + dist_src1 * 0.65 - crowd_penalty;
         if score > best_score {
             best_score = score;
             best_src2 = u;
@@ -3612,12 +3934,36 @@ fn try_find_clear_facility_center(
     }
 
     let half = block_size * 0.5;
+    let host_bank = graph.river.as_ref().map(|r| r.side_of(host_pos));
     let is_pad_and_driveway_clear = |center: Vec2, dir: Vec2| -> bool {
         if host_arm_dirs.iter().any(|&a| a.dot(dir) > min_arm_cos) {
             return false;
         }
 
         let right = Vec2::new(-dir.y, dir.x);
+        if let Some(ref river) = graph.river {
+            if let Some(hb) = host_bank {
+                if river.side_of(center) != hb {
+                    return false;
+                }
+            }
+            let pad_clear = river.half_width + 7.5;
+            if !river.clears_point(center, pad_clear) {
+                return false;
+            }
+            let c00 = center - dir * half - right * half;
+            let c10 = center + dir * half - right * half;
+            let c11 = center + dir * half + right * half;
+            let c01 = center - dir * half + right * half;
+            if !river.clears_segment(c00, c10, pad_clear)
+                || !river.clears_segment(c10, c11, pad_clear)
+                || !river.clears_segment(c11, c01, pad_clear)
+                || !river.clears_segment(c01, c00, pad_clear)
+            {
+                return false;
+            }
+        }
+
         for &(oc, osize, o_host) in placed_pads {
             let min_sep = (half + osize * 0.5) * 1.42 + 12.0;
             if center.distance_squared(oc) < min_sep * min_sep {
@@ -3673,6 +4019,11 @@ fn try_find_clear_facility_center(
         // Check driveway segment outside host_node's roundabout-safe apron.
         let gate_pos = center - dir * half;
         let dw_start = host_pos + dir * (host_pot_r + 8.0);
+        if let Some(ref river) = graph.river {
+            if !river.clears_segment(host_pos, gate_pos, river.half_width + 7.5) {
+                return false;
+            }
+        }
         if dw_start.distance_squared(gate_pos) > 1.0 {
             let dmin = dw_start.min(gate_pos);
             let dmax = dw_start.max(gate_pos);
@@ -3753,7 +4104,7 @@ fn try_find_clear_facility_center(
     };
 
     evaluate_rings(&[64.0f32, 74.0, 86.0, 100.0, 116.0, 134.0])
-        .or_else(|| evaluate_rings(&[154.0f32, 176.0]))
+        .or_else(|| evaluate_rings(&[154.0f32, 176.0, 198.0]))
 }
 
 /// Searches around `host_node` for an oriented facility pad center and driveway clear of all
@@ -3772,6 +4123,51 @@ fn find_clear_facility_center(
     }
 
     let host_pos = graph.nodes[host_node].position;
+    let half = block_size * 0.5;
+    let host_bank = graph.river.as_ref().map(|r| r.side_of(host_pos));
+    for dist in [74.0f32, 92.0, 112.0, 134.0, 158.0, 184.0, 212.0] {
+        for step in 0..48 {
+            let angle = (step as f32 / 48.0) * std::f32::consts::TAU;
+            let dir = Vec2::new(angle.cos(), angle.sin());
+            let cand = host_pos + dir * dist;
+            if let Some(ref river) = graph.river {
+                if let Some(hb) = host_bank {
+                    if river.side_of(cand) != hb {
+                        continue;
+                    }
+                }
+                if !river.clears_point(cand, river.half_width + half + 6.0)
+                    || !river.clears_segment(host_pos, cand, river.half_width + 6.0)
+                {
+                    continue;
+                }
+            }
+            let pads_ok = placed_pads.iter().all(|&(oc, osize, _)| {
+                let sep = half + osize * 0.5 + 10.5;
+                let euclid_sep = (half + osize * 0.5) * 1.42 + 12.0;
+                ((cand.x - oc.x).abs() >= sep || (cand.y - oc.y).abs() >= sep)
+                    && cand.distance_squared(oc) >= euclid_sep * euclid_sep
+            });
+            let nodes_ok = graph.nodes.iter().all(|node| {
+                let min_r = crate::road_graph::roundabout_outer_radius(node.base_radius) + half + 4.0;
+                cand.distance_squared(node.position) >= min_r * min_r
+            });
+            if pads_ok && nodes_ok {
+                return cand;
+            }
+        }
+    }
+
+    if let Some(ref river) = graph.river {
+        let away = match river.side_of(host_pos) {
+            crate::road_graph::RiverBank::Negative => -river.perp_dir,
+            crate::road_graph::RiverBank::Positive => river.perp_dir,
+        };
+        let fallback = host_pos + away * 104.0;
+        if river.clears_point(fallback, river.half_width + half + 8.0) {
+            return fallback;
+        }
+    }
     let mut centroid = Vec2::ZERO;
     for node in &graph.nodes {
         centroid += node.position;
@@ -4534,5 +4930,161 @@ mod tests {
             graph.reverse_path_edges(&world.routes[0].to_dest_path).as_ref(),
             Some(&world.routes[0].to_source_path)
         );
+    }
+
+    #[test]
+    fn truck_licensing_and_route_upgrade_cost_rules() {
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_city(&graph);
+
+        assert_eq!(TruckType::DEFAULT, TruckType::Light);
+        assert_eq!(TruckType::DEFAULT.capacity(), 2);
+        assert_eq!(TruckType::Medium.capacity(), 4);
+        assert_eq!(TruckType::Heavy.capacity(), 6);
+        assert!(world.is_truck_licensed(TruckType::Light));
+        assert!(!world.is_truck_licensed(TruckType::Medium));
+        assert!(!world.is_truck_licensed(TruckType::Heavy));
+        assert_eq!(world.licensed_truck_count(), 1);
+        assert_eq!(world.routes[0].truck_type, TruckType::Light);
+
+        // Cannot license Box Truck without sufficient credits or license an already owned tier.
+        world.credits = 100;
+        assert!(!world.license_truck(TruckType::Medium));
+        assert!(!world.license_truck(TruckType::Light));
+
+        world.credits = 150;
+        assert!(world.license_truck(TruckType::Medium));
+        assert_eq!(world.credits, 30);
+        assert!(world.is_truck_licensed(TruckType::Medium));
+        assert_eq!(world.licensed_truck_count(), 2);
+        assert!(!world.license_truck(TruckType::Medium));
+
+        // Empty route switches for free, non-empty route requires paying uniform upgrade cost.
+        assert!(!world.set_empty_route_truck_type(0, TruckType::Heavy, 0));
+        assert!(!world.set_empty_route_truck_type(0, TruckType::Medium, 2));
+        assert!(world.set_empty_route_truck_type(0, TruckType::Medium, 0));
+        assert_eq!(world.routes[0].truck_type, TruckType::Medium);
+        assert!(world.set_empty_route_truck_type(0, TruckType::Light, 0));
+
+        // Upgrading 2 Light trucks ($50 base) to Box ($80 base) costs 2 * ($80 - $50) = $60.
+        let expected_upgrade_cost = world.routes[0].upgrade_all_trucks_cost(2, TruckType::Medium);
+        assert_eq!(expected_upgrade_cost, 60);
+        world.credits = 59;
+        assert!(world.try_upgrade_route_trucks(0, 2, TruckType::Medium).is_none());
+
+        world.credits = 200;
+        let upgraded = world
+            .try_upgrade_route_trucks(0, 2, TruckType::Medium)
+            .expect("Affordable route upgrade should succeed");
+        assert_eq!(upgraded.2, TruckType::Medium);
+        assert_eq!(upgraded.3, 60);
+        assert_eq!(world.credits, 140);
+        assert_eq!(world.routes[0].truck_type, TruckType::Medium);
+
+        // Downgrading while active trucks run on the route is disallowed.
+        assert!(world.try_upgrade_route_trucks(0, 2, TruckType::Light).is_none());
+    }
+
+    #[test]
+    fn level1_facilities_split_across_river_and_pads_stay_dry_across_expansions() {
+        use crate::road_graph::hash_seed;
+
+        let check_all_facilities_dry_and_disjoint = |world: &LogisticsWorld, graph: &RoadGraph, label: &str| {
+            let river = graph.river.as_ref().expect("organic map must have a river");
+            for (fi, f) in world.facilities.iter().enumerate() {
+                let host_pos = graph.nodes[f.host_node].position;
+                let host_bank = river.side_of(host_pos);
+                let half = f.block_size * 0.5;
+                let pad_pts = [
+                    f.block_center,
+                    f.block_center + (-half) * f.right() + (-half) * f.fwd(),
+                    f.block_center + half * f.right() + (-half) * f.fwd(),
+                    f.block_center + half * f.right() + half * f.fwd(),
+                    f.block_center + (-half) * f.right() + half * f.fwd(),
+                ];
+                for pt in pad_pts {
+                    assert_eq!(
+                        river.side_of(pt),
+                        host_bank,
+                        "{label}: facility {fi} ({}) crosses river bank",
+                        f.name
+                    );
+                    assert!(
+                        river.clears_point(pt, river.half_width + 2.0),
+                        "{label}: facility {fi} ({}) pad point inside river",
+                        f.name
+                    );
+                }
+                let perimeter = [pad_pts[1], pad_pts[2], pad_pts[3], pad_pts[4], pad_pts[1]];
+                assert!(
+                    river.clears_polyline(&perimeter, river.half_width + 2.0),
+                    "{label}: facility {fi} ({}) perimeter enters river",
+                    f.name
+                );
+                let driveway = [host_pos, f.block_center];
+                assert!(
+                    river.clears_polyline(&driveway, river.half_width + 1.0),
+                    "{label}: facility {fi} ({}) driveway enters river",
+                    f.name
+                );
+            }
+
+            for a in 0..world.facilities.len() {
+                for b in (a + 1)..world.facilities.len() {
+                    let fa = &world.facilities[a];
+                    let fb = &world.facilities[b];
+                    assert_ne!(fa.host_node, fb.host_node, "{label}: shared host node");
+                    let sep = fa.block_size * 0.5 + fb.block_size * 0.5 + 8.0;
+                    let dx = (fa.block_center.x - fb.block_center.x).abs();
+                    let dy = (fa.block_center.y - fb.block_center.y).abs();
+                    assert!(
+                        dx >= sep || dy >= sep,
+                        "{label}: facilities {} and {} overlap",
+                        fa.name,
+                        fb.name
+                    );
+                }
+            }
+        };
+
+        for idx in 0..20u64 {
+            let seed = hash_seed(&format!("river-logistics-{idx}"));
+            let mut graph = RoadGraph::new_organic(seed, 1);
+            let mut world = LogisticsWorld::new_city(&graph);
+            let river = graph.river.as_ref().expect("organic map must have a river");
+
+            let src1 = &world.facilities[world.source_id];
+            let dst = &world.facilities[world.dest_id];
+            assert_ne!(
+                river.side_of(src1.block_center),
+                river.side_of(dst.block_center),
+                "Level 1 primary source and destination must be on opposite banks (seed idx {idx})"
+            );
+
+            assert!(
+                world.routes[0].to_dest_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
+                "Level 1 route 0 to_dest must cross at least one bridge (seed idx {idx})"
+            );
+            assert!(
+                world.routes[0].to_source_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
+                "Level 1 route 0 to_source must cross at least one bridge (seed idx {idx})"
+            );
+
+            check_all_facilities_dry_and_disjoint(&world, &graph, &format!("L1 seed {idx}"));
+
+            for step in 1..=3 {
+                assert!(
+                    world.expand_for_region(&mut graph),
+                    "seed idx {idx} failed expansion step {step}"
+                );
+                check_all_facilities_dry_and_disjoint(&world, &graph, &format!("L{} seed {idx}", step + 1));
+            }
+            assert!(
+                world.facilities.len() >= 7,
+                "expected at least 7 facilities at Level 4 (seed idx {idx}), got {}",
+                world.facilities.len()
+            );
+            assert_eq!(world.active_destination_commodities().len(), 4);
+        }
     }
 }

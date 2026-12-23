@@ -25,8 +25,9 @@ use crate::logistics::{
 };
 use crate::path_editor::PathEditorRenderView;
 use crate::road_graph::{
-    point_segment_dist_sq, roundabout_outer_radius, DeterministicRng, IntersectionNode, LightPhase,
-    NodeId, RoadGraph, RoadId, SignalAxis, Spline1D, TrafficRule, TrafficRuleKind, YieldArm,
+    point_segment_dist_sq, roundabout_outer_radius, Bridge, DeterministicRng, IntersectionNode,
+    LightPhase, NodeId, River, RoadGraph, RoadId, SignalAxis, Spline1D, TrafficRule,
+    TrafficRuleKind, YieldArm,
 };
 use crate::vehicle::TrafficSimulation;
 
@@ -551,6 +552,9 @@ impl InstancedWorldRenderer {
                         ));
                     }
                 }
+            }
+            if let Some(ref river) = graph.river {
+                Self::push_river_quads(&mut self.grid_layer.cpu_staging, river);
             }
         }
 
@@ -1269,20 +1273,27 @@ impl InstancedWorldRenderer {
 
             let mut prev = edge.spline.sample_at_distance(seg_start);
             for s in 1..=segments {
+                let d0 = seg_start + (s - 1) as f32 * seg_len;
                 let d1 = seg_start + s as f32 * seg_len;
+                let d_mid = 0.5 * (d0 + d1);
                 let next = edge.spline.sample_at_distance(d1);
-                let c0 = prev.position + prev.right * curb_offset;
-                let c1 = next.position + next.right * curb_offset;
-                let delta = c1 - c0;
-                let len = delta.length();
-                if len > 0.01 {
-                    let overlap = if s == 1 || s == segments { 0.65 } else { 1.1 };
-                    self.road_layer.cpu_staging.push(QuadInstance::rect(
-                        (c0 + c1) * 0.5,
-                        Vec2::new(len + overlap, 1.75),
-                        delta / len,
-                        curb_color,
-                    ));
+                let on_bridge = edge
+                    .bridge
+                    .is_some_and(|span| d_mid >= span.start_dist - 0.5 && d_mid <= span.end_dist + 0.5);
+                if !on_bridge {
+                    let c0 = prev.position + prev.right * curb_offset;
+                    let c1 = next.position + next.right * curb_offset;
+                    let delta = c1 - c0;
+                    let len = delta.length();
+                    if len > 0.01 {
+                        let overlap = if s == 1 || s == segments { 0.65 } else { 1.1 };
+                        self.road_layer.cpu_staging.push(QuadInstance::rect(
+                            (c0 + c1) * 0.5,
+                            Vec2::new(len + overlap, 1.75),
+                            delta / len,
+                            curb_color,
+                        ));
+                    }
                 }
                 prev = next;
             }
@@ -1353,6 +1364,11 @@ impl InstancedWorldRenderer {
                     ));
                 }
             }
+        }
+
+        // 2a-b. Bridge water shadows, riverbank abutments, and girder decks underneath road asphalt.
+        if !graph.bridges.is_empty() {
+            Self::push_bridge_structures(&mut self.road_layer.cpu_staging, &graph.bridges);
         }
 
         // 2b. Paved road, expansion stub & driveway asphalt strips over curbs, then junction decks.
@@ -1634,6 +1650,10 @@ impl InstancedWorldRenderer {
                     ));
                 }
             }
+        }
+
+        if !graph.bridges.is_empty() {
+            Self::push_bridge_railings(&mut self.road_layer.cpu_staging, &graph.bridges);
         }
 
         let draw_spline_dashes =
@@ -1926,6 +1946,11 @@ impl InstancedWorldRenderer {
             ));
         }
 
+        // 1b. Render winding river channel & shorelines cleanly above ground discs and below lots/roads.
+        if let Some(ref river) = graph.river {
+            Self::push_river_quads(staging, river);
+        }
+
         // Pre-sample undirected road & expansion-stub polylines for fast road-clearance checks.
         let mut road_polylines: Vec<(Vec<Vec2>, f32)> = Vec::new();
         for edge in &graph.edges {
@@ -1988,7 +2013,10 @@ impl InstancedWorldRenderer {
                     let gap = rng.range_f32(3.8, 7.2);
                     let step = lot_w + rng.range_f32(6.0, 13.0);
 
-                    if rng.next_f32() < 0.78 {
+                    let on_bridge = edge
+                        .bridge
+                        .is_some_and(|span| d >= span.start_dist - 4.0 && d <= span.end_dist + 4.0);
+                    if !on_bridge && rng.next_f32() < 0.78 {
                         let sample = edge.spline.sample_at_distance(d);
                         let setback = road_w + 1.8 + gap + lot_d * 0.5;
                         let center = sample.position + sample.right * (side * setback);
@@ -1996,7 +2024,7 @@ impl InstancedWorldRenderer {
                         let hd = lot_d * 0.5;
                         let bound_r = (hw * hw + hd * hd).sqrt();
 
-                        // Check center and all 4 corners against roads/nodes, facilities, and existing lots.
+                        // Check center and all 4 corners against roads/nodes, facilities, river, and lots.
                         let corners = [
                             center,
                             center + sample.tangent * hw + sample.right * hd,
@@ -2004,14 +2032,22 @@ impl InstancedWorldRenderer {
                             center - sample.tangent * hw + sample.right * hd,
                             center - sample.tangent * hw - sample.right * hd,
                         ];
-                        let clear_roads = corners.iter().all(|&c| is_point_clear_of_roads(c, 3.2));
-                        let clear_facilities = !logistics.overlaps_pad(center, bound_r);
-                        let clear_lots = placed_lots.iter().all(|&(lc, lr)| {
-                            let min_sep = (bound_r + lr) * 0.84 + 2.0;
-                            center.distance_squared(lc) >= min_sep * min_sep
+                        let clear_river = graph.river.as_ref().is_none_or(|r| {
+                            r.clears_point(center, r.half_width + bound_r + 3.5)
+                                && corners
+                                    .iter()
+                                    .all(|&c| r.clears_point(c, r.half_width + 4.5))
                         });
+                        let clear_roads =
+                            clear_river && corners.iter().all(|&c| is_point_clear_of_roads(c, 3.2));
+                        let clear_facilities = clear_roads && !logistics.overlaps_pad(center, bound_r);
+                        let clear_lots = clear_facilities
+                            && placed_lots.iter().all(|&(lc, lr)| {
+                                let min_sep = (bound_r + lr) * 0.84 + 2.0;
+                                center.distance_squared(lc) >= min_sep * min_sep
+                            });
 
-                        if clear_roads && clear_facilities && clear_lots {
+                        if clear_lots {
                             placed_lots.push((center, bound_r));
                             let roll = rng.next_f32();
                             let color = if roll < 0.58 {
@@ -2052,7 +2088,12 @@ impl InstancedWorldRenderer {
             let center = Vec2::new(cx, cy);
             let diam = rng.range_f32(15.0, 26.0);
             let rad = diam * 0.5;
-            if is_point_clear_of_roads(center, rad + 4.0)
+            let clear_river = graph
+                .river
+                .as_ref()
+                .is_none_or(|r| r.clears_point(center, r.half_width + rad + 5.0));
+            if clear_river
+                && is_point_clear_of_roads(center, rad + 4.0)
                 && !logistics.overlaps_pad(center, rad)
                 && placed_lots
                     .iter()
@@ -2069,6 +2110,210 @@ impl InstancedWorldRenderer {
                     diam * 0.62,
                     [0.122, 0.186, 0.178, 0.90],
                 ));
+            }
+        }
+    }
+
+    /// Emits Layered shoreline embankment, shallow water edge, deep river channel,
+    /// and subtle flow shimmer quads into GPU Layer 1.
+    fn push_river_quads(staging: &mut Vec<QuadInstance>, river: &River) {
+        if river.points.len() < 2 {
+            return;
+        }
+        let bank_color = [0.118, 0.148, 0.165, 0.92];
+        let shallow_color = [0.066, 0.228, 0.338, 0.96];
+        let deep_color = [0.050, 0.305, 0.468, 1.0];
+        let current_color = [0.078, 0.392, 0.578, 0.68];
+        let shimmer_color = [0.18, 0.56, 0.76, 0.34];
+        let overlap = (river.width * 0.24).max(4.5);
+
+        for (seg_idx, win) in river.points.windows(2).enumerate() {
+            let a = win[0];
+            let b = win[1];
+            let delta = b - a;
+            let len = delta.length();
+            if len < 0.05 {
+                continue;
+            }
+            let dir = delta / len;
+            let right = Vec2::new(-dir.y, dir.x);
+            let mid = (a + b) * 0.5;
+            let seg_w = len + overlap;
+
+            staging.push(QuadInstance::rect(
+                mid,
+                Vec2::new(seg_w, river.width + 11.0),
+                dir,
+                bank_color,
+            ));
+            staging.push(QuadInstance::rect(
+                mid,
+                Vec2::new(seg_w, river.width + 3.6),
+                dir,
+                shallow_color,
+            ));
+            staging.push(QuadInstance::rect(
+                mid,
+                Vec2::new(seg_w, river.width),
+                dir,
+                deep_color,
+            ));
+            staging.push(QuadInstance::rect(
+                mid,
+                Vec2::new(seg_w, river.width * 0.46),
+                dir,
+                current_color,
+            ));
+
+            if seg_idx % 3 == 0 {
+                let lat = if seg_idx % 6 == 0 {
+                    river.width * 0.16
+                } else {
+                    -river.width * 0.16
+                };
+                staging.push(QuadInstance::rect(
+                    mid + right * lat,
+                    Vec2::new(len * 0.72, 1.6),
+                    dir,
+                    shimmer_color,
+                ));
+            }
+        }
+    }
+
+    /// Emits water drop shadows, concrete/stone riverbank abutments, and bridge deck slabs into Layer 2.
+    fn push_bridge_structures(staging: &mut Vec<QuadInstance>, bridges: &[Bridge]) {
+        let shadow_color = [0.02, 0.05, 0.09, 0.44];
+        let deck_color = [0.32, 0.37, 0.45, 1.0];
+        let abutment_base_color = [0.27, 0.32, 0.40, 1.0];
+        let abutment_cap_color = [0.44, 0.50, 0.58, 1.0];
+
+        for bridge in bridges {
+            let span = bridge.end_dist - bridge.start_dist;
+            if span < 1.0 {
+                continue;
+            }
+            let segments = ((span / 4.2).ceil() as usize).clamp(4, 40);
+            let seg_len = span / segments as f32;
+            let deck_w = bridge.half_width * 2.0 + 3.2;
+
+            // Subtle shadow thrown onto river below bridge deck.
+            let shadow_start = (bridge.start_dist + 1.5).min(bridge.end_dist);
+            let shadow_end = (bridge.end_dist - 1.5).max(shadow_start);
+            if shadow_end - shadow_start > 1.0 {
+                let shadow_step = (shadow_end - shadow_start) / segments as f32;
+                let mut prev = bridge.spline.sample_at_distance(shadow_start);
+                for s in 1..=segments {
+                    let next = bridge
+                        .spline
+                        .sample_at_distance(shadow_start + s as f32 * shadow_step);
+                    let delta = next.position - prev.position;
+                    let len = delta.length();
+                    if len > 0.01 {
+                        staging.push(QuadInstance::rect(
+                            (prev.position + next.position) * 0.5 + Vec2::new(3.2, 4.2),
+                            Vec2::new(len + 1.2, deck_w + 1.0),
+                            delta / len,
+                            shadow_color,
+                        ));
+                    }
+                    prev = next;
+                }
+            }
+
+            // Stone/concrete riverbank abutments anchoring both ends of the bridge onto dry banks.
+            for &abut_d in &[bridge.start_dist, bridge.end_dist] {
+                let abut = bridge.spline.sample_at_distance(abut_d);
+                staging.push(QuadInstance::rect(
+                    abut.position,
+                    Vec2::new(5.6, bridge.half_width * 2.0 + 5.8),
+                    abut.tangent,
+                    abutment_base_color,
+                ));
+                staging.push(QuadInstance::rect(
+                    abut.position,
+                    Vec2::new(3.8, bridge.half_width * 2.0 + 4.4),
+                    abut.tangent,
+                    abutment_cap_color,
+                ));
+            }
+
+            // Structural deck slab beneath asphalt and markings.
+            let mut prev = bridge.spline.sample_at_distance(bridge.start_dist);
+            for s in 1..=segments {
+                let next = bridge
+                    .spline
+                    .sample_at_distance(bridge.start_dist + s as f32 * seg_len);
+                let delta = next.position - prev.position;
+                let len = delta.length();
+                if len > 0.01 {
+                    staging.push(QuadInstance::rect(
+                        (prev.position + next.position) * 0.5,
+                        Vec2::new(len + 1.2, deck_w),
+                        delta / len,
+                        deck_color,
+                    ));
+                }
+                prev = next;
+            }
+        }
+    }
+
+    /// Emits bridge side parapets/guardrails and rhythmic structural railing posts into Layer 2.
+    fn push_bridge_railings(staging: &mut Vec<QuadInstance>, bridges: &[Bridge]) {
+        let rail_color = [0.66, 0.74, 0.84, 0.96];
+        let post_color = [0.84, 0.90, 0.96, 1.0];
+
+        for bridge in bridges {
+            let span = bridge.end_dist - bridge.start_dist;
+            if span < 1.0 {
+                continue;
+            }
+            let rail_offset = bridge.half_width + 0.85;
+            let segments = ((span / 4.2).ceil() as usize).clamp(4, 40);
+            let seg_len = span / segments as f32;
+
+            let mut prev = bridge.spline.sample_at_distance(bridge.start_dist);
+            for s in 1..=segments {
+                let next = bridge
+                    .spline
+                    .sample_at_distance(bridge.start_dist + s as f32 * seg_len);
+                for &side in &[-1.0f32, 1.0f32] {
+                    let p0 = prev.position + prev.right * (side * rail_offset);
+                    let p1 = next.position + next.right * (side * rail_offset);
+                    let delta = p1 - p0;
+                    let len = delta.length();
+                    if len > 0.01 {
+                        staging.push(QuadInstance::rect(
+                            (p0 + p1) * 0.5,
+                            Vec2::new(len + 0.85, 0.95),
+                            delta / len,
+                            rail_color,
+                        ));
+                    }
+                }
+                prev = next;
+            }
+
+            // Abutment end posts and evenly spaced bridge parapet stanchions.
+            let post_intervals = ((span / 9.5).round() as usize).max(2);
+            for p_idx in 0..=post_intervals {
+                let d = bridge.start_dist + span * p_idx as f32 / post_intervals as f32;
+                let s = bridge.spline.sample_at_distance(d);
+                let is_end = p_idx == 0 || p_idx == post_intervals;
+                let post_size = if is_end {
+                    Vec2::new(2.2, 2.0)
+                } else {
+                    Vec2::new(1.3, 1.35)
+                };
+                for &side in &[-1.0f32, 1.0f32] {
+                    staging.push(QuadInstance::rect(
+                        s.position + s.right * (side * rail_offset),
+                        post_size,
+                        s.tangent,
+                        post_color,
+                    ));
+                }
             }
         }
     }
@@ -2575,6 +2820,36 @@ impl InstancedWorldRenderer {
                     ));
                 }
             }
+
+            if !facility.spawn_queue.is_empty() {
+                let visible = facility.spawn_queue.len().min(6);
+                let queue_x = -half + 5.0;
+                let step_y = 2.8f32;
+                let top_y = half - 4.6;
+                let tray_h = visible as f32 * step_y + 2.2;
+                let tray_cy = top_y - 0.5 * (visible.saturating_sub(1) as f32 * step_y);
+                let tray_pos = facility.to_world(Vec2::new(queue_x, tray_cy));
+                self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
+                    tray_pos,
+                    Vec2::new(6.8, tray_h),
+                    fwd,
+                    [0.08, 0.11, 0.16, 0.90],
+                ));
+                let ac_q = facility.commodity.accent_rgb();
+                let pip_col = [ac_q[0], ac_q[1], ac_q[2], 0.95];
+                for idx in 0..visible {
+                    let pip_y = top_y - idx as f32 * step_y;
+                    let pip_pos = facility.to_world(Vec2::new(queue_x, pip_y));
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::vehicle(
+                        pip_pos,
+                        4.8,
+                        1.75,
+                        fwd,
+                        pip_col,
+                        0.0,
+                    ));
+                }
+            }
         }
 
         // 4. All active vehicles (both on-road and docked inside bays) + visible commodity cargo glyphs.
@@ -2593,7 +2868,7 @@ impl InstancedWorldRenderer {
                 let c = truck.commodity.accent_rgb();
                 let badge_col = [c[0], c[1], c[2], 0.94];
                 // Subtle cab-back color stripe so empty trucks remain distinguishable by commodity.
-                let stripe_pos = pose.position + pose.heading * (0.04 * vehicle.length);
+                let stripe_pos = pose.position + pose.heading * (0.06 * vehicle.length);
                 self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
                     stripe_pos,
                     Vec2::new(0.55, vehicle.width * 0.72),
@@ -2604,16 +2879,30 @@ impl InstancedWorldRenderer {
                 if truck.cargo > 0 {
                     let right = Vec2::new(-pose.heading.y, pose.heading.x);
                     let cargo_count = truck.cargo.min(truck.max_load) as usize;
+                    let base_scale = (vehicle.width / 2.45).clamp(0.88, 1.05);
+                    let pip_scale = if cargo_count >= 5 {
+                        base_scale * 0.90
+                    } else {
+                        base_scale
+                    };
                     for ci in 0..cargo_count {
                         let (along, across) = match cargo_count {
-                            1 => (-0.14 * vehicle.length, 0.0),
-                            2 => ((-0.28 + ci as f32 * 0.21) * vehicle.length, 0.0),
-                            3 => ((-0.31 + ci as f32 * 0.16) * vehicle.length, 0.0),
+                            1 => (-0.18 * vehicle.length, 0.0),
+                            2 => ((-0.31 + ci as f32 * 0.23) * vehicle.length, 0.0),
+                            3 => ((-0.34 + ci as f32 * 0.15) * vehicle.length, 0.0),
+                            4 => {
+                                let row = (ci / 2) as f32;
+                                let col = if ci % 2 == 0 { -0.22 } else { 0.22 };
+                                (
+                                    (-0.32 + row * 0.21) * vehicle.length,
+                                    col * vehicle.width,
+                                )
+                            }
                             _ => {
                                 let row = (ci / 2) as f32;
                                 let col = if ci % 2 == 0 { -0.22 } else { 0.22 };
                                 (
-                                    (-0.33 + row * 0.17) * vehicle.length,
+                                    (-0.37 + row * 0.15) * vehicle.length,
                                     col * vehicle.width,
                                 )
                             }
@@ -2621,7 +2910,7 @@ impl InstancedWorldRenderer {
                         let pip_pos = pose.position + pose.heading * along + right * across;
                         self.dynamic_layer.cpu_staging.push(QuadInstance::commodity_glyph(
                             pip_pos,
-                            1.50,
+                            1.50 * pip_scale,
                             pose.heading,
                             [c[0], c[1], c[2], 1.0],
                             truck.commodity,
@@ -3462,6 +3751,83 @@ mod tests {
         for inst in &pe_staging {
             assert!(inst.pos_size.iter().all(|v| v.is_finite()));
             assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn river_and_bridge_rendering_emits_valid_instances_and_keeps_lots_dry() {
+        use crate::road_graph::hash_seed;
+
+        for seed_name in ["harbor-7", "cedar-42", "tokyo-99"] {
+            let graph = RoadGraph::new_organic(hash_seed(seed_name), 1);
+            let logistics = LogisticsWorld::new_city(&graph);
+            let river = graph.river.as_ref().expect("organic map must have a river");
+
+            let mut river_staging = Vec::new();
+            InstancedWorldRenderer::push_river_quads(&mut river_staging, river);
+            assert!(
+                !river_staging.is_empty(),
+                "{seed_name}: push_river_quads must emit river channel quads"
+            );
+            for inst in &river_staging {
+                assert!(inst.pos_size.iter().all(|v| v.is_finite()));
+                assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
+            }
+
+            let mut bridge_struct_staging = Vec::new();
+            InstancedWorldRenderer::push_bridge_structures(&mut bridge_struct_staging, &graph.bridges);
+            assert!(
+                !bridge_struct_staging.is_empty(),
+                "{seed_name}: push_bridge_structures must emit abutments/decks for {} bridges",
+                graph.bridges.len()
+            );
+            for inst in &bridge_struct_staging {
+                assert!(inst.pos_size.iter().all(|v| v.is_finite()));
+                assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
+            }
+
+            let mut bridge_rail_staging = Vec::new();
+            InstancedWorldRenderer::push_bridge_railings(&mut bridge_rail_staging, &graph.bridges);
+            assert!(
+                !bridge_rail_staging.is_empty(),
+                "{seed_name}: push_bridge_railings must emit guardrails/posts"
+            );
+            for inst in &bridge_rail_staging {
+                assert!(inst.pos_size.iter().all(|v| v.is_finite()));
+                assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
+            }
+
+            let mut ground_staging = Vec::new();
+            InstancedWorldRenderer::populate_organic_ground(&mut ground_staging, &graph, &logistics);
+            assert!(
+                ground_staging.len() > river_staging.len(),
+                "{seed_name}: populate_organic_ground should emit river quads + land lots"
+            );
+            let river_start = ground_staging
+                .windows(river_staging.len())
+                .position(|win| {
+                    win.iter()
+                        .zip(river_staging.iter())
+                        .all(|(a, b)| a.pos_size == b.pos_size && a.color == b.color)
+                })
+                .expect("populate_organic_ground must embed push_river_quads");
+            let river_end = river_start + river_staging.len();
+
+            for (qi, inst) in ground_staging.iter().enumerate() {
+                assert!(inst.pos_size.iter().all(|v| v.is_finite()));
+                assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
+                if qi >= river_start && qi < river_end {
+                    continue;
+                }
+                let center = Vec2::new(inst.pos_size[0], inst.pos_size[1]);
+                assert!(
+                    river.clears_point(center, river.half_width + 2.0),
+                    "{seed_name}: ground parcel/greenbelt #{qi} center {center:?} overlaps river (pos_size={:?}, rot_shape={:?}, color={:?})",
+                    inst.pos_size,
+                    inst.rot_shape,
+                    inst.color,
+                );
+            }
         }
     }
 }

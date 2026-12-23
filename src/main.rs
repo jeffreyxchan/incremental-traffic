@@ -19,6 +19,7 @@ mod road_graph;
 mod save;
 mod settings;
 mod storage;
+mod truck_menu;
 mod unlock_popup;
 mod vehicle;
 
@@ -30,7 +31,7 @@ use intersection_dialog::{
 use intersection_menu::{is_rule_unlocked, IntersectionMenu};
 use logistics::{
     CommodityKind, FacilityId, FacilityKind, LevelUnlockSummary, LogisticsWorld, ProgressionGoal,
-    BAY_TIMEOUT_SECONDS,
+    TruckType, BAY_TIMEOUT_SECONDS,
 };
 use menu::{
     draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
@@ -46,15 +47,16 @@ use save::{
 };
 use settings::{GameSettings, SettingsFrameOutcome, SettingsMenu, HUD_BUTTON_WIDTH};
 use storage::{default_storage, Storage};
+use truck_menu::{TruckMenu, TruckMenuOutcome};
 use unlock_popup::{LevelUnlockPopup, LevelUnlockPopupOutcome};
-use vehicle::{TrafficSimulation, TruckPhase, TRUCK_MAX_LOAD};
+use vehicle::{TrafficSimulation, TruckPhase};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
 const FIXED_DT: f32 = 1.0 / 60.0;
 const MAX_FRAME_DT: f32 = 0.1;
 const AUTOSAVE_INTERVAL_SECONDS: f32 = 10.0;
 const LANES_PER_DIRECTION: usize = 1;
-const DELIVERY_TRUCK_COUNT: usize = 2;
+const DELIVERY_TRUCK_COUNT: usize = 0;
 const AMBIENT_VEHICLE_COUNT: usize = 0;
 /// Base exponential zoom multiplier per normalized scroll notch at 1.0x sensitivity.
 const WHEEL_ZOOM_BASE: f32 = 1.08;
@@ -583,6 +585,21 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
         draw_rectangle(bx, by, box_w, box_h, Color::new(0.04, 0.06, 0.09, 0.88));
         draw_rectangle_lines(bx, by, box_w, box_h, 1.0, accent);
         draw_text(&tag, bx + pad_x, by + 14.5, 14.0, accent);
+
+        let queued = facility.queued_spawn_count();
+        if queued > 0 {
+            let q_tag = format!("QUEUE: {queued}");
+            let q_dims = measure_text(&q_tag, None, 13, 1.0);
+            let q_pad_x = 5.0;
+            let q_w = q_dims.width + q_pad_x * 2.0;
+            let q_h = 17.0;
+            let qx = screen_pos.x - q_w * 0.5;
+            let qy = by + box_h + 3.0;
+            let q_accent = Color::new(1.0, 0.78, 0.28, 1.0);
+            draw_rectangle(qx, qy, q_w, q_h, Color::new(0.06, 0.08, 0.12, 0.92));
+            draw_rectangle_lines(qx, qy, q_w, q_h, 1.0, q_accent);
+            draw_text(&q_tag, qx + q_pad_x, qy + 12.5, 13.0, q_accent);
+        }
     }
 }
 
@@ -642,7 +659,16 @@ fn draw_hud(
         format!("{:.0}x", time_scale)
     };
     let layout_label = if graph.is_procedural {
-        format!("Map: {}N/{}R", graph.nodes.len(), graph.edges.len() / 2)
+        if graph.bridges.is_empty() {
+            format!("Map: {}N/{}R", graph.nodes.len(), graph.edges.len() / 2)
+        } else {
+            format!(
+                "Map: {}N/{}R/{}B",
+                graph.nodes.len(),
+                graph.edges.len() / 2,
+                graph.bridges.len()
+            )
+        }
     } else {
         format!("Grid: {}x{}", graph.grid_cols, graph.grid_rows)
     };
@@ -1158,6 +1184,7 @@ fn draw_hud(
 
             if let Some(proc_fac) = proc_opt {
                 let mut feed_trucks = 0usize;
+                let mut feed_queued = 0usize;
                 let mut feed_routes = 0usize;
                 let in_label = if let Some(recipe) = proc_fac.recipe {
                     match (recipe.inputs[0], recipe.inputs[1]) {
@@ -1189,9 +1216,12 @@ fn draw_hud(
                     if route.dest_id == proc_fac.id {
                         feed_routes += 1;
                         feed_trucks += sim.trucks_on_route(route.source_id, route.dest_id);
+                        feed_queued +=
+                            logistics.queued_spawns_for_route(route.source_id, route.dest_id);
                     }
                 }
                 let out_trucks = sim.trucks_on_route(proc_fac.id, dest_fac.id);
+                let out_queued = logistics.queued_spawns_for_route(proc_fac.id, dest_fac.id);
                 let proc_col = commodity_hud_color(proc_fac.commodity);
 
                 draw_text(
@@ -1212,10 +1242,20 @@ fn draw_hud(
                 cursor_y += line_step;
 
                 if compact {
+                    let feed_label = if feed_queued > 0 {
+                        format!("{feed_trucks}+{feed_queued}Q T")
+                    } else {
+                        format!("{feed_trucks} T")
+                    };
+                    let out_label = if out_queued > 0 {
+                        format!("{out_trucks} (+{out_queued}Q)")
+                    } else {
+                        out_trucks.to_string()
+                    };
                     draw_text(
                         &format!(
-                            "Feed routes: {} ({} T) | Out Trucks: {}",
-                            feed_routes, feed_trucks, out_trucks
+                            "Feed routes: {} ({}) | Out Trucks: {}",
+                            feed_routes, feed_label, out_label
                         ),
                         log_x + 12.0,
                         cursor_y,
@@ -1228,6 +1268,13 @@ fn draw_hud(
                         if route.dest_id == proc_fac.id {
                             let src_fac = &logistics.facilities[route.source_id];
                             let rt = sim.trucks_on_route(route.source_id, route.dest_id);
+                            let rq =
+                                logistics.queued_spawns_for_route(route.source_id, route.dest_id);
+                            let t_str = if rq > 0 {
+                                format!("{rt}+{rq}Q")
+                            } else {
+                                rt.to_string()
+                            };
                             let src_col = commodity_hud_color(src_fac.commodity);
                             draw_text(
                                 &format!(
@@ -1237,7 +1284,7 @@ fn draw_hud(
                                     src_fac.inventory,
                                     src_fac.max_inventory,
                                     src_fac.production_rate,
-                                    rt
+                                    t_str
                                 ),
                                 log_x + 12.0,
                                 cursor_y,
@@ -1248,8 +1295,13 @@ fn draw_hud(
                         }
                     }
                     let rate = logistics.delivery_rate_for(*kind).circles_per_minute;
+                    let out_label = if out_queued > 0 {
+                        format!("{out_trucks} (+{out_queued}Q)")
+                    } else {
+                        out_trucks.to_string()
+                    };
                     draw_text(
-                        &format!("Out Trucks: {}  |  Rate: {:.1}/min", out_trucks, rate),
+                        &format!("Out Trucks: {}  |  Rate: {:.1}/min", out_label, rate),
                         log_x + 12.0,
                         cursor_y,
                         13.5,
@@ -1260,6 +1312,8 @@ fn draw_hud(
             } else {
                 let srcs = logistics.sources_for(*kind);
                 let chain_trucks = sim.truck_summary_for_commodity(*kind);
+                let chain_queued = logistics.queued_spawns_for_commodity(*kind);
+                let farm_color = dst_col;
                 if compact {
                     let tot_inv: u32 = srcs.iter().map(|s| s.inventory).sum();
                     let tot_cap: u32 = srcs.iter().map(|s| s.max_inventory).sum();
@@ -1281,20 +1335,32 @@ fn draw_hud(
                     cursor_y += line_step;
 
                     let rate = logistics.delivery_rate_for(*kind).circles_per_minute;
-                    draw_text(
-                        &format!(
+                    let truck_line = if chain_queued > 0 {
+                        format!(
+                            "Trucks: {} (+{}Q, Cargo: {})  Rate: {:.1}/min",
+                            chain_trucks.total_trucks,
+                            chain_queued,
+                            chain_trucks.cargo_in_transit,
+                            rate
+                        )
+                    } else {
+                        format!(
                             "Trucks: {} (Cargo: {})  Rate: {:.1}/min",
                             chain_trucks.total_trucks, chain_trucks.cargo_in_transit, rate
-                        ),
-                        log_x + 12.0,
-                        cursor_y,
-                        12.5,
-                        muted_color,
-                    );
+                        )
+                    };
+                    draw_text(&truck_line, log_x + 12.0, cursor_y, 12.5, muted_color);
                     cursor_y += line_step;
                 } else {
                     for src_fac in &srcs {
                         let route_trucks = sim.trucks_on_route(src_fac.id, dest_fac.id);
+                        let route_queued =
+                            logistics.queued_spawns_for_route(src_fac.id, dest_fac.id);
+                        let truck_label = if route_queued > 0 {
+                            format!("{route_trucks} (+{route_queued}Q)")
+                        } else {
+                            route_trucks.to_string()
+                        };
                         draw_text(
                             &format!(
                                 "{} (#{:02})  {:>2}/{} ({:.2}/s)  Trucks: {}",
@@ -1303,7 +1369,7 @@ fn draw_hud(
                                 src_fac.inventory,
                                 src_fac.max_inventory,
                                 src_fac.production_rate,
-                                route_trucks
+                                truck_label
                             ),
                             log_x + 12.0,
                             cursor_y,
@@ -1313,7 +1379,7 @@ fn draw_hud(
                         cursor_y += line_step;
                     }
 
-                    if chain_trucks.total_trucks == 0 {
+                    if chain_trucks.total_trucks == 0 && chain_queued == 0 {
                         draw_text(
                             "Trucks: None assigned (Click hub to add)",
                             log_x + 12.0,
@@ -1321,12 +1387,37 @@ fn draw_hud(
                             13.5,
                             muted_color,
                         );
-                    } else if chain_trucks.total_trucks == 1 {
+                    } else if chain_trucks.total_trucks == 0 {
+                        draw_text(
+                            &format!("Trucks: {} queued (waiting for open bay)", chain_queued),
+                            log_x + 12.0,
+                            cursor_y,
+                            13.5,
+                            wait_color,
+                        );
+                    } else if chain_trucks.total_trucks == 1 && chain_queued == 0 {
                         if let Some((status, col)) =
                             describe_single_truck(*kind, farm_color, dst_col)
                         {
                             draw_text(&status, log_x + 12.0, cursor_y, 14.0, col);
                         }
+                    } else if chain_queued > 0 {
+                        draw_text(
+                            &format!(
+                                "Active ->F:{} L:{} ->{}:{} U:{}  Q:{}  Cargo: {}",
+                                chain_trucks.to_source,
+                                chain_trucks.loading,
+                                kind.short_tag(),
+                                chain_trucks.to_dest,
+                                chain_trucks.unloading,
+                                chain_queued,
+                                chain_trucks.cargo_in_transit
+                            ),
+                            log_x + 12.0,
+                            cursor_y,
+                            13.5,
+                            muted_color,
+                        );
                     } else {
                         draw_text(
                             &format!(
@@ -1361,11 +1452,39 @@ fn draw_hud(
         }
 
         // Combined Fleet Telemetry
+        let (min_cap, max_cap) = logistics
+            .routes
+            .iter()
+            .filter(|r| r.trucks_purchased > 0)
+            .fold((u32::MAX, 0u32), |(lo, hi), r| {
+                let c = r.truck_type.capacity();
+                (lo.min(c), hi.max(c))
+            });
+        let cap_label = if max_cap == 0 {
+            format!("Cap {}", TruckType::DEFAULT.capacity())
+        } else if min_cap == max_cap {
+            format!("Cap {max_cap}")
+        } else {
+            format!("Cap {min_cap}-{max_cap}")
+        };
+        let total_queued = logistics.total_queued_spawns();
+        let fleet_title = if total_queued > 0 {
+            format!(
+                "FLEET: {} (+{}Q)  ({:.1} m/s | {} | {:.0}s)",
+                trucks.total_trucks,
+                total_queued,
+                sim.truck_speed,
+                cap_label,
+                BAY_TIMEOUT_SECONDS
+            )
+        } else {
+            format!(
+                "FLEET: {} Trucks  ({:.1} m/s | {} | {:.0}s)",
+                trucks.total_trucks, sim.truck_speed, cap_label, BAY_TIMEOUT_SECONDS
+            )
+        };
         draw_text(
-            &format!(
-                "FLEET: {} Trucks  ({:.1} m/s | Max {} | {:.0}s)",
-                trucks.total_trucks, sim.truck_speed, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
-            ),
+            &fleet_title,
             log_x + 12.0,
             cursor_y,
             15.0,
@@ -1395,15 +1514,27 @@ fn draw_hud(
                 muted_color
             },
         );
-        draw_text(
-            &format!(
+        let footer_line = if total_queued > 0 {
+            format!(
+                "Round Trips: {}   Queued for bay: {}",
+                trucks.total_round_trips, total_queued
+            )
+        } else {
+            format!(
                 "Round Trips: {}   (Open hubs for upgrades)",
                 trucks.total_round_trips
-            ),
+            )
+        };
+        draw_text(
+            &footer_line,
             log_x + 12.0,
             cursor_y + 61.0,
             14.5,
-            muted_color,
+            if total_queued > 0 {
+                wait_color
+            } else {
+                muted_color
+            },
         );
     }
 
@@ -1844,6 +1975,7 @@ async fn main() {
     let mut settings_menu = SettingsMenu::new();
     let mut node_menu = NodeMenu::new();
     let mut intersection_menu = IntersectionMenu::new();
+    let mut truck_menu = TruckMenu::new();
     let mut path_editor = PathEditor::default();
     let mut intersection_dialog = IntersectionDialog::new();
     let mut level_popup = LevelUnlockPopup::new();
@@ -1898,6 +2030,7 @@ async fn main() {
                             front_page.set_save_summary(Some(summary));
                             node_menu.dismiss();
                             intersection_menu.dismiss();
+                            truck_menu.reset();
                             path_editor.cancel();
                             intersection_dialog.dismiss();
                             level_popup.dismiss();
@@ -2008,6 +2141,7 @@ async fn main() {
                         paused_farm_rates.clear();
                         node_menu.dismiss();
                         intersection_menu.dismiss();
+                        truck_menu.reset();
                         path_editor = PathEditor::default();
                         intersection_dialog.dismiss();
                         level_popup.dismiss();
@@ -2091,6 +2225,7 @@ async fn main() {
                 let top_left_rect = top_left_hud_rect(prev_has_hover_hint);
                 let top_right_rect = top_right_hud_rect(top_left_rect, &logistics);
                 let intersection_rect = intersection_menu.panel_rect();
+                let truck_rect = truck_menu.panel_rect();
                 let (bottom_bar_rect, _) = bottom_controls_bar_rect();
                 let settings_btn_rect = settings_button_rect();
                 let expand_btn_rect = expand_button_rect();
@@ -2099,6 +2234,7 @@ async fn main() {
                 let over_hud_chrome = top_left_rect.contains(mouse_screen)
                     || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
                     || intersection_rect.contains(mouse_screen)
+                    || truck_rect.contains(mouse_screen)
                     || bottom_bar_rect.contains(mouse_screen)
                     || settings_btn_rect.contains(mouse_screen)
                     || expand_btn_rect.contains(mouse_screen)
@@ -2143,17 +2279,20 @@ async fn main() {
                 let mut settings_outcome = SettingsFrameOutcome::default();
                 let mut intersection_outcome =
                     intersection_menu::IntersectionMenuOutcome::default();
+                let mut truck_outcome = TruckMenuOutcome::default();
                 let mut dialog_outcome = IntersectionDialogOutcome::default();
 
                 intersection_menu.sanitize_selection_for_level(logistics.world_level());
 
                 if settings_menu.is_open {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     settings_outcome =
                         settings_menu.update_with_options(&mut settings, true, true, true, false);
                 } else if escape_menu.is_open {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     escape_outcome = escape_menu.update();
                     match escape_outcome.action {
@@ -2170,6 +2309,7 @@ async fn main() {
                     }
                 } else if level_popup.is_open() {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     level_popup_outcome = level_popup.update();
                     settings_outcome = SettingsFrameOutcome {
@@ -2178,6 +2318,7 @@ async fn main() {
                     };
                 } else if node_menu.is_open() {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
                     if let Some(edit_req) = node_outcome.edit_request {
@@ -2208,6 +2349,7 @@ async fn main() {
                     }
                 } else if path_editor.is_active() {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     path_editor_outcome =
                         path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
                     if path_editor_outcome.consumed_escape
@@ -2235,6 +2377,7 @@ async fn main() {
                     let _ = path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
                     intersection_outcome =
                         intersection_menu.update(false, logistics.world_level());
+                    truck_outcome = truck_menu.update(frame_dt, &mut logistics, false);
                     if intersection_menu.selected_tool.is_some() {
                         intersection_dialog.dismiss();
                     }
@@ -2336,6 +2479,7 @@ async fn main() {
                     autosave_timer = 0.0;
                     node_menu.dismiss();
                     intersection_menu.dismiss();
+                    truck_menu.reset();
                     path_editor = PathEditor::default();
                     intersection_dialog.dismiss();
                     level_popup.dismiss();
@@ -2361,6 +2505,7 @@ async fn main() {
                 if settings_outcome.just_opened || escape_outcome.just_opened {
                     node_menu.dismiss();
                     intersection_menu.clear_transient_state();
+                    truck_menu.clear_transient_state();
                     path_editor.cancel();
                     intersection_dialog.dismiss();
                     camera_rig.cancel_drag();
@@ -2374,6 +2519,7 @@ async fn main() {
 
                 if !ui_consumes_world
                     && !intersection_outcome.consumes_mouse
+                    && !truck_outcome.consumes_mouse
                     && !dialog_outcome.consumes_mouse
                     && !settings_menu.is_open
                     && !escape_menu.is_open
@@ -2390,6 +2536,7 @@ async fn main() {
                         intersection_dialog.dismiss();
                         intersection_menu.pending_yield_node = None;
                         intersection_menu.clear_transient_state();
+                        truck_menu.clear_transient_state();
                         camera_rig.reset(&graph, &logistics);
                         renderer.invalidate_static_cache();
                         autosave_timer = 0.0;
@@ -2412,6 +2559,7 @@ async fn main() {
 
                 let effective_block_camera_mouse = block_camera_mouse
                     || intersection_outcome.consumes_mouse
+                    || truck_outcome.consumes_mouse
                     || path_editor_outcome.consumes_pointer_over_ui
                     || dialog_outcome.consumes_mouse;
 
@@ -2772,6 +2920,7 @@ async fn main() {
                     any_modal_open || path_editor.is_active(),
                     logistics.world_level(),
                 );
+                truck_menu.draw(&logistics, any_modal_open || path_editor.is_active());
                 intersection_dialog.draw(&camera, &graph, any_modal_open || path_editor.is_active());
                 intersection_menu.draw_cursor_badge(
                     hud_hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
@@ -2820,6 +2969,7 @@ mod tests {
     use intersection_menu::IntersectionMenuLayout;
     use save::load_save_summary_from;
     use storage::GAME_SAVE_KEY;
+    use truck_menu::TruckMenuLayout;
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
@@ -2899,9 +3049,11 @@ mod tests {
             }
         }
         assert_eq!(l1.world_bounds(), l2.world_bounds());
-        assert_eq!(s1.vehicles.len(), 2);
-        assert_eq!(s1.vehicles[0].road_id, s2.vehicles[0].road_id);
-        assert_eq!(s1.vehicles[1].road_id, s2.vehicles[1].road_id);
+        assert!(s1.vehicles.is_empty());
+        assert!(s2.vehicles.is_empty());
+        assert_eq!(l1.total_queued_spawns(), 0);
+        assert_eq!(l2.total_queued_spawns(), 0);
+        assert!(l1.routes.iter().all(|r| r.trucks_purchased == 0));
 
         let diff_positions = g1.nodes.len() != g3.nodes.len()
             || g1
@@ -2932,16 +3084,22 @@ mod tests {
 
             for (sw, sh) in [(1280.0, 800.0), (900.0, 600.0), (800.0, 600.0)] {
                 let side_menu = IntersectionMenuLayout::compute(sw, sh).panel;
+                let truck_menu = TruckMenuLayout::compute(sw, sh).panel;
                 let expand_btn = expand_button_rect_for_size(sw, sh);
                 let bottom_bar_y = sh - 28.0 - 10.0;
                 assert!(!rects_overlap(top_left, side_menu));
+                assert!(!rects_overlap(top_left, truck_menu));
+                assert!(!rects_overlap(side_menu, truck_menu));
                 assert!(!rects_overlap(side_menu, expand_btn));
+                assert!(!rects_overlap(truck_menu, expand_btn));
                 assert!(expand_btn.y + expand_btn.h <= bottom_bar_y - 4.0);
                 if let Some(top_right) = top_right_hud_rect_for_width(sw, top_left, &logistics) {
                     assert!(!rects_overlap(top_right, side_menu));
+                    assert!(!rects_overlap(top_right, truck_menu));
                     assert!(!rects_overlap(top_right, expand_btn));
                 }
                 assert!(side_menu.y + side_menu.h <= bottom_bar_y - 4.0);
+                assert!(truck_menu.y + truck_menu.h <= bottom_bar_y - 4.0);
             }
         }
     }
@@ -3024,6 +3182,10 @@ mod tests {
         let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
         let farm_id = logistics.source_id;
         let market_id = logistics.dest_id;
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, farm_id),
+            Some(true)
+        );
         let farm_host = logistics.facilities[farm_id].host_node;
         let market_host = logistics.facilities[market_id].host_node;
 
@@ -3103,6 +3265,7 @@ mod tests {
         use road_graph::TrafficRule;
 
         let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         assert!(graph
             .nodes
             .iter()
@@ -3240,6 +3403,7 @@ mod tests {
         settings.reset_cheats();
         apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
         assert!((logistics.progression.goals[0].targets_per_minute[0] - 3.0).abs() < 1e-5);
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
 
         let mut goal_banner: Option<(String, f32)> = None;
         for _ in 0..(60 * 60) {
@@ -3437,7 +3601,8 @@ mod tests {
         use intersection_dialog::{dialog_options_for_rule, IntersectionDialog};
         use intersection_menu::IntersectionMenuLayout;
 
-        let (mut graph, _logistics, mut sim) = generate_world(DEFAULT_SEED);
+        let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         let menu_layout = IntersectionMenuLayout::compute(1280.0, 800.0);
         assert!(!menu_layout
             .rows
@@ -3515,7 +3680,8 @@ mod tests {
 
     #[test]
     fn yield_tool_selects_three_way_street_and_rejects_four_way() {
-        let (mut graph, _logistics, mut sim) = generate_world(DEFAULT_SEED);
+        let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         let three_way = graph
             .nodes
             .iter()
