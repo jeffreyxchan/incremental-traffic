@@ -1725,15 +1725,19 @@ mod tests {
         assert_eq!(logistics_b.destination().total_delivered, 0);
     }
 
-    #[test]
-    fn grid_4x4_with_100_vehicles_and_circle_logistics_is_deterministic_and_delivers() {
-        let mut graph_a = RoadGraph::new_grid(4, 4, 95.0, 2);
+    fn assert_grid_4x4_100_vehicles_and_circle_logistics_deterministic(lanes_per_direction: usize) {
+        let mut graph_a = RoadGraph::new_grid(4, 4, 95.0, lanes_per_direction);
         let mut logistics_a = LogisticsWorld::new_farm_and_market(&graph_a);
         let mut sim_a = TrafficSimulation::new(0x5452_4146_4649_4331);
         sim_a.spawn_mixed_fleet(&graph_a, &mut logistics_a, 12, 88);
         assert_eq!(sim_a.vehicles.len(), 100);
+        assert!(sim_a
+            .vehicles
+            .iter()
+            .filter(|v| v.is_on_road())
+            .all(|v| v.lane_index < lanes_per_direction));
 
-        let mut graph_b = RoadGraph::new_grid(4, 4, 95.0, 2);
+        let mut graph_b = RoadGraph::new_grid(4, 4, 95.0, lanes_per_direction);
         let mut logistics_b = LogisticsWorld::new_farm_and_market(&graph_b);
         let mut sim_b = TrafficSimulation::new(0x5452_4146_4649_4331);
         sim_b.spawn_mixed_fleet(&graph_b, &mut logistics_b, 12, 88);
@@ -1764,11 +1768,11 @@ mod tests {
         // Verify Circle shapes were actually produced at the Farm and delivered to the Market.
         assert!(
             logistics_a.destination().total_delivered > 0,
-            "Expected trucks to deliver circles to the Market"
+            "Expected trucks to deliver circles to the Market ({lanes_per_direction}-lane grid)"
         );
         assert!(
             sim_a.truck_summary().total_round_trips > 0,
-            "Expected trucks to complete round trips"
+            "Expected trucks to complete round trips ({lanes_per_direction}-lane grid)"
         );
 
         // Verify zero same-lane overlaps among active on-road vehicles.
@@ -1785,6 +1789,52 @@ mod tests {
                     rear.road_id,
                     rear.lane_index
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_4x4_single_lane_with_100_vehicles_and_circle_logistics_delivers() {
+        assert_grid_4x4_100_vehicles_and_circle_logistics_deterministic(1);
+    }
+
+    #[test]
+    fn grid_4x4_with_100_vehicles_and_circle_logistics_is_deterministic_and_delivers() {
+        assert_grid_4x4_100_vehicles_and_circle_logistics_deterministic(2);
+    }
+
+    #[test]
+    fn mixed_single_and_multi_lane_edges_with_logistics_simulate_cleanly() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        // Simulate a future per-edge upgrade by adding a 2-lane edge between interior nodes.
+        let upgraded_id = graph.add_directed_road(5, 6, 2, graph.lane_width);
+        assert_eq!(graph.edges[upgraded_id].lanes.len(), 2);
+
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(12345);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 12, 88);
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..2400 {
+            sim.update(&mut graph, &mut logistics, dt);
+        }
+
+        assert!(logistics.destination().total_delivered > 0);
+        for v in &sim.vehicles {
+            if v.is_on_road() {
+                assert!(v.lane_index < graph.edges[v.road_id].lanes.len());
+                assert!(v.distance_along_road.is_finite());
+            }
+        }
+
+        sim.rebuild_lane_buckets(&graph);
+        for bucket in &sim.lane_buckets {
+            for pair in bucket.windows(2) {
+                let rear = &sim.vehicles[pair[0].1];
+                let front = &sim.vehicles[pair[1].1];
+                let rear_front = rear.distance_along_road + rear.length * 0.5;
+                let front_rear = front.distance_along_road - front.length * 0.5;
+                assert!(rear_front <= front_rear + 0.05);
             }
         }
     }

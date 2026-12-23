@@ -459,7 +459,7 @@ pub struct Lane {
     pub speed_limit: f32,
 }
 
-/// A directed multi-lane road segment between two [`IntersectionNode`]s.
+/// A directed road segment (one or more lanes) between two [`IntersectionNode`]s.
 #[derive(Clone, Debug)]
 pub struct RoadEdge {
     pub id: RoadId,
@@ -522,7 +522,7 @@ pub struct RoadGraph {
 }
 
 impl RoadGraph {
-    /// Builds a clean `cols x rows` intersection grid with bidirectional multi-lane road corridors.
+    /// Builds a clean `cols x rows` intersection grid with bidirectional road corridors.
     pub fn new_grid(
         cols: usize,
         rows: usize,
@@ -590,16 +590,17 @@ impl RoadGraph {
         }
 
         // Connect adjacent intersections with paired opposing directed RoadEdges.
+        let edge_lane_width = graph.lane_width;
         for r in 0..rows {
             for c in 0..cols {
                 let a = r * cols + c;
                 if c + 1 < cols {
                     let b = r * cols + (c + 1);
-                    graph.add_bidirectional_road(a, b, lanes_per_direction, lane_width);
+                    graph.add_bidirectional_road(a, b, lanes_per_direction, edge_lane_width);
                 }
                 if r + 1 < rows {
                     let b = (r + 1) * cols + c;
-                    graph.add_bidirectional_road(a, b, lanes_per_direction, lane_width);
+                    graph.add_bidirectional_road(a, b, lanes_per_direction, edge_lane_width);
                 }
             }
         }
@@ -627,6 +628,7 @@ impl RoadGraph {
         lane_count: usize,
         lane_width: f32,
     ) -> RoadId {
+        assert!(lane_count >= 1, "Roads need at least 1 lane");
         let start_pos = self.nodes[start_node].position;
         let end_pos = self.nodes[end_node].position;
         let id = self.edges.len();
@@ -645,6 +647,10 @@ impl RoadGraph {
                 }
             })
             .collect();
+
+        let required_radius = lane_count as f32 * lane_width + 2.4;
+        self.nodes[start_node].radius = self.nodes[start_node].radius.max(required_radius);
+        self.nodes[end_node].radius = self.nodes[end_node].radius.max(required_radius);
 
         let edge = RoadEdge {
             id,
@@ -680,6 +686,12 @@ impl RoadGraph {
     pub fn cycle_intersection_rule(&mut self, node_id: NodeId) -> Option<TrafficRule> {
         let node = self.nodes.get_mut(node_id)?;
         node.rule = node.rule.cycle_next();
+        if let TrafficRule::Roundabout {
+            ref mut inner_radius,
+        } = node.rule
+        {
+            *inner_radius = (node.radius * 0.45).clamp(2.0, 5.0);
+        }
         node.occupancy = IntersectionOccupancy::default();
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         Some(node.rule)
@@ -756,6 +768,40 @@ mod tests {
             assert!(s.tangent.dot(s.right).abs() < 1e-4);
             prev_pos = s.position;
         }
+    }
+
+    #[test]
+    fn grid_4x4_single_lane_topology_and_mixed_edge_upgrade_ready() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        assert_eq!(graph.nodes.len(), 16);
+        // 4x4 grid has 24 undirected edges -> 48 directed RoadEdges.
+        assert_eq!(graph.edges.len(), 48);
+        assert!(graph.edges.iter().all(|e| e.lanes.len() == 1));
+        assert!((graph.nodes[0].radius - (graph.lane_width + 2.4)).abs() < 1e-4);
+
+        // Verify right-hand lane offsets oppose each other on bidirectional pairs.
+        let east = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 0 && e.end_node == 1)
+            .unwrap();
+        let west = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 1 && e.end_node == 0)
+            .unwrap();
+        let p_east = east.sample_lane(east.length() * 0.5, 0).position;
+        let p_west = west.sample_lane(west.length() * 0.5, 0).position;
+        // Eastbound lane sits south (+Y) of centerline; westbound lane sits north (-Y).
+        assert!(p_east.y > p_west.y);
+
+        // Adding a multi-lane directed edge expands connecting node radii cleanly.
+        let extra_id = graph.add_directed_road(0, 4, 2, graph.lane_width);
+        assert_eq!(graph.edges[extra_id].lanes.len(), 2);
+        assert!((graph.nodes[0].radius - (2.0 * graph.lane_width + 2.4)).abs() < 1e-4);
+        assert!((graph.nodes[4].radius - (2.0 * graph.lane_width + 2.4)).abs() < 1e-4);
+        // Unrelated nodes keep the single-lane intersection radius.
+        assert!((graph.nodes[15].radius - (graph.lane_width + 2.4)).abs() < 1e-4);
     }
 
     #[test]

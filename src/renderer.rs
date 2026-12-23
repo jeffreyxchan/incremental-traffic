@@ -591,8 +591,9 @@ impl InstancedWorldRenderer {
                     let dash_len = 3.2f32;
                     let dash_gap = 4.6f32;
                     let period = dash_len + dash_gap;
-                    for lane_div in 1..edge.lanes.len() {
-                        let div_offset = lane_div as f32 * graph.lane_width;
+                    let mut div_offset = 0.0f32;
+                    for lane in &edge.lanes[..edge.lanes.len() - 1] {
+                        div_offset += lane.width;
                         let mut d = mark_start + 1.5;
                         while d + dash_len <= mark_end {
                             let sample = edge.spline.sample_at_distance(d + dash_len * 0.5);
