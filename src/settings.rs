@@ -1049,7 +1049,7 @@ impl SettingsMenu {
             ("WASD / Arrows / Drag", "Pan camera"),
             ("Wheel / Q, E / -, +", "Zoom camera"),
             ("R", "Reset camera view"),
-            ("Click Road Node", "Cycle intersection rule"),
+            ("Left Menu + Node", "Apply intersection type"),
             ("Click Farm/Market/Station", "Open upgrades & trucks"),
             ("Space", "Pause / Resume"),
             ("1 / 2 / 3", "Speed (1x / 2x / 4x)"),

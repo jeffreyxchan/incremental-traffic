@@ -24,8 +24,8 @@ use crate::logistics::{
     DRIVEWAY_LANE_OFFSET,
 };
 use crate::road_graph::{
-    point_segment_dist_sq, DeterministicRng, IntersectionNode, LightPhase, NodeId, RoadGraph,
-    RoadId, SignalAxis, Spline1D, TrafficRule,
+    point_segment_dist_sq, roundabout_outer_radius, DeterministicRng, IntersectionNode, LightPhase,
+    NodeId, RoadGraph, RoadId, SignalAxis, Spline1D, TrafficRule, TrafficRuleKind,
 };
 use crate::vehicle::TrafficSimulation;
 
@@ -300,6 +300,7 @@ impl InstancedWorldRenderer {
 
     /// Rebuilds static grid/road GPU buffers if the graph changed, updates dynamic vehicle,
     /// logistics, and signal instances, and submits <= 3 GPU instanced draw calls.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         ctx: &mut dyn RenderingBackend,
@@ -309,6 +310,7 @@ impl InstancedWorldRenderer {
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
+        selected_tool: Option<TrafficRuleKind>,
     ) {
         self.render_in_viewport(
             ctx,
@@ -318,6 +320,7 @@ impl InstancedWorldRenderer {
             sim,
             hovered_node,
             highlighted_facility,
+            selected_tool,
             None,
         );
     }
@@ -334,6 +337,7 @@ impl InstancedWorldRenderer {
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
+        selected_tool: Option<TrafficRuleKind>,
         viewport_rect: Option<Rect>,
     ) {
         if self.cached_revision != graph.geometry_revision {
@@ -341,7 +345,15 @@ impl InstancedWorldRenderer {
             self.cached_revision = graph.geometry_revision;
         }
 
-        self.rebuild_dynamic_layer(ctx, graph, logistics, sim, hovered_node, highlighted_facility);
+        self.rebuild_dynamic_layer(
+            ctx,
+            graph,
+            logistics,
+            sim,
+            hovered_node,
+            highlighted_facility,
+            selected_tool,
+        );
 
         let uniforms = shader::Uniforms {
             view_proj: camera.matrix().to_cols_array(),
@@ -1904,6 +1916,7 @@ impl InstancedWorldRenderer {
 
     /// Rebuilds the single per-frame dynamic GPU instance buffer (hover highlight, live
     /// traffic signal lights, Farm/Market emblems & bay progress, and all vehicles).
+    #[allow(clippy::too_many_arguments)]
     fn rebuild_dynamic_layer(
         &mut self,
         ctx: &mut dyn RenderingBackend,
@@ -1912,6 +1925,7 @@ impl InstancedWorldRenderer {
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
+        selected_tool: Option<TrafficRuleKind>,
     ) {
         self.dynamic_layer.cpu_staging.clear();
 
@@ -1934,10 +1948,29 @@ impl InstancedWorldRenderer {
             }
         } else if let Some(node_id) = hovered_node {
             if let Some(node) = graph.nodes.get(node_id) {
+                let (ring_diam, ring_col) = match selected_tool {
+                    Some(kind) if node.rule.kind() == kind => {
+                        (node.radius * 2.55, [0.55, 0.62, 0.72, 0.45])
+                    }
+                    Some(TrafficRuleKind::Roundabout) => (
+                        roundabout_outer_radius(node.base_radius) * 2.25,
+                        [0.36, 0.78, 0.98, 0.90],
+                    ),
+                    Some(TrafficRuleKind::TrafficLight) => {
+                        (node.radius * 2.55, [0.28, 0.92, 0.54, 0.90])
+                    }
+                    Some(TrafficRuleKind::Yield) => {
+                        (node.radius * 2.55, [0.96, 0.74, 0.26, 0.90])
+                    }
+                    Some(TrafficRuleKind::StopSign) => {
+                        (node.radius * 2.55, [0.94, 0.36, 0.36, 0.90])
+                    }
+                    None => (node.radius * 2.55, [0.36, 0.78, 0.98, 0.56]),
+                };
                 self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                     node.position,
-                    node.radius * 2.55,
-                    [0.36, 0.78, 0.98, 0.72],
+                    ring_diam,
+                    ring_col,
                     1.0, // Ring mode in fragment shader
                 ));
             }

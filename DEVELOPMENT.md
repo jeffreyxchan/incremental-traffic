@@ -79,7 +79,7 @@ cargo run
 
 - **Pan Camera**: `W/A/S/D`, Arrow keys, or click-and-drag
 - **Zoom**: Mouse wheel, `Q`/`E`, or `-`/`+`
-- **Cycle Intersection Rule**: Left-click any intersection node (`Yield -> 4-Way Stop -> Traffic Light -> Roundabout`)
+- **Apply Intersection Rule**: Select an intersection type (`4-Way Stop`, `Yield`, `Traffic Light`, `Roundabout`) from the left-side palette, then left-click intersections on the map to apply it (`Esc`, right-click, or click again to clear)
 - **Simulation Speed**: `Space` (Pause/Resume), `1` (1x), `2` (2x), `3` (4x)
 - **Reset Camera**: `R`
 - **Settings Menu**: `Esc` or bottom-right **Settings** button (pauses simulation while open; includes the **Controls** tab with Mouse Scroll Sensitivity)

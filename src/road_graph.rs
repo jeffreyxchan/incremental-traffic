@@ -176,6 +176,48 @@ impl TrafficLightState {
 /// Default minimum dwell time (seconds) vehicles must wait at an all-way stop sign.
 pub const DEFAULT_STOP_SIGN_MIN_TIME: f32 = 0.45;
 
+/// Selectable intersection traffic-control type used by the side tool menu and rule setters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrafficRuleKind {
+    StopSign,
+    Yield,
+    TrafficLight,
+    Roundabout,
+}
+
+impl TrafficRuleKind {
+    /// Ordered list of all 4 intersection types shown in the side tool menu.
+    pub const ALL: &'static [TrafficRuleKind] = &[
+        TrafficRuleKind::StopSign,
+        TrafficRuleKind::Yield,
+        TrafficRuleKind::TrafficLight,
+        TrafficRuleKind::Roundabout,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            TrafficRuleKind::StopSign => "4-Way Stop",
+            TrafficRuleKind::Yield => "Yield",
+            TrafficRuleKind::TrafficLight => "Traffic Light",
+            TrafficRuleKind::Roundabout => "Roundabout",
+        }
+    }
+
+    /// Instantiates a fresh [`TrafficRule`] with default parameters for this kind.
+    pub fn default_rule(self) -> TrafficRule {
+        match self {
+            TrafficRuleKind::StopSign => TrafficRule::StopSign {
+                min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
+            },
+            TrafficRuleKind::Yield => TrafficRule::Yield,
+            TrafficRuleKind::TrafficLight => {
+                TrafficRule::TrafficLight(TrafficLightState::new(SignalAxis::NorthSouth, 0.0))
+            }
+            TrafficRuleKind::Roundabout => TrafficRule::Roundabout { inner_radius: 4.5 },
+        }
+    }
+}
+
 /// Placement rule governing how vehicles negotiate an [`IntersectionNode`].
 #[derive(Clone, Copy, Debug)]
 pub enum TrafficRule {
@@ -185,12 +227,23 @@ pub enum TrafficRule {
     StopSign { min_stop_time: f32 },
     /// Timed two-axis traffic light.
     TrafficLight(TrafficLightState),
-    /// Roundabout junction (Phase 2 expansion hook; currently uses yield-on-entry semantics).
+    /// Roundabout junction with counter-clockwise circulation around a center island.
     Roundabout { inner_radius: f32 },
 }
 
 impl TrafficRule {
-    /// Cycles through Phase 1 interactive traffic rules (Yield -> StopSign -> TrafficLight -> Roundabout).
+    /// Returns the matching [`TrafficRuleKind`] discriminant for this rule.
+    pub const fn kind(self) -> TrafficRuleKind {
+        match self {
+            TrafficRule::Yield => TrafficRuleKind::Yield,
+            TrafficRule::StopSign { .. } => TrafficRuleKind::StopSign,
+            TrafficRule::TrafficLight(_) => TrafficRuleKind::TrafficLight,
+            TrafficRule::Roundabout { .. } => TrafficRuleKind::Roundabout,
+        }
+    }
+
+    /// Cycles through interactive traffic rules (Yield -> StopSign -> TrafficLight -> Roundabout).
+    #[allow(dead_code)]
     pub fn cycle_next(self) -> Self {
         match self {
             TrafficRule::Yield => TrafficRule::StopSign {
@@ -204,13 +257,8 @@ impl TrafficRule {
         }
     }
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            TrafficRule::Yield => "Yield",
-            TrafficRule::StopSign { .. } => "4-Way Stop",
-            TrafficRule::TrafficLight(_) => "Traffic Light",
-            TrafficRule::Roundabout { .. } => "Roundabout",
-        }
+    pub const fn label(&self) -> &'static str {
+        self.kind().label()
     }
 }
 
@@ -2387,7 +2435,6 @@ impl RoadGraph {
         // 4. Compute per-node intersection radii & signal basis from finalized curve & stub tangents.
         let mut node_radii = vec![base_radius; n];
         let mut node_bases = vec![Vec2::X; n];
-        let mut has_opposite_pair = vec![false; n];
 
         for u in 0..n {
             let mut exit_dirs: Vec<Vec2> = Vec::new();
@@ -2447,7 +2494,6 @@ impl RoadGraph {
                     }
                 }
                 if best_dot <= -0.45 {
-                    has_opposite_pair[u] = true;
                     let basis =
                         (exit_dirs[best_pair.0] - exit_dirs[best_pair.1]).normalize_or_zero();
                     if basis.length_squared() > 0.5 {
@@ -2459,7 +2505,8 @@ impl RoadGraph {
             }
         }
 
-        // 5. Assign varied intersection traffic rules tailored to each junction's geometry.
+        // 5. All intersections start off as all-way stops regardless of map seed/randomization;
+        //    players can convert intersections via the side intersection tool menu.
         let mut graph = Self {
             nodes: Vec::with_capacity(n),
             edges: Vec::with_capacity(edge_count * 2),
@@ -2475,56 +2522,10 @@ impl RoadGraph {
             geometry_revision: (seed & 0xFFFF_FFFF).wrapping_shl(16) | 1,
         };
 
-        let mut signal_count = 0usize;
         for u in 0..n {
-            let internal_deg = adj[u].len();
-            let rb_inner = (node_radii[u] * 0.45).clamp(2.0, 4.5);
-            let rule = if internal_deg <= 2 {
-                // Only 2 live internal branches (plus 1-2 off-map expansion stubs): Yield or StopSign.
-                if rng.next_f32() < 0.65 {
-                    TrafficRule::Yield
-                } else {
-                    TrafficRule::StopSign {
-                        min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
-                    }
-                }
-            } else if internal_deg == 3 && !has_opposite_pair[u] {
-                let roll = rng.next_f32();
-                if roll < 0.42 {
-                    TrafficRule::Roundabout {
-                        inner_radius: rb_inner,
-                    }
-                } else if roll < 0.74 {
-                    TrafficRule::StopSign {
-                        min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
-                    }
-                } else {
-                    TrafficRule::Yield
-                }
-            } else {
-                let roll = rng.next_f32();
-                if roll < 0.46 || (signal_count < 4 && u + 4 >= n) {
-                    signal_count += 1;
-                    let init_axis = if rng.next_f32() < 0.5 {
-                        SignalAxis::NorthSouth
-                    } else {
-                        SignalAxis::EastWest
-                    };
-                    let offset = rng.range_f32(0.0, 9.5);
-                    TrafficRule::TrafficLight(TrafficLightState::new(init_axis, offset))
-                } else if roll < 0.72 {
-                    TrafficRule::StopSign {
-                        min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
-                    }
-                } else if roll < 0.87 {
-                    TrafficRule::Roundabout {
-                        inner_radius: rb_inner,
-                    }
-                } else {
-                    TrafficRule::Yield
-                }
+            let rule = TrafficRule::StopSign {
+                min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
             };
-
             let mut node = IntersectionNode::new(u, positions[u], node_radii[u], rule);
             node.signal_basis = node_bases[u];
             graph.nodes.push(node);
@@ -2689,7 +2690,24 @@ impl RoadGraph {
             .map(|node| node.id)
     }
 
+    /// Applies `kind` directly to `node_id` and resets its occupancy lock cleanly.
+    /// Returns `None` if `node_id` is out of bounds or already uses `kind`.
+    pub fn set_intersection_rule(
+        &mut self,
+        node_id: NodeId,
+        kind: TrafficRuleKind,
+    ) -> Option<TrafficRule> {
+        let node = self.nodes.get_mut(node_id)?;
+        if node.rule.kind() == kind {
+            return None;
+        }
+        node.set_rule(kind.default_rule());
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        Some(node.rule)
+    }
+
     /// Cycles the traffic rule on `node_id` and resets its occupancy lock cleanly.
+    #[allow(dead_code)]
     pub fn cycle_intersection_rule(&mut self, node_id: NodeId) -> Option<TrafficRule> {
         let node = self.nodes.get_mut(node_id)?;
         let next_rule = node.rule.cycle_next();
@@ -2911,29 +2929,80 @@ mod tests {
 
     #[test]
     fn all_intersections_start_as_all_way_stops() {
-        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
-        assert_eq!(graph.nodes.len(), 16);
-        assert!(graph.nodes.iter().all(|node| matches!(
+        let mut grid = RoadGraph::new_grid(4, 4, 95.0, 1);
+        assert_eq!(grid.nodes.len(), 16);
+        assert!(grid.nodes.iter().all(|node| matches!(
             node.rule,
             TrafficRule::StopSign { min_stop_time }
                 if (min_stop_time - DEFAULT_STOP_SIGN_MIN_TIME).abs() < 1e-6
         )));
 
-        // Verify clicking cycles StopSign -> TrafficLight -> Roundabout -> Yield -> StopSign.
+        // Every intersection on randomized organic maps must also start as an all-way stop.
+        for seed_name in [
+            "harbor-7",
+            "cedar-42",
+            "river-19",
+            "canyon-99",
+            "tokyo-12",
+            "delta-1",
+            "",
+        ] {
+            let organic = RoadGraph::new_organic(hash_seed(seed_name), 1);
+            assert!(
+                !organic.nodes.is_empty()
+                    && organic.nodes.iter().all(|node| matches!(
+                        node.rule,
+                        TrafficRule::StopSign { min_stop_time }
+                            if (min_stop_time - DEFAULT_STOP_SIGN_MIN_TIME).abs() < 1e-6
+                    )),
+                "Expected all intersections to start as all-way stops for seed {seed_name:?}"
+            );
+        }
+
+        // Verify direct rule application updates rule, sizing, and revision without resetting matching rules.
+        let mut organic = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
+        let base_r = organic.nodes[0].base_radius;
+        let rev0 = organic.geometry_revision;
+        assert!(organic.set_intersection_rule(0, TrafficRuleKind::StopSign).is_none());
+        assert_eq!(organic.geometry_revision, rev0);
+
+        let rb = organic
+            .set_intersection_rule(0, TrafficRuleKind::Roundabout)
+            .expect("converting stop sign to roundabout");
+        assert!(matches!(rb, TrafficRule::Roundabout { .. }));
+        assert!(organic.nodes[0].radius > base_r + 2.0);
+        assert_ne!(organic.geometry_revision, rev0);
+
+        let rev1 = organic.geometry_revision;
+        assert!(organic.set_intersection_rule(0, TrafficRuleKind::Roundabout).is_none());
+        assert_eq!(organic.geometry_revision, rev1);
+
         assert!(matches!(
-            graph.cycle_intersection_rule(0),
+            organic.set_intersection_rule(0, TrafficRuleKind::TrafficLight),
+            Some(TrafficRule::TrafficLight(_))
+        ));
+        assert!((organic.nodes[0].radius - base_r).abs() < 1e-5);
+
+        assert!(matches!(
+            organic.set_intersection_rule(0, TrafficRuleKind::Yield),
+            Some(TrafficRule::Yield)
+        ));
+
+        // Verify clicking cycle helper still visits StopSign -> TrafficLight -> Roundabout -> Yield -> StopSign.
+        assert!(matches!(
+            grid.cycle_intersection_rule(0),
             Some(TrafficRule::TrafficLight(_))
         ));
         assert!(matches!(
-            graph.cycle_intersection_rule(0),
+            grid.cycle_intersection_rule(0),
             Some(TrafficRule::Roundabout { .. })
         ));
         assert!(matches!(
-            graph.cycle_intersection_rule(0),
+            grid.cycle_intersection_rule(0),
             Some(TrafficRule::Yield)
         ));
         assert!(matches!(
-            graph.cycle_intersection_rule(0),
+            grid.cycle_intersection_rule(0),
             Some(TrafficRule::StopSign { .. })
         ));
     }

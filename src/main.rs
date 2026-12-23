@@ -8,6 +8,7 @@
 //!   inventory production, round-trip routing, and 10-second bay timeout rules
 //! - True GPU instanced rendering (<= 3 world draw calls per frame)
 
+mod intersection_menu;
 mod logistics;
 mod menu;
 mod node_menu;
@@ -20,6 +21,7 @@ mod vehicle;
 
 use macroquad::prelude::*;
 
+use intersection_menu::IntersectionMenu;
 use logistics::{
     CommodityKind, FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS,
     DELIVERY_RATE_WINDOW_SECONDS,
@@ -31,7 +33,7 @@ use menu::{
 };
 use node_menu::{NodeMenu, NodeMenuOutcome};
 use renderer::InstancedWorldRenderer;
-use road_graph::{hash_seed, NodeId, RoadGraph};
+use road_graph::{hash_seed, NodeId, RoadGraph, TrafficRuleKind};
 use save::{
     load_settings_from, load_valid_save_from, save_game_to, save_settings_to, GameSave, SaveSummary,
 };
@@ -92,18 +94,35 @@ fn pick_world_target(
     }
 }
 
+fn clear_node_claims(sim: &mut TrafficSimulation, node_id: NodeId) {
+    for vehicle in &mut sim.vehicles {
+        if vehicle.claimed_node == Some(node_id) {
+            vehicle.claimed_node = None;
+        }
+    }
+}
+
+/// Applies `kind` directly to `node_id` and clears stale occupancy claims referencing it.
+fn apply_intersection_rule_and_clear_claims(
+    graph: &mut RoadGraph,
+    sim: &mut TrafficSimulation,
+    node_id: NodeId,
+    kind: TrafficRuleKind,
+) -> Option<road_graph::TrafficRule> {
+    let next_rule = graph.set_intersection_rule(node_id, kind)?;
+    clear_node_claims(sim, node_id);
+    Some(next_rule)
+}
+
 /// Cycles the traffic rule on `node_id` and clears stale occupancy claims referencing it.
+#[allow(dead_code)]
 fn cycle_intersection_and_clear_claims(
     graph: &mut RoadGraph,
     sim: &mut TrafficSimulation,
     node_id: NodeId,
 ) -> Option<road_graph::TrafficRule> {
     let next_rule = graph.cycle_intersection_rule(node_id)?;
-    for vehicle in &mut sim.vehicles {
-        if vehicle.claimed_node == Some(node_id) {
-            vehicle.claimed_node = None;
-        }
-    }
+    clear_node_claims(sim, node_id);
     Some(next_rule)
 }
 
@@ -153,6 +172,12 @@ fn compute_wheel_zoom_factor(wheel_y: f32, scroll_sensitivity: f32, divisor: f32
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct CameraClickOutcome {
+    left_click_world: Option<Vec2>,
+    right_clicked: bool,
+}
+
 /// Interactive 2D orthographic camera controller with smooth pan, cursor-centered zoom,
 /// and drag-vs-click disambiguation.
 struct CameraRig {
@@ -161,6 +186,7 @@ struct CameraRig {
     min_ppm: f32,
     max_ppm: f32,
     drag_anchor_world: Option<Vec2>,
+    drag_button: Option<MouseButton>,
     drag_start_screen: Vec2,
     dragged_beyond_threshold: bool,
 }
@@ -191,6 +217,7 @@ impl CameraRig {
             min_ppm: 0.38,
             max_ppm: 14.0,
             drag_anchor_world: None,
+            drag_button: None,
             drag_start_screen: Vec2::ZERO,
             dragged_beyond_threshold: false,
         }
@@ -205,6 +232,7 @@ impl CameraRig {
 
     fn cancel_drag(&mut self) {
         self.drag_anchor_world = None;
+        self.drag_button = None;
         self.dragged_beyond_threshold = false;
     }
 
@@ -222,7 +250,7 @@ impl CameraRig {
     }
 
     /// Updates pan/zoom from keyboard and mouse input.
-    /// Returns `Some(world_pos)` if the user completed a clean click (no drag).
+    /// Returns clean left-click world position and right-click state (without drag).
     fn update(
         &mut self,
         frame_dt: f32,
@@ -231,8 +259,8 @@ impl CameraRig {
         scroll_sensitivity: f32,
         block_keys: bool,
         block_mouse: bool,
-    ) -> Option<Vec2> {
-        let mut clicked_world: Option<Vec2> = None;
+    ) -> CameraClickOutcome {
+        let mut outcome = CameraClickOutcome::default();
         let mut zoom_factor = 1.0f32;
 
         if !block_keys {
@@ -296,44 +324,53 @@ impl CameraRig {
         // 4. Mouse drag pan (left, right, or middle button) with click disambiguation.
         if block_mouse {
             self.cancel_drag();
-            return None;
+            return outcome;
         }
 
-        let drag_pressed = is_mouse_button_pressed(MouseButton::Left)
-            || is_mouse_button_pressed(MouseButton::Right)
-            || is_mouse_button_pressed(MouseButton::Middle);
-        let drag_down = is_mouse_button_down(MouseButton::Left)
-            || is_mouse_button_down(MouseButton::Right)
-            || is_mouse_button_down(MouseButton::Middle);
+        let pressed_btn = if is_mouse_button_pressed(MouseButton::Left) {
+            Some(MouseButton::Left)
+        } else if is_mouse_button_pressed(MouseButton::Right) {
+            Some(MouseButton::Right)
+        } else if is_mouse_button_pressed(MouseButton::Middle) {
+            Some(MouseButton::Middle)
+        } else {
+            None
+        };
 
-        if drag_pressed {
+        if let Some(btn) = pressed_btn {
             self.drag_anchor_world = Some(self.to_camera2d().screen_to_world(mouse_screen));
+            self.drag_button = Some(btn);
             self.drag_start_screen = mouse_screen;
             self.dragged_beyond_threshold = false;
         }
 
-        if drag_down {
-            if let Some(anchor_world) = self.drag_anchor_world {
-                if mouse_screen.distance(self.drag_start_screen) > 6.0 {
-                    self.dragged_beyond_threshold = true;
+        if let Some(btn) = self.drag_button {
+            if is_mouse_button_down(btn) {
+                if let Some(anchor_world) = self.drag_anchor_world {
+                    if mouse_screen.distance(self.drag_start_screen) > 6.0 {
+                        self.dragged_beyond_threshold = true;
+                    }
+                    if self.dragged_beyond_threshold {
+                        let current_world = self.to_camera2d().screen_to_world(mouse_screen);
+                        self.target += anchor_world - current_world;
+                    }
                 }
-                if self.dragged_beyond_threshold {
-                    let current_world = self.to_camera2d().screen_to_world(mouse_screen);
-                    self.target += anchor_world - current_world;
+            } else {
+                if self.drag_anchor_world.is_some() && !self.dragged_beyond_threshold {
+                    if btn == MouseButton::Left && is_mouse_button_released(MouseButton::Left) {
+                        outcome.left_click_world =
+                            Some(self.to_camera2d().screen_to_world(mouse_screen));
+                    } else if btn == MouseButton::Right
+                        && is_mouse_button_released(MouseButton::Right)
+                    {
+                        outcome.right_clicked = true;
+                    }
                 }
+                self.cancel_drag();
             }
-        } else {
-            if self.drag_anchor_world.is_some()
-                && !self.dragged_beyond_threshold
-                && is_mouse_button_released(MouseButton::Left)
-            {
-                clicked_world = Some(self.to_camera2d().screen_to_world(mouse_screen));
-            }
-            self.drag_anchor_world = None;
-            self.dragged_beyond_threshold = false;
         }
 
-        clicked_world
+        outcome
     }
 }
 
@@ -359,7 +396,7 @@ fn top_right_hud_rect(top_left: Rect) -> Option<Rect> {
 }
 
 fn bottom_controls_bar_rect() -> (Rect, &'static str) {
-    let controls_text = "Click Hub: Node Menu | Click Road Node: Rule | WASD/Drag: Pan | 1-3: Speed | P: Pause Farms | X: Clear | Esc: Menu";
+    let controls_text = "Click Hub: Node Menu | Left Menu + Node: Set Rule | WASD/Drag: Pan | 1-3: Speed | P: Pause Farms | X: Clear | Esc: Menu";
     let text_dims = measure_text(controls_text, None, 14, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
@@ -444,6 +481,7 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
 }
 
 /// Draws compact telemetry & logistics overlays in screen space.
+#[allow(clippy::too_many_arguments)]
 fn draw_hud(
     graph: &RoadGraph,
     logistics: &LogisticsWorld,
@@ -454,6 +492,7 @@ fn draw_hud(
     time_scale: f32,
     hovered_node: Option<NodeId>,
     hovered_facility: Option<FacilityId>,
+    selected_tool: Option<TrafficRuleKind>,
 ) {
     let stats = renderer.last_stats;
     let avg_kmh = sim.average_speed() * 3.6;
@@ -588,17 +627,30 @@ fn draw_hud(
         );
     } else if let Some(node_id) = hovered_node {
         let node = &graph.nodes[node_id];
-        draw_text(
-            &format!(
-                "Node #{:02}: {}  (Click to cycle)",
-                node_id,
-                node.rule.label()
+        let (hint, hint_col) = match selected_tool {
+            Some(tool) if node.rule.kind() == tool => (
+                format!("Node #{:02}: {}  (Already set)", node_id, node.rule.label()),
+                muted_color,
             ),
-            panel_x + 12.0,
-            panel_y + 160.0,
-            16.0,
-            Color::new(0.96, 0.78, 0.30, 1.0),
-        );
+            Some(tool) => (
+                format!(
+                    "Node #{:02}: {} -> {}",
+                    node_id,
+                    node.rule.label(),
+                    tool.label()
+                ),
+                farm_color,
+            ),
+            None => (
+                format!(
+                    "Node #{:02}: {}  (Pick type on left)",
+                    node_id,
+                    node.rule.label()
+                ),
+                Color::new(0.96, 0.78, 0.30, 1.0),
+            ),
+        };
+        draw_text(&hint, panel_x + 12.0, panel_y + 160.0, 16.0, hint_col);
     }
 
     // --- Top-Right Delivery Rate & Dual Supply Chains Card ---
@@ -1120,6 +1172,7 @@ async fn main() {
     let mut escape_menu = EscapeMenu::new();
     let mut settings_menu = SettingsMenu::new();
     let mut node_menu = NodeMenu::new();
+    let mut intersection_menu = IntersectionMenu::new();
     let mut accumulator = 0.0f32;
     let mut preview_accum = 0.0f32;
     let mut autosave_timer = 0.0f32;
@@ -1167,6 +1220,7 @@ async fn main() {
                             camera_rig = session.camera_rig;
                             front_page.set_save_summary(Some(summary));
                             node_menu.dismiss();
+                            intersection_menu.dismiss();
                             escape_menu.dismiss();
                             settings_menu.dismiss();
                             accumulator = 0.0;
@@ -1211,6 +1265,7 @@ async fn main() {
                         &preview_graph,
                         &preview_logistics,
                         &preview_sim,
+                        None,
                         None,
                         None,
                     );
@@ -1262,6 +1317,7 @@ async fn main() {
                         sim = new_sim;
                         paused_farm_rates.clear();
                         node_menu.dismiss();
+                        intersection_menu.dismiss();
                         escape_menu.dismiss();
                         settings_menu.dismiss();
                         accumulator = 0.0;
@@ -1316,6 +1372,7 @@ async fn main() {
                             &preview_sim,
                             None,
                             None,
+                            None,
                             Some(layout.map_viewport),
                         );
                     }
@@ -1336,12 +1393,14 @@ async fn main() {
 
                 let top_left_rect = top_left_hud_rect(prev_has_hover_hint);
                 let top_right_rect = top_right_hud_rect(top_left_rect);
+                let intersection_rect = intersection_menu.panel_rect();
                 let (bottom_bar_rect, _) = bottom_controls_bar_rect();
                 let settings_btn_rect = settings_button_rect();
 
                 let mouse_screen = Vec2::from(mouse_position());
                 let over_hud = top_left_rect.contains(mouse_screen)
                     || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
+                    || intersection_rect.contains(mouse_screen)
                     || bottom_bar_rect.contains(mouse_screen)
                     || settings_btn_rect.contains(mouse_screen);
 
@@ -1360,16 +1419,21 @@ async fn main() {
                     hud_mouse_captured = false;
                 }
 
-                // Coordinate Settings modal, Escape Menu (1: Main Menu, 2: Settings), and Node Menu.
+                // Coordinate Settings modal, Escape Menu (1: Main Menu, 2: Settings), Node Menu,
+                // and the left-side Intersection tool palette.
                 let prev_settings = settings;
                 let mut node_outcome = NodeMenuOutcome::default();
                 let mut escape_outcome = EscapeMenuOutcome::default();
                 let mut settings_outcome = SettingsFrameOutcome::default();
+                let mut intersection_outcome =
+                    intersection_menu::IntersectionMenuOutcome::default();
 
                 if settings_menu.is_open {
+                    intersection_menu.clear_transient_state();
                     settings_outcome =
                         settings_menu.update_with_options(&mut settings, true, true, true, false);
                 } else if escape_menu.is_open {
+                    intersection_menu.clear_transient_state();
                     escape_outcome = escape_menu.update();
                     match escape_outcome.action {
                         EscapeMenuAction::MainMenu => {
@@ -1384,6 +1448,7 @@ async fn main() {
                         EscapeMenuAction::None | EscapeMenuAction::Closed => {}
                     }
                 } else if node_menu.is_open() {
+                    intersection_menu.clear_transient_state();
                     node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
                     if node_outcome.consumed_escape || node_outcome.is_open {
                         settings_outcome = SettingsFrameOutcome {
@@ -1404,15 +1469,23 @@ async fn main() {
                         }
                     }
                 } else {
-                    escape_outcome = escape_menu.update();
-                    if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
-                        settings_outcome = settings_menu.update_with_options(
-                            &mut settings,
-                            true,
-                            true,
-                            true,
-                            false,
-                        );
+                    intersection_outcome = intersection_menu.update(false);
+                    if !intersection_outcome.consumed_escape {
+                        escape_outcome = escape_menu.update();
+                        if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
+                            settings_outcome = settings_menu.update_with_options(
+                                &mut settings,
+                                true,
+                                true,
+                                true,
+                                false,
+                            );
+                        }
+                    } else {
+                        settings_outcome = SettingsFrameOutcome {
+                            cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
+                            ..Default::default()
+                        };
                     }
                 }
 
@@ -1453,6 +1526,7 @@ async fn main() {
                     );
                     autosave_timer = 0.0;
                     node_menu.dismiss();
+                    intersection_menu.dismiss();
                     escape_menu.dismiss();
                     settings_menu.dismiss();
                     camera_rig.cancel_drag();
@@ -1472,6 +1546,7 @@ async fn main() {
 
                 if settings_outcome.just_opened || escape_outcome.just_opened {
                     node_menu.dismiss();
+                    intersection_menu.clear_transient_state();
                     camera_rig.cancel_drag();
                     hud_mouse_captured = false;
                 }
@@ -1479,6 +1554,8 @@ async fn main() {
                 let ui_consumes_world = settings_outcome.consumes_world_input
                     || escape_outcome.consumes_world_input
                     || node_outcome.consumes_world_input;
+                let effective_block_camera_mouse =
+                    block_camera_mouse || intersection_outcome.consumes_mouse;
 
                 let mut hovered_node = None;
                 let mut hovered_facility = None;
@@ -1525,18 +1602,22 @@ async fn main() {
                         }
                     }
 
-                    // Camera pan/zoom, Source/Destination node menu click, & intersection rule click-to-cycle
-                    let clicked_world = camera_rig.update(
+                    // Camera pan/zoom, Source/Destination node menu click, & intersection tool placement
+                    let cam_outcome = camera_rig.update(
                         frame_dt,
                         &graph,
                         &logistics,
                         settings.scroll_sensitivity,
                         false,
-                        block_camera_mouse,
+                        effective_block_camera_mouse,
                     );
+                    if cam_outcome.right_clicked && intersection_menu.selected_tool.is_some() {
+                        intersection_menu.clear_tool();
+                    }
+
                     let camera = camera_rig.to_camera2d();
                     let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
-                    if !block_camera_mouse {
+                    if !effective_block_camera_mouse {
                         match pick_world_target(&graph, &logistics, mouse_world) {
                             Some(WorldTarget::Intersection(node_id)) => {
                                 hovered_node = Some(node_id);
@@ -1548,10 +1629,14 @@ async fn main() {
                         }
                     }
 
-                    if let Some(click_pos) = clicked_world {
+                    if let Some(click_pos) = cam_outcome.left_click_world {
                         match pick_world_target(&graph, &logistics, click_pos) {
                             Some(WorldTarget::Intersection(node_id)) => {
-                                cycle_intersection_and_clear_claims(&mut graph, &mut sim, node_id);
+                                if let Some(tool) = intersection_menu.selected_tool {
+                                    apply_intersection_rule_and_clear_claims(
+                                        &mut graph, &mut sim, node_id, tool,
+                                    );
+                                }
                             }
                             Some(WorldTarget::Facility(fid)) => {
                                 camera_rig.cancel_drag();
@@ -1567,6 +1652,8 @@ async fn main() {
                     user_paused || settings_outcome.is_open || escape_outcome.is_open;
                 let camera = camera_rig.to_camera2d();
                 let highlighted_facility = node_menu.open_facility.or(hovered_facility);
+                let any_modal_open =
+                    settings_menu.is_open || escape_menu.is_open || node_menu.is_open();
 
                 // Deterministic fixed-timestep traffic & logistics simulation update
                 if !effective_paused {
@@ -1613,10 +1700,11 @@ async fn main() {
                         &sim,
                         hovered_node,
                         highlighted_facility,
+                        intersection_menu.selected_tool,
                     );
                 }
 
-                // Screen-space facility badges, HUD telemetry, node popup, Escape menu, & settings modal.
+                // Screen-space facility badges, HUD telemetry, left intersection menu, node popup, Escape menu, & settings modal.
                 set_default_camera();
                 draw_world_labels(&camera, &logistics);
                 draw_hud(
@@ -1629,6 +1717,15 @@ async fn main() {
                     time_scale,
                     hovered_node,
                     hovered_facility,
+                    intersection_menu.selected_tool,
+                );
+                intersection_menu.draw(any_modal_open);
+                intersection_menu.draw_cursor_badge(
+                    hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
+                    !any_modal_open
+                        && !effective_block_camera_mouse
+                        && !ui_consumes_world
+                        && hovered_facility.is_none(),
                 );
                 node_menu.draw(&logistics, &sim);
                 if settings_menu.is_open {
@@ -1648,6 +1745,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use intersection_menu::IntersectionMenuLayout;
     use save::load_save_summary_from;
     use storage::GAME_SAVE_KEY;
 
@@ -1701,6 +1799,7 @@ mod tests {
         for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
             assert_eq!(a.position, b.position);
             assert_eq!(a.rule.label(), b.rule.label());
+            assert_eq!(a.rule.kind(), TrafficRuleKind::StopSign);
         }
         assert_eq!(l1.facilities.len(), 4);
         assert_eq!(l1.source().host_node, l2.source().host_node);
@@ -1736,6 +1835,16 @@ mod tests {
 
         let top_right_narrow = top_right_hud_rect_for_width(900.0, top_left).unwrap();
         assert!(!rects_overlap(top_left, top_right_narrow));
+
+        for (sw, sh) in [(1280.0, 800.0), (900.0, 600.0), (800.0, 600.0)] {
+            let side_menu = IntersectionMenuLayout::compute(sw, sh).panel;
+            assert!(!rects_overlap(top_left, side_menu));
+            if let Some(top_right) = top_right_hud_rect_for_width(sw, top_left) {
+                assert!(!rects_overlap(top_right, side_menu));
+            }
+            let bottom_bar_y = sh - 28.0 - 10.0;
+            assert!(side_menu.y + side_menu.h <= bottom_bar_y - 4.0);
+        }
     }
 
     #[test]
@@ -1875,6 +1984,57 @@ mod tests {
         }
 
         // Advance simulation with signalized host intersections and verify truck completes deliveries.
+        for _ in 0..(240 * 60) {
+            sim.update(&mut graph, &mut logistics, FIXED_DT);
+        }
+        assert!(
+            logistics.destination().total_delivered > 0,
+            "Expected Market deliveries within 240s, got {}",
+            logistics.destination().total_delivered
+        );
+    }
+
+    #[test]
+    fn selecting_roundabout_tool_applies_roundabouts_to_clicked_intersections() {
+        use road_graph::TrafficRule;
+
+        let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+        assert!(graph
+            .nodes
+            .iter()
+            .all(|n| n.rule.kind() == TrafficRuleKind::StopSign));
+
+        let mut tool_menu = IntersectionMenu::new();
+        tool_menu.select_or_toggle(TrafficRuleKind::Roundabout);
+        let selected = tool_menu.selected_tool.expect("roundabout tool active");
+
+        // Apply Roundabout directly to two clicked intersections while leaving others as 4-Way Stops.
+        let target_nodes = [0usize, logistics.destination().host_node];
+        for &nid in &target_nodes {
+            let click_pos = graph.nodes[nid].position;
+            let WorldTarget::Intersection(picked) =
+                pick_world_target(&graph, &logistics, click_pos).unwrap()
+            else {
+                panic!("expected intersection target");
+            };
+            sim.vehicles[0].claimed_node = Some(picked);
+            let applied =
+                apply_intersection_rule_and_clear_claims(&mut graph, &mut sim, picked, selected)
+                    .expect("node converts directly to roundabout");
+            assert!(matches!(applied, TrafficRule::Roundabout { .. }));
+            assert_eq!(sim.vehicles[0].claimed_node, None);
+            assert!(graph.nodes[picked].radius > graph.nodes[picked].base_radius + 2.0);
+        }
+
+        for node in &graph.nodes {
+            if target_nodes.contains(&node.id) {
+                assert_eq!(node.rule.kind(), TrafficRuleKind::Roundabout);
+            } else {
+                assert_eq!(node.rule.kind(), TrafficRuleKind::StopSign);
+            }
+        }
+
+        // Simulation runs cleanly after converting multiple intersections to roundabouts.
         for _ in 0..(120 * 60) {
             sim.update(&mut graph, &mut logistics, FIXED_DT);
         }
