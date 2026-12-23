@@ -112,6 +112,9 @@ impl TrafficLightState {
     }
 }
 
+/// Default minimum dwell time (seconds) vehicles must wait at an all-way stop sign.
+pub const DEFAULT_STOP_SIGN_MIN_TIME: f32 = 0.45;
+
 /// Placement rule governing how vehicles negotiate an [`IntersectionNode`].
 #[derive(Clone, Copy, Debug)]
 pub enum TrafficRule {
@@ -130,7 +133,7 @@ impl TrafficRule {
     pub fn cycle_next(self) -> Self {
         match self {
             TrafficRule::Yield => TrafficRule::StopSign {
-                min_stop_time: 0.45,
+                min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
             },
             TrafficRule::StopSign { .. } => {
                 TrafficRule::TrafficLight(TrafficLightState::new(SignalAxis::NorthSouth, 0.0))
@@ -558,29 +561,10 @@ impl RoadGraph {
                     origin_y + r as f32 * block_spacing,
                 );
 
-                // Assign varied Phase 1 traffic rules across the 4x4 grid:
-                // - Interior core nodes get staggered Traffic Lights (green wave demo)
-                // - Perimeter mid-edge nodes alternate 4-Way Stop Signs and Yield
-                // - Corner nodes use Yield to keep outer perimeter traffic circulating
-                let is_interior = c > 0 && c + 1 < cols && r > 0 && r + 1 < rows;
-                let is_corner = (c == 0 || c + 1 == cols) && (r == 0 || r + 1 == rows);
-
-                let rule = if is_interior {
-                    let initial_axis = if (c + r) % 2 == 0 {
-                        SignalAxis::NorthSouth
-                    } else {
-                        SignalAxis::EastWest
-                    };
-                    let offset = ((c * 3 + r * 5) % 7) as f32 * 0.85;
-                    TrafficRule::TrafficLight(TrafficLightState::new(initial_axis, offset))
-                } else if is_corner {
-                    TrafficRule::Yield
-                } else if (c + r) % 2 == 0 {
-                    TrafficRule::StopSign {
-                        min_stop_time: 0.45,
-                    }
-                } else {
-                    TrafficRule::Yield
+                // All intersections start off as all-way stops; players can click
+                // any node to cycle its rule (StopSign -> TrafficLight -> Roundabout -> Yield).
+                let rule = TrafficRule::StopSign {
+                    min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
                 };
 
                 graph
@@ -855,5 +839,34 @@ mod tests {
         let rev_before = graph.geometry_revision;
         assert!(graph.cycle_intersection_rule(0).is_some());
         assert_ne!(graph.geometry_revision, rev_before);
+    }
+
+    #[test]
+    fn all_intersections_start_as_all_way_stops() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        assert_eq!(graph.nodes.len(), 16);
+        assert!(graph.nodes.iter().all(|node| matches!(
+            node.rule,
+            TrafficRule::StopSign { min_stop_time }
+                if (min_stop_time - DEFAULT_STOP_SIGN_MIN_TIME).abs() < 1e-6
+        )));
+
+        // Verify clicking cycles StopSign -> TrafficLight -> Roundabout -> Yield -> StopSign.
+        assert!(matches!(
+            graph.cycle_intersection_rule(0),
+            Some(TrafficRule::TrafficLight(_))
+        ));
+        assert!(matches!(
+            graph.cycle_intersection_rule(0),
+            Some(TrafficRule::Roundabout { .. })
+        ));
+        assert!(matches!(
+            graph.cycle_intersection_rule(0),
+            Some(TrafficRule::Yield)
+        ));
+        assert!(matches!(
+            graph.cycle_intersection_rule(0),
+            Some(TrafficRule::StopSign { .. })
+        ));
     }
 }

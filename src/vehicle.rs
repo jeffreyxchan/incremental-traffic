@@ -1696,6 +1696,52 @@ mod tests {
     }
 
     #[test]
+    fn default_all_way_stop_halts_vehicle_before_proceeding() {
+        let mut graph = RoadGraph::new_grid(2, 2, 100.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let road_id = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 0 && e.end_node == 1)
+            .unwrap()
+            .id;
+        let stop_line = graph.edges[road_id].stop_line_distance(graph.nodes[1].radius);
+
+        let mut sim = TrafficSimulation::new(13);
+        sim.vehicles
+            .push(make_test_vehicle(0, road_id, 55.0, 14.0, VehicleRole::Ambient));
+
+        let dt = 1.0 / 60.0;
+        let mut observed_full_stop = false;
+        for _ in 0..360 {
+            sim.update(&mut graph, &mut logistics, dt);
+            let v = &sim.vehicles[0];
+            if v.road_id == road_id && v.current_speed < 0.1 && !v.intersection_cleared {
+                let front_bumper = v.distance_along_road + v.length * 0.5;
+                assert!(
+                    front_bumper <= stop_line + 0.05 && front_bumper >= stop_line - 2.5,
+                    "Vehicle stopped out of expected stop-bar zone: front={front_bumper}, stop_line={stop_line}"
+                );
+                observed_full_stop = true;
+                break;
+            }
+            assert_eq!(
+                v.road_id, road_id,
+                "Vehicle blew through default all-way stop without stopping!"
+            );
+        }
+        assert!(observed_full_stop, "Vehicle never came to a stop at the stop sign");
+
+        for _ in 0..240 {
+            sim.update(&mut graph, &mut logistics, dt);
+        }
+        assert_ne!(
+            sim.vehicles[0].road_id, road_id,
+            "Vehicle failed to proceed after dwelling at all-way stop"
+        );
+    }
+
+    #[test]
     fn truck_at_source_dispatches_early_when_full_or_after_10s_timeout() {
         let mut graph = RoadGraph::new_grid(2, 2, 95.0, 2);
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
@@ -2009,8 +2055,9 @@ mod tests {
         assert_eq!(sim.vehicles.len(), 1);
 
         let dt = 1.0 / 60.0;
-        // 180 simulated seconds -> enough for at least 2 full Farm <-> Market round trips.
-        for _ in 0..(180 * 60) {
+        // 300 simulated seconds -> enough for at least 2 full Farm <-> Market round trips
+        // when every intersection starts as an all-way stop.
+        for _ in 0..(300 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
         }
 
