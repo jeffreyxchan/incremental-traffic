@@ -1363,7 +1363,7 @@ impl NewGameUi {
             }
             rows.push((
                 format!(
-                    "Starting Funds: ${}   |   Trucks: 2   |   1 lane/dir",
+                    "Starting Funds: ${}   |   Trucks: 0   |   1 lane/dir",
                     STARTING_CREDITS
                 ),
                 muted_color,

@@ -777,6 +777,15 @@ pub const DRIVEWAY_LANE_OFFSET: f32 = 1.9;
 /// Distance (meters) along the bay exit path before a departing truck releases its bay stall.
 pub const BAY_STALL_EXIT_CLEARANCE: f32 = 8.5;
 
+/// A newly purchased delivery truck waiting in a facility's spawn queue until a bay opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedTruckSpawn {
+    pub source_id: FacilityId,
+    pub dest_id: FacilityId,
+    pub commodity: CommodityKind,
+    pub truck_type: TruckType,
+}
+
 /// A logistics hub (Farm or Market) linked to a host [`IntersectionNode`] on the road graph.
 #[derive(Clone, Debug)]
 pub struct LogisticsFacility {
@@ -809,6 +818,10 @@ pub struct LogisticsFacility {
     pub activity_pulse: f32,
     /// Truck loading/unloading bays owned by this facility.
     pub bays: Vec<BaySlot>,
+    /// FIFO queue of newly purchased trucks waiting to spawn once a bay opens at this facility.
+    pub spawn_queue: Vec<QueuedTruckSpawn>,
+    /// Fair alternation flag between `spawn_queue` and incoming driveway trucks when bays open.
+    pub prefer_spawn_queue: bool,
     /// Cached shortest-path hop distances from every graph node to `host_node`.
     pub distances_to_host: Vec<u32>,
     /// Upgrade levels purchased on this facility node.
@@ -988,6 +1001,20 @@ impl LogisticsFacility {
     /// Number of bays currently holding a truck.
     pub fn occupied_bays(&self) -> usize {
         self.bays.iter().filter(|b| !b.is_free()).count()
+    }
+
+    /// Number of newly purchased trucks waiting in this facility's spawn queue.
+    #[inline]
+    pub fn queued_spawn_count(&self) -> usize {
+        self.spawn_queue.len()
+    }
+
+    /// Number of newly purchased trucks in this facility's spawn queue assigned to `(source_id, dest_id)`.
+    pub fn queued_spawns_for_route(&self, source_id: FacilityId, dest_id: FacilityId) -> usize {
+        self.spawn_queue
+            .iter()
+            .filter(|q| q.source_id == source_id && q.dest_id == dest_id)
+            .count()
     }
 
     /// Symmetrically distributes bay stalls inside the facility's loading courtyard and builds
@@ -1339,6 +1366,8 @@ impl LogisticsWorld {
                 bays: (0..INITIAL_FACILITY_BAYS)
                     .map(|_| BaySlot::new(block_center, Vec2::Y))
                     .collect(),
+                spawn_queue: Vec::new(),
+                prefer_spawn_queue: true,
                 distances_to_host: graph.distances_to(host_node),
                 upgrades: FacilityUpgrades::default(),
             };
@@ -1369,6 +1398,8 @@ impl LogisticsWorld {
             bays: (0..INITIAL_FACILITY_BAYS)
                 .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
                 .collect(),
+            spawn_queue: Vec::new(),
+            prefer_spawn_queue: true,
             distances_to_host: graph.distances_to(dst_host),
             upgrades: FacilityUpgrades::default(),
         };
@@ -1705,6 +1736,8 @@ impl LogisticsWorld {
                     bays: (0..INITIAL_FACILITY_BAYS)
                         .map(|_| BaySlot::new(src_center, Vec2::Y))
                         .collect(),
+                    spawn_queue: Vec::new(),
+                    prefer_spawn_queue: true,
                     distances_to_host: Vec::new(),
                     upgrades: FacilityUpgrades::default(),
                 };
@@ -1954,6 +1987,8 @@ impl LogisticsWorld {
                     bays: (0..INITIAL_FACILITY_BAYS)
                         .map(|_| BaySlot::new(src_center, Vec2::Y))
                         .collect(),
+                    spawn_queue: Vec::new(),
+                    prefer_spawn_queue: true,
                     distances_to_host: Vec::new(),
                     upgrades: FacilityUpgrades::default(),
                 };
@@ -1980,6 +2015,8 @@ impl LogisticsWorld {
                     bays: (0..INITIAL_FACILITY_BAYS)
                         .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
                         .collect(),
+                    spawn_queue: Vec::new(),
+                    prefer_spawn_queue: true,
                     distances_to_host: Vec::new(),
                     upgrades: FacilityUpgrades::default(),
                 };
@@ -2306,6 +2343,28 @@ impl LogisticsWorld {
         self.routes
             .iter()
             .find(|r| r.source_id == source_id && r.dest_id == dest_id)
+    }
+
+    /// Total newly purchased trucks currently queued across facilities for `(source_id, dest_id)`.
+    pub fn queued_spawns_for_route(&self, source_id: FacilityId, dest_id: FacilityId) -> usize {
+        self.facilities
+            .iter()
+            .map(|f| f.queued_spawns_for_route(source_id, dest_id))
+            .sum()
+    }
+
+    /// Total newly purchased trucks currently queued across facilities for `commodity`.
+    pub fn queued_spawns_for_commodity(&self, commodity: CommodityKind) -> usize {
+        self.facilities
+            .iter()
+            .flat_map(|f| f.spawn_queue.iter())
+            .filter(|q| q.commodity == commodity)
+            .count()
+    }
+
+    /// Total newly purchased trucks waiting in spawn queues across all facilities.
+    pub fn total_queued_spawns(&self) -> usize {
+        self.facilities.iter().map(|f| f.spawn_queue.len()).sum()
     }
 
     /// Returns the active single directed path for a truck belonging to `(source_id, dest_id)`

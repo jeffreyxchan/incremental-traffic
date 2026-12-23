@@ -2482,6 +2482,39 @@ impl InstancedWorldRenderer {
                     ));
                 }
             }
+
+            if !facility.spawn_queue.is_empty() {
+                let visible = facility.spawn_queue.len().min(6);
+                let queue_x = -half + 5.0;
+                let step_y = 2.8f32;
+                let top_y = half - 4.6;
+                let tray_h = visible as f32 * step_y + 2.2;
+                let tray_cy = top_y - 0.5 * (visible.saturating_sub(1) as f32 * step_y);
+                let tray_pos = facility.to_world(Vec2::new(queue_x, tray_cy));
+                self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
+                    tray_pos,
+                    Vec2::new(6.8, tray_h),
+                    fwd,
+                    [0.08, 0.11, 0.16, 0.90],
+                ));
+                let pip_col = if facility.commodity == CommodityKind::Square {
+                    [0.42, 0.84, 1.0, 0.95]
+                } else {
+                    [0.98, 0.80, 0.34, 0.95]
+                };
+                for idx in 0..visible {
+                    let pip_y = top_y - idx as f32 * step_y;
+                    let pip_pos = facility.to_world(Vec2::new(queue_x, pip_y));
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::vehicle(
+                        pip_pos,
+                        4.8,
+                        1.75,
+                        fwd,
+                        pip_col,
+                        0.0,
+                    ));
+                }
+            }
         }
 
         // 4. All active vehicles (both on-road and docked inside bays) + visible Circle/Square cargo.

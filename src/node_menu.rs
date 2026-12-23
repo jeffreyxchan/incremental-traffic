@@ -203,7 +203,20 @@ impl NodeMenu {
                         } else if logistics.credits < offer.cost {
                             self.set_feedback(format!("Need ${} for {}", offer.cost, offer.title));
                         } else if logistics.buy_upgrade(facility_id, *kind, graph) {
-                            self.set_feedback(format!("Upgraded {}!", offer.title));
+                            if *kind == NodeUpgradeKind::AddBay {
+                                let spawned =
+                                    sim.spawn_queued_trucks_for_facility(logistics, facility_id);
+                                if spawned > 0 {
+                                    self.set_feedback(format!(
+                                        "Upgraded {}! {} queued truck(s) entered bay",
+                                        offer.title, spawned
+                                    ));
+                                } else {
+                                    self.set_feedback(format!("Upgraded {}!", offer.title));
+                                }
+                            } else {
+                                self.set_feedback(format!("Upgraded {}!", offer.title));
+                            }
                         }
                     }
                     return NodeMenuOutcome {
@@ -220,13 +233,14 @@ impl NodeMenu {
                 for &(kind, type_btn) in &row.type_buttons {
                     if type_btn.contains(mouse) {
                         if let Some(route) = logistics.routes.get(row.route_id).cloned() {
-                            let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
+                            let total_trucks =
+                                sim.total_trucks_on_route(logistics, route.source_id, route.dest_id);
                             if !logistics.is_truck_licensed(kind) {
                                 self.set_feedback(format!(
                                     "License {} in bottom-left Truck Menu first",
                                     kind.label()
                                 ));
-                            } else if active_trucks == 0 {
+                            } else if total_trucks == 0 {
                                 if logistics.set_empty_route_truck_type(row.route_id, kind, 0) {
                                     self.set_selected_type(row.route_id, kind);
                                     self.set_feedback(format!(
@@ -246,10 +260,10 @@ impl NodeMenu {
                                 self.set_selected_type(row.route_id, kind);
                                 if kind != route.truck_type {
                                     let up_cost =
-                                        route.upgrade_all_trucks_cost(active_trucks, kind);
+                                        route.upgrade_all_trucks_cost(total_trucks, kind);
                                     self.set_feedback(format!(
                                         "Upgrade all {} trucks (${}) before adding {}",
-                                        active_trucks,
+                                        total_trucks,
                                         up_cost,
                                         kind.short_label()
                                     ));
@@ -267,14 +281,15 @@ impl NodeMenu {
 
                 if row.upgrade_all_button.contains(mouse) {
                     if let Some(route) = logistics.routes.get(row.route_id).cloned() {
-                        let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
-                        let selected = self.selected_type_for(&route, logistics, active_trucks);
-                        if active_trucks > 0 && selected != route.truck_type {
-                            let cost = route.upgrade_all_trucks_cost(active_trucks, selected);
+                        let total_trucks =
+                            sim.total_trucks_on_route(logistics, route.source_id, route.dest_id);
+                        let selected = self.selected_type_for(&route, logistics, total_trucks);
+                        if total_trucks > 0 && selected != route.truck_type {
+                            let cost = route.upgrade_all_trucks_cost(total_trucks, selected);
                             if logistics.credits < cost {
                                 self.set_feedback(format!(
                                     "Need ${} to upgrade {} trucks",
-                                    cost, active_trucks
+                                    cost, total_trucks
                                 ));
                             } else if sim.upgrade_all_route_trucks(
                                 graph,
@@ -285,7 +300,7 @@ impl NodeMenu {
                                 self.set_selected_type(row.route_id, selected);
                                 self.set_feedback(format!(
                                     "Upgraded {} trucks to {}!",
-                                    active_trucks,
+                                    total_trucks,
                                     selected.label()
                                 ));
                             }
@@ -301,9 +316,10 @@ impl NodeMenu {
 
                 if row.add_truck_button.contains(mouse) {
                     if let Some(route) = logistics.routes.get(row.route_id).cloned() {
-                        let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
-                        let selected = self.selected_type_for(&route, logistics, active_trucks);
-                        if active_trucks > 0 && selected != route.truck_type {
+                        let total_trucks =
+                            sim.total_trucks_on_route(logistics, route.source_id, route.dest_id);
+                        let selected = self.selected_type_for(&route, logistics, total_trucks);
+                        if total_trucks > 0 && selected != route.truck_type {
                             self.set_feedback(format!(
                                 "Upgrade all trucks to {} first!",
                                 selected.short_label()
@@ -312,21 +328,45 @@ impl NodeMenu {
                             let cost = route.next_truck_cost_for(selected);
                             if logistics.credits < cost {
                                 self.set_feedback(format!("Need ${} to add truck", cost));
-                            } else if sim.purchase_and_spawn_route_truck_of_type(
-                                graph,
-                                logistics,
-                                row.route_id,
-                                selected,
-                            ) {
-                                let total = sim.trucks_on_route(route.source_id, route.dest_id);
-                                self.set_feedback(format!(
-                                    "Added {} #{} on {}",
-                                    selected.short_label(),
-                                    total,
-                                    route.name
-                                ));
                             } else {
-                                self.set_feedback("No open bay or lane to spawn truck");
+                                match sim.purchase_and_spawn_route_truck_of_type_at(
+                                    graph,
+                                    logistics,
+                                    row.route_id,
+                                    selected,
+                                    facility_id,
+                                ) {
+                                    Some(spawned_in_bay) => {
+                                        let total = sim.total_trucks_on_route(
+                                            logistics,
+                                            route.source_id,
+                                            route.dest_id,
+                                        );
+                                        let fac_name = logistics.facilities[facility_id].name.as_str();
+                                        if spawned_in_bay {
+                                            self.set_feedback(format!(
+                                                "Spawned {} #{} at {} bay ({})",
+                                                selected.short_label(),
+                                                total,
+                                                fac_name,
+                                                route.name
+                                            ));
+                                        } else {
+                                            let q_len = logistics.facilities[facility_id]
+                                                .queued_spawn_count();
+                                            self.set_feedback(format!(
+                                                "Bays full — {} #{} queued at {} ({} in queue)",
+                                                selected.short_label(),
+                                                total,
+                                                fac_name,
+                                                q_len
+                                            ));
+                                        }
+                                    }
+                                    None => {
+                                        self.set_feedback("Unable to add truck for this route");
+                                    }
+                                }
                             }
                         }
                     }
@@ -576,27 +616,36 @@ impl NodeMenu {
         let sb = layout.stats_bar;
         draw_rectangle(sb.x, sb.y, sb.w, sb.h, Color::new(0.085, 0.118, 0.172, 0.95));
         draw_rectangle_lines(sb.x, sb.y, sb.w, sb.h, 1.0, Color::new(0.20, 0.30, 0.42, 0.75));
+        let queued_here = facility.queued_spawn_count();
+        let bay_label = if queued_here > 0 {
+            format!(
+                "Bays: {}/{} (+{}Q)",
+                facility.occupied_bays(),
+                facility.bays.len(),
+                queued_here
+            )
+        } else {
+            format!("Bays: {}/{}", facility.occupied_bays(), facility.bays.len())
+        };
         let stats_line = match facility.kind {
             FacilityKind::Source => format!(
-                "Node #{:02} | Produces: {} ({:.2}/s) | Stock: {}/{} | Bays: {}/{}",
+                "Node #{:02} | Produces: {} ({:.2}/s) | Stock: {}/{} | {}",
                 facility.host_node,
                 facility.commodity.label(),
                 facility.production_rate,
                 facility.inventory,
                 facility.max_inventory,
-                facility.occupied_bays(),
-                facility.bays.len()
+                bay_label
             ),
             FacilityKind::Destination => format!(
-                "Node #{:02} | Accepts: {} | Delivered: {} | {:.1}/min | Bays: {}/{}",
+                "Node #{:02} | Accepts: {} | Delivered: {} | {:.1}/min | {}",
                 facility.host_node,
                 facility.commodity.label(),
                 facility.total_delivered,
                 logistics
                     .delivery_rate_for(facility.commodity)
                     .circles_per_minute,
-                facility.occupied_bays(),
-                facility.bays.len()
+                bay_label
             ),
         };
         draw_text(&stats_line, sb.x + 10.0, sb.y + 20.0, 14.0, muted_color);
@@ -706,9 +755,14 @@ impl NodeMenu {
             let card_rect = row.card_rect;
             let add_btn = &row.add_truck_button;
             let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
-            let selected_type = self.selected_type_for(route, logistics, active_trucks);
-            let needs_uniform_upgrade = active_trucks > 0 && selected_type != route.truck_type;
-            let upgrade_cost = route.upgrade_all_trucks_cost(active_trucks, selected_type);
+            let queued_route = logistics.queued_spawns_for_route(route.source_id, route.dest_id);
+            let total_route_trucks = active_trucks + queued_route;
+            let queued_here =
+                logistics.facilities[facility_id].queued_spawns_for_route(route.source_id, route.dest_id);
+            let selected_type = self.selected_type_for(route, logistics, total_route_trucks);
+            let needs_uniform_upgrade =
+                total_route_trucks > 0 && selected_type != route.truck_type;
+            let upgrade_cost = route.upgrade_all_trucks_cost(total_route_trucks, selected_type);
             let add_cost = route.next_truck_cost_for(selected_type);
             let affordable_add = !needs_uniform_upgrade && logistics.credits >= add_cost;
             let btn_hovered = add_btn.contains(mouse) && affordable_add;
@@ -743,11 +797,16 @@ impl NodeMenu {
                 CommodityKind::Square => square_farm_color,
             };
             if compact_card {
+                let truck_label = if queued_route > 0 {
+                    format!("{active_trucks} (+{queued_route}Q)")
+                } else {
+                    active_trucks.to_string()
+                };
                 draw_text(
                     &format!(
                         "{}  |  Trucks: {}  |  {} ({} max) · {:.0}s",
                         route.commodity.label(),
-                        active_trucks,
+                        truck_label,
                         route.truck_type.short_label(),
                         route.truck_type.capacity(),
                         BAY_TIMEOUT_SECONDS
@@ -758,12 +817,32 @@ impl NodeMenu {
                     route_col,
                 );
             } else {
-                draw_text(
-                    &format!(
+                let truck_line = if queued_route > 0 {
+                    if queued_here == queued_route {
+                        format!(
+                            "Shape: {}  |  Trucks: {} (+{} Queued)",
+                            route.commodity.label(),
+                            active_trucks,
+                            queued_route
+                        )
+                    } else {
+                        format!(
+                            "Shape: {}  |  Trucks: {} (+{}Q, {} here)",
+                            route.commodity.label(),
+                            active_trucks,
+                            queued_route,
+                            queued_here
+                        )
+                    }
+                } else {
+                    format!(
                         "Shape: {}  |  Active Trucks: {}",
                         route.commodity.label(),
                         active_trucks
-                    ),
+                    )
+                };
+                draw_text(
+                    &truck_line,
                     card_rect.x + 12.0,
                     card_rect.y + 36.0,
                     13.5,

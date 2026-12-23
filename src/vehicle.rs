@@ -8,8 +8,8 @@
 use macroquad::math::Vec2;
 
 use crate::logistics::{
-    BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsWorld, RouteDirection, RouteId,
-    TruckType, BAY_STALL_EXIT_CLEARANCE, BAY_TIMEOUT_SECONDS,
+    BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsWorld, QueuedTruckSpawn,
+    RouteDirection, RouteId, TruckType, BAY_STALL_EXIT_CLEARANCE, BAY_TIMEOUT_SECONDS,
 };
 pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
@@ -443,6 +443,10 @@ impl TrafficSimulation {
     ) {
         self.vehicles.clear();
         self.total_trips_completed = 0;
+        for fac in &mut logistics.facilities {
+            fac.spawn_queue.clear();
+            fac.prefer_spawn_queue = true;
+        }
 
         let mut next_id = 0usize;
 
@@ -689,6 +693,10 @@ impl TrafficSimulation {
         graph.update_intersections(dt);
         logistics.update(graph, dt);
 
+        // Drain any facility spawn queues whose bays are already free before early-returning
+        // when no active vehicles are yet on the map.
+        self.process_facility_spawn_queues(graph, logistics, false);
+
         if self.vehicles.is_empty() {
             return;
         }
@@ -700,8 +708,10 @@ impl TrafficSimulation {
         //    and starting bay exit onto the facility exit loop).
         self.update_docked_trucks(graph, logistics, dt);
 
-        // 4. Advance trucks entering facility driveways and parking into bays.
+        // 4. Advance trucks entering facility driveways and parking into bays (fairly alternating
+        //    any newly freed bay between waiting entering trucks and facility spawn queues).
         self.rebuild_roundabout_occupants(graph, logistics);
+        self.process_facility_spawn_queues(graph, logistics, true);
         self.update_facility_entering(graph, logistics, dt);
 
         // 5. Update wait timers, snapshot roundabout occupants/waiters, and grant intersection
@@ -1331,6 +1341,9 @@ impl TrafficSimulation {
                 }
             }
         }
+
+        // Populate bays freed by exiting trucks during step 6 on the very same tick.
+        self.process_facility_spawn_queues(graph, logistics, false);
     }
 
     /// Returns `(rear_dist, speed)` of the earliest truck currently on `facility_id`'s inbound driveway.
@@ -4005,7 +4018,19 @@ impl TrafficSimulation {
             .count()
     }
 
-    /// Returns true if every active truck on `(source_id, dest_id)` matches `expected_type`.
+    /// Counts all delivery trucks owned by `(source_id -> dest_id)`, including trucks waiting
+    /// in any facility's spawn queue until a bay opens.
+    pub fn total_trucks_on_route(
+        &self,
+        logistics: &LogisticsWorld,
+        source_id: FacilityId,
+        dest_id: FacilityId,
+    ) -> usize {
+        self.trucks_on_route(source_id, dest_id)
+            + logistics.queued_spawns_for_route(source_id, dest_id)
+    }
+
+    /// Returns true if every active and queued truck on `(source_id, dest_id)` matches `expected_type`.
     pub fn route_trucks_uniform_of_type(
         &self,
         source_id: FacilityId,
@@ -4019,8 +4044,8 @@ impl TrafficSimulation {
             .all(|t| t.truck_type == expected_type && t.max_load == expected_type.capacity())
     }
 
-    /// Upgrades all trucks currently assigned to `route_id` uniformly to `to_type`.
-    /// If the route currently has 0 active trucks, switches its assigned type for free.
+    /// Upgrades all active and queued trucks currently assigned to `route_id` uniformly to `to_type`.
+    /// If the route currently has 0 active or queued trucks, switches its assigned type for free.
     pub fn upgrade_all_route_trucks(
         &mut self,
         graph: &RoadGraph,
@@ -4031,9 +4056,9 @@ impl TrafficSimulation {
         let Some(route) = logistics.routes.get(route_id) else {
             return false;
         };
-        let active_trucks = self.trucks_on_route(route.source_id, route.dest_id);
+        let total_trucks = self.total_trucks_on_route(logistics, route.source_id, route.dest_id);
         let Some((src, dst, new_type, _cost)) =
-            logistics.try_upgrade_route_trucks(route_id, active_trucks, to_type)
+            logistics.try_upgrade_route_trucks(route_id, total_trucks, to_type)
         else {
             return false;
         };
@@ -4042,6 +4067,14 @@ impl TrafficSimulation {
         let new_width = new_type.width();
         let new_color = new_type.chassis_color();
         let new_cap = new_type.capacity();
+
+        for fac in &mut logistics.facilities {
+            for q in &mut fac.spawn_queue {
+                if q.source_id == src && q.dest_id == dst {
+                    q.truck_type = new_type;
+                }
+            }
+        }
 
         for v in &mut self.vehicles {
             let VehicleRole::DeliveryTruck(mut truck) = v.role else {
@@ -4095,23 +4128,30 @@ impl TrafficSimulation {
         true
     }
 
-    /// Purchases and spawns a new delivery truck of the route's current uniform type.
-    #[cfg(test)]
+    /// Purchases and spawns a new delivery truck of the route's current uniform type from its Source.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn purchase_and_spawn_route_truck(
         &mut self,
         graph: &RoadGraph,
         logistics: &mut LogisticsWorld,
         route_id: RouteId,
     ) -> bool {
-        let Some(route_type) = logistics.routes.get(route_id).map(|r| r.truck_type) else {
+        let Some(route) = logistics.routes.get(route_id) else {
             return false;
         };
-        self.purchase_and_spawn_route_truck_of_type(graph, logistics, route_id, route_type)
+        self.purchase_and_spawn_route_truck_of_type_at(
+            graph,
+            logistics,
+            route_id,
+            route.truck_type,
+            route.source_id,
+        )
+        .is_some()
     }
 
-    /// Purchases and spawns a new delivery truck of `requested_type` on `route_id`.
-    /// Enforces route uniformity: if active trucks already run on the route with a different type,
-    /// returns `false` until [`Self::upgrade_all_route_trucks`] is executed first.
+    /// Purchases and spawns a new delivery truck of `requested_type` on `route_id` from its Source
+    /// (spawning inside an open Source bay immediately, or queuing at the Source until a bay opens).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn purchase_and_spawn_route_truck_of_type(
         &mut self,
         graph: &RoadGraph,
@@ -4119,141 +4159,292 @@ impl TrafficSimulation {
         route_id: RouteId,
         requested_type: TruckType,
     ) -> bool {
-        if !logistics.is_truck_licensed(requested_type) {
-            return false;
-        }
-        let Some(route) = logistics.routes.get(route_id) else {
+        let Some(source_id) = logistics.routes.get(route_id).map(|r| r.source_id) else {
             return false;
         };
+        self.purchase_and_spawn_route_truck_of_type_at(
+            graph,
+            logistics,
+            route_id,
+            requested_type,
+            source_id,
+        )
+        .is_some()
+    }
+
+    /// Purchases and spawns a new delivery truck of the route's current type from `origin_facility_id`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn purchase_and_spawn_route_truck_at(
+        &mut self,
+        graph: &RoadGraph,
+        logistics: &mut LogisticsWorld,
+        route_id: RouteId,
+        origin_facility_id: FacilityId,
+    ) -> Option<bool> {
+        let route_type = logistics.routes.get(route_id)?.truck_type;
+        self.purchase_and_spawn_route_truck_of_type_at(
+            graph,
+            logistics,
+            route_id,
+            route_type,
+            origin_facility_id,
+        )
+    }
+
+    /// Purchases a new delivery truck of `requested_type` on `route_id` from `origin_facility_id`.
+    /// Enforces route uniformity across active and queued trucks; spawns directly inside an open
+    /// bay at `origin_facility_id`, or places the truck into `origin_facility_id`'s spawn queue.
+    ///
+    /// Returns:
+    /// - `Some(true)` if the purchased truck spawned immediately into an open bay,
+    /// - `Some(false)` if the purchased truck was placed into the building's spawn queue,
+    /// - `None` if invalid, unlicensed, non-uniform, or insufficient credits.
+    pub fn purchase_and_spawn_route_truck_of_type_at(
+        &mut self,
+        _graph: &RoadGraph,
+        logistics: &mut LogisticsWorld,
+        route_id: RouteId,
+        requested_type: TruckType,
+        origin_facility_id: FacilityId,
+    ) -> Option<bool> {
+        if !logistics.is_truck_licensed(requested_type) {
+            return None;
+        }
+        let route = logistics.routes.get(route_id)?;
         let source_id = route.source_id;
         let dest_id = route.dest_id;
+        if origin_facility_id != source_id && origin_facility_id != dest_id {
+            return None;
+        }
+        let total_count = self.total_trucks_on_route(logistics, source_id, dest_id);
         let active_count = self.trucks_on_route(source_id, dest_id);
-        if active_count > 0
+        let queued_uniform = logistics
+            .facilities
+            .iter()
+            .flat_map(|f| f.spawn_queue.iter())
+            .filter(|q| q.source_id == source_id && q.dest_id == dest_id)
+            .all(|q| q.truck_type == requested_type);
+        if total_count > 0
             && (route.truck_type != requested_type
-                || !self.route_trucks_uniform_of_type(source_id, dest_id, requested_type))
+                || (active_count > 0
+                    && !self.route_trucks_uniform_of_type(source_id, dest_id, requested_type))
+                || !queued_uniform)
         {
-            return false;
+            return None;
         }
-        if active_count == 0 && route.truck_type != requested_type {
+        if total_count == 0 && route.truck_type != requested_type {
             if !logistics.set_empty_route_truck_type(route_id, requested_type, 0) {
-                return false;
+                return None;
             }
-        }
-
-        let cost = logistics.routes[route_id].next_truck_cost();
-        if logistics.credits < cost {
-            return false;
-        }
-
-        let truck_len = requested_type.length();
-        // Verify spawn room (free Source bay or open road lane) before charging credits.
-        let has_free_bay = logistics.facilities[source_id].find_free_bay().is_some();
-        let fallback_road_spot = if has_free_bay {
-            None
-        } else {
-            self.rebuild_lane_buckets(graph);
-            self.find_clear_spawn_spot_near(
-                graph,
-                logistics.facilities[source_id].host_node,
-                truck_len,
-            )
-        };
-
-        if !has_free_bay && fallback_road_spot.is_none() {
-            return false;
         }
 
         let Some((src, dst, commodity, truck_type)) = logistics.try_purchase_route_truck(route_id)
         else {
-            return false;
+            return None;
         };
 
+        let spawn = QueuedTruckSpawn {
+            source_id: src,
+            dest_id: dst,
+            commodity,
+            truck_type,
+        };
+        logistics.facilities[origin_facility_id]
+            .spawn_queue
+            .push(spawn);
+        self.spawn_queued_trucks_for_facility(logistics, origin_facility_id);
+        let spawned_now = logistics.facilities[origin_facility_id]
+            .spawn_queue
+            .is_empty();
+        Some(spawned_now)
+    }
+
+    /// Spawns queued trucks at `facility_id` into currently unoccupied bays in FIFO order.
+    /// Returns how many queued trucks were spawned.
+    pub fn spawn_queued_trucks_for_facility(
+        &mut self,
+        logistics: &mut LogisticsWorld,
+        facility_id: FacilityId,
+    ) -> usize {
+        let mut spawned = 0usize;
+        while logistics
+            .facilities
+            .get(facility_id)
+            .is_some_and(|f| !f.spawn_queue.is_empty() && f.find_free_bay().is_some())
+        {
+            let spawn = logistics.facilities[facility_id].spawn_queue.remove(0);
+            if self.spawn_truck_in_bay(logistics, facility_id, spawn).is_some() {
+                spawned += 1;
+            } else {
+                logistics.facilities[facility_id].spawn_queue.insert(0, spawn);
+                break;
+            }
+        }
+        spawned
+    }
+
+    /// Spawns queued trucks into newly opened facility bays, alternating fairly with incoming
+    /// trucks waiting on the facility driveway so neither side can starve under continuous load.
+    fn process_facility_spawn_queues(
+        &mut self,
+        graph: &RoadGraph,
+        logistics: &mut LogisticsWorld,
+        flip_on_yield: bool,
+    ) {
+        let fac_count = logistics.facilities.len();
+        for fid in 0..fac_count {
+            if logistics.facilities[fid].spawn_queue.is_empty() {
+                continue;
+            }
+
+            let waiting_entering = self.count_waiting_entering_trucks(graph, logistics, fid);
+            let mut free_bays = logistics.facilities[fid]
+                .bays
+                .iter()
+                .filter(|b| b.is_free())
+                .count();
+
+            while free_bays > 0 && !logistics.facilities[fid].spawn_queue.is_empty() {
+                let spawn_now = if waiting_entering == 0 || free_bays > waiting_entering {
+                    true
+                } else if logistics.facilities[fid].prefer_spawn_queue {
+                    logistics.facilities[fid].prefer_spawn_queue = false;
+                    true
+                } else {
+                    if flip_on_yield {
+                        logistics.facilities[fid].prefer_spawn_queue = true;
+                    }
+                    false
+                };
+
+                if !spawn_now {
+                    break;
+                }
+
+                let spawn = logistics.facilities[fid].spawn_queue.remove(0);
+                if self.spawn_truck_in_bay(logistics, fid, spawn).is_some() {
+                    free_bays -= 1;
+                } else {
+                    logistics.facilities[fid].spawn_queue.insert(0, spawn);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Counts trucks approaching `facility_id`'s interior bay gate that are currently eligible to
+    /// claim an open bay (`bay_index.is_none()` and past the gate threshold).
+    fn count_waiting_entering_trucks(
+        &self,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        facility_id: FacilityId,
+    ) -> usize {
+        let host_node = logistics.facilities[facility_id].host_node;
+        let host_r = graph.nodes[host_node].radius;
+        let dw_len = logistics.facilities[facility_id].driveway_length();
+
+        self.vehicles
+            .iter()
+            .filter(|v| {
+                let gate_stop_d = (dw_len - 1.2).max(host_r + v.length * 0.5 + 1.0);
+                let gate_threshold = host_r.min(gate_stop_d * 0.5);
+                matches!(
+                    v.facility_drive,
+                    Some(FacilityDrive::Entering {
+                        facility_id: fid,
+                        bay_index: None,
+                        dist,
+                        ..
+                    }) if fid == facility_id && dist >= gate_threshold
+                )
+            })
+            .count()
+    }
+
+    /// Claims a free bay at `origin_facility_id` and spawns `spawn` docked inside it.
+    fn spawn_truck_in_bay(
+        &mut self,
+        logistics: &mut LogisticsWorld,
+        origin_facility_id: FacilityId,
+        spawn: QueuedTruckSpawn,
+    ) -> Option<usize> {
+        let fac_kind = logistics.facilities.get(origin_facility_id)?.kind;
         let new_id = self.vehicles.iter().map(|v| v.id).max().map_or(0, |m| m + 1);
         let target_speed = self.truck_speed;
+        let truck_type = spawn.truck_type;
 
-        if let Some(bay_idx) =
-            logistics.facilities[src].claim_free_bay(new_id, BayActivity::Loading)
-        {
-            self.vehicles.push(Vehicle {
-                id: new_id,
-                road_id: 0,
-                lane_index: 0,
-                distance_along_road: 0.0,
-                current_speed: 0.0,
-                length: truck_type.length(),
-                width: truck_type.width(),
-                target_speed,
-                color: truck_type.chassis_color(),
-                brake_intensity: 0.0,
-                next_route: None,
-                prev_route: None,
-                prev_facility_exit: None,
-                facility_drive: None,
-                stop_wait_time: 0.0,
-                intersection_cleared: false,
-                claimed_node: None,
-                trips_completed: 0,
-                role: VehicleRole::DeliveryTruck(TruckState {
-                    source_id: src,
-                    dest_id: dst,
-                    commodity,
-                    truck_type,
-                    cargo: 0,
-                    max_load: truck_type.capacity(),
-                    phase: TruckPhase::LoadingAtSource {
+        let (bay_idx, initial_activity, initial_progress, phase) = match fac_kind {
+            FacilityKind::Source => {
+                let bay_idx = logistics.facilities[origin_facility_id]
+                    .claim_free_bay(new_id, BayActivity::Loading)?;
+                (
+                    bay_idx,
+                    BayActivity::Loading,
+                    0.0,
+                    TruckPhase::LoadingAtSource {
                         bay_index: bay_idx,
                         wait_timer: 0.0,
                         transfer_accum: 0.0,
                     },
-                    round_trips_completed: 0,
-                }),
-            });
-            return true;
+                )
+            }
+            FacilityKind::Destination => {
+                let bay_idx = logistics.facilities[origin_facility_id]
+                    .claim_free_bay(new_id, BayActivity::ReadyToExit)?;
+                (
+                    bay_idx,
+                    BayActivity::ReadyToExit,
+                    1.0,
+                    TruckPhase::WaitingToDispatch {
+                        facility_id: origin_facility_id,
+                        bay_index: bay_idx,
+                        next_phase_to_dest: false,
+                    },
+                )
+            }
+        };
+
+        if let Some(bay) = logistics.facilities[origin_facility_id]
+            .bays
+            .get_mut(bay_idx)
+        {
+            bay.activity = initial_activity;
+            bay.progress = initial_progress;
         }
 
-        if let Some((road_id, lane_index, spawn_d)) = fallback_road_spot {
-            let arrives_next =
-                graph.edges[road_id].end_node == logistics.facilities[src].host_node;
-            let next_route = if arrives_next {
-                None
-            } else {
-                self.choose_truck_route(graph, logistics, road_id, lane_index, src, dst, src)
-            };
+        self.vehicles.push(Vehicle {
+            id: new_id,
+            road_id: 0,
+            lane_index: 0,
+            distance_along_road: 0.0,
+            current_speed: 0.0,
+            length: truck_type.length(),
+            width: truck_type.width(),
+            target_speed,
+            color: truck_type.chassis_color(),
+            brake_intensity: 0.0,
+            next_route: None,
+            prev_route: None,
+            prev_facility_exit: None,
+            facility_drive: None,
+            stop_wait_time: 0.0,
+            intersection_cleared: false,
+            claimed_node: None,
+            trips_completed: 0,
+            role: VehicleRole::DeliveryTruck(TruckState {
+                source_id: spawn.source_id,
+                dest_id: spawn.dest_id,
+                commodity: spawn.commodity,
+                truck_type,
+                cargo: 0,
+                max_load: truck_type.capacity(),
+                phase,
+                round_trips_completed: 0,
+            }),
+        });
 
-            self.vehicles.push(Vehicle {
-                id: new_id,
-                road_id,
-                lane_index,
-                distance_along_road: spawn_d,
-                current_speed: 2.0,
-                length: truck_type.length(),
-                width: truck_type.width(),
-                target_speed,
-                color: truck_type.chassis_color(),
-                brake_intensity: 0.0,
-                next_route,
-                prev_route: None,
-                prev_facility_exit: None,
-                facility_drive: None,
-                stop_wait_time: 0.0,
-                intersection_cleared: false,
-                claimed_node: None,
-                trips_completed: 0,
-                role: VehicleRole::DeliveryTruck(TruckState {
-                    source_id: src,
-                    dest_id: dst,
-                    commodity,
-                    truck_type,
-                    cargo: 0,
-                    max_load: truck_type.capacity(),
-                    phase: TruckPhase::HeadingToSource,
-                    round_trips_completed: 0,
-                }),
-            });
-            return true;
-        }
-
-        false
+        Some(bay_idx)
     }
 
     /// Clears uncommitted upcoming intersection turns for trucks on `(source_id, dest_id)`
@@ -4307,60 +4498,6 @@ impl TrafficSimulation {
                 }
             }
         }
-    }
-
-    /// Finds an unobstructed road spot near `host_node` (preferring incoming roads) for spawning a truck.
-    fn find_clear_spawn_spot_near(
-        &self,
-        graph: &RoadGraph,
-        host_node: NodeId,
-        truck_len: f32,
-    ) -> Option<(RoadId, LaneIndex, f32)> {
-        // Prefer incoming roads into the facility's host node so the truck queues right outside.
-        for &road_id in &graph.nodes[host_node].incoming_roads {
-            let edge = &graph.edges[road_id];
-            let start_r = graph.nodes[edge.start_node].radius;
-            let spawn_d = edge.entry_clearance_distance(start_r) + 2.0;
-            for lane in &edge.lanes {
-                if self.lane_entry_is_clear(road_id, lane.index, spawn_d, truck_len) {
-                    return Some((road_id, lane.index, spawn_d));
-                }
-            }
-        }
-        // Fallback: any clear edge on the graph.
-        for edge in &graph.edges {
-            let start_r = graph.nodes[edge.start_node].radius;
-            let spawn_d = edge.entry_clearance_distance(start_r) + 2.0;
-            for lane in &edge.lanes {
-                if self.lane_entry_is_clear(edge.id, lane.index, spawn_d, truck_len) {
-                    return Some((edge.id, lane.index, spawn_d));
-                }
-            }
-        }
-        None
-    }
-
-    /// Returns true if no on-road vehicle occupies the entry zone around `entry_d`.
-    fn lane_entry_is_clear(
-        &self,
-        road_id: RoadId,
-        lane_index: LaneIndex,
-        entry_d: f32,
-        veh_len: f32,
-    ) -> bool {
-        let b_idx = self.bucket_index(road_id, lane_index);
-        let min_front = entry_d - veh_len * 0.5 - 2.0;
-        let max_rear = entry_d + veh_len * 0.5 + 3.0;
-
-        for &(_, vi) in &self.lane_buckets[b_idx] {
-            let other = &self.vehicles[vi];
-            let other_rear = other.distance_along_road - other.length * 0.5;
-            let other_front = other.distance_along_road + other.length * 0.5;
-            if other_front > min_front && other_rear < max_rear {
-                return false;
-            }
-        }
-        true
     }
 
     /// Picks the single deterministic outgoing `(road_id, lane_index)` leaving `curr_node`
@@ -5041,35 +5178,296 @@ mod tests {
     }
 
     #[test]
-    fn purchasing_route_trucks_spawns_into_bays_and_falls_back_to_road() {
+    fn purchasing_route_trucks_spawns_into_bays_and_queues_without_road_spawn() {
         let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         logistics.credits = 2000;
+        let src_id = logistics.source_id;
+        let dst_id = logistics.dest_id;
+        logistics.facilities[src_id].inventory = 15;
+
         let mut sim = TrafficSimulation::new(99);
-        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 0, 0);
+        assert!(sim.vehicles.is_empty());
+        assert_eq!(logistics.total_queued_spawns(), 0);
         assert_eq!(logistics.source().bays.len(), 1);
-        assert_eq!(logistics.source().occupied_bays(), 1);
-        assert_eq!(sim.trucks_on_route(logistics.source_id, logistics.dest_id), 1);
 
-        // Single Level 1 bay is occupied, so Truck #2 spawns cleanly on an approach road.
-        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
-        assert_eq!(sim.trucks_on_route(logistics.source_id, logistics.dest_id), 2);
-        assert!(sim.vehicles[1].is_on_road());
+        // Truck #1 spawns directly into Farm bay 0 and starts loading.
         assert_eq!(
-            sim.vehicles[1].as_truck().unwrap().phase,
-            TruckPhase::HeadingToSource
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(true)
         );
+        assert_eq!(sim.vehicles.len(), 1);
+        assert_eq!(logistics.source().occupied_bays(), 1);
+        assert_eq!(logistics.source().queued_spawn_count(), 0);
+        assert!(!sim.vehicles[0].is_on_road());
+        assert!(matches!(
+            sim.vehicles[0].as_truck().unwrap().phase,
+            TruckPhase::LoadingAtSource { bay_index: 0, .. }
+        ));
 
-        // Upgrading Farm to 2 bays lets Truck #3 spawn directly into the newly opened bay.
+        // Single Level 1 bay is full, so Trucks #2 and #3 wait in Farm's spawn queue rather than
+        // spawning onto random roads.
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(false)
+        );
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(false)
+        );
+        assert_eq!(sim.vehicles.len(), 1);
+        assert_eq!(logistics.source().queued_spawn_count(), 2);
+        assert_eq!(sim.total_trucks_on_route(&logistics, src_id, dst_id), 3);
+
+        // Once Truck #1 loads and exits its bay, Truck #2 automatically spawns into bay 0 to load.
+        let dt = 1.0 / 60.0;
+        let mut truck2_spawned = false;
+        for _ in 0..(40 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            if sim.vehicles.len() == 2 {
+                truck2_spawned = true;
+                break;
+            }
+        }
+        assert!(
+            truck2_spawned,
+            "Queued Truck #2 should spawn into Farm bay as soon as Truck #1 exits"
+        );
+        assert_eq!(logistics.source().queued_spawn_count(), 1);
+        assert!(!sim.vehicles[1].is_on_road());
+        assert!(matches!(
+            sim.vehicles[1].as_truck().unwrap().phase,
+            TruckPhase::LoadingAtSource { bay_index: 0, .. }
+        ));
+
+        // Continuing simulation allows Truck #3 to spawn into the opened bay as well.
+        for _ in 0..(40 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            if sim.vehicles.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(sim.vehicles.len(), 3);
+        assert_eq!(logistics.source().queued_spawn_count(), 0);
+        assert_eq!(sim.total_trucks_on_route(&logistics, src_id, dst_id), 3);
+    }
+
+    #[test]
+    fn purchasing_truck_at_destination_spawns_in_dest_bay_and_departs_to_source() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        logistics.credits = 2000;
+        let src_id = logistics.source_id;
+        let dst_id = logistics.dest_id;
+        logistics.facilities[src_id].inventory = 15;
+
+        let mut sim = TrafficSimulation::new(107);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 0, 0);
+
+        // Adding a truck from Market spawns inside Market bay 0 ready to depart to Farm.
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, dst_id),
+            Some(true)
+        );
+        assert_eq!(sim.vehicles.len(), 1);
+        assert_eq!(logistics.destination().occupied_bays(), 1);
+        assert_eq!(logistics.destination().total_delivered, 0);
+        assert_eq!(
+            sim.vehicles[0].as_truck().unwrap().phase,
+            TruckPhase::WaitingToDispatch {
+                facility_id: dst_id,
+                bay_index: 0,
+                next_phase_to_dest: false,
+            }
+        );
+        assert_eq!(sim.vehicles[0].as_truck().unwrap().round_trips_completed, 0);
+
+        // Adding a second truck at Market while bay 0 is occupied queues it at Market.
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, dst_id),
+            Some(false)
+        );
+        assert_eq!(sim.vehicles.len(), 1);
+        assert_eq!(logistics.destination().queued_spawn_count(), 1);
+
+        let dt = 1.0 / 60.0;
+        let mut truck2_spawned = false;
+        let mut any_heading_to_source = false;
+        for _ in 0..(260 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            if matches!(
+                sim.vehicles[0].as_truck().unwrap().phase,
+                TruckPhase::HeadingToSource
+            ) {
+                any_heading_to_source = true;
+            }
+            if sim.vehicles.len() == 2 {
+                truck2_spawned = true;
+            }
+            if truck2_spawned && logistics.destination().total_delivered >= 4 {
+                break;
+            }
+        }
+        assert!(any_heading_to_source);
+        assert!(truck2_spawned);
+        assert_eq!(logistics.destination().queued_spawn_count(), 0);
+        assert!(
+            logistics.destination().total_delivered >= 4,
+            "Expected trucks spawned at Market to reach Farm, load, and complete deliveries, got {}",
+            logistics.destination().total_delivered
+        );
+    }
+
+    #[test]
+    fn add_bay_upgrade_drains_queued_trucks_into_new_bay() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        logistics.credits = 2000;
+        let src_id = logistics.source_id;
+
+        let mut sim = TrafficSimulation::new(113);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 0, 0);
+
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(true)
+        );
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(false)
+        );
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(false)
+        );
+        assert_eq!(logistics.source().queued_spawn_count(), 2);
+
+        // Upgrading Farm to 2 bays + draining queued trucks fills bay 1 immediately while paused.
         assert!(logistics.buy_upgrade(
-            logistics.source_id,
+            src_id,
             crate::logistics::NodeUpgradeKind::AddBay,
             &mut graph
         ));
+        assert_eq!(sim.spawn_queued_trucks_for_facility(&mut logistics, src_id), 1);
         assert_eq!(logistics.source().bays.len(), 2);
-        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         assert_eq!(logistics.source().occupied_bays(), 2);
-        assert!(!sim.vehicles[2].is_on_road());
+        assert_eq!(logistics.source().queued_spawn_count(), 1);
+        assert_eq!(sim.vehicles.len(), 2);
+        assert!(matches!(
+            sim.vehicles[1].as_truck().unwrap().phase,
+            TruckPhase::LoadingAtSource { bay_index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn spawn_queue_and_incoming_trucks_alternate_fairly_at_bay() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        logistics.credits = 2000;
+        let src_id = logistics.source_id;
+        let dst_id = logistics.dest_id;
+        logistics.facilities[src_id].inventory = 20;
+
+        let mut sim = TrafficSimulation::new(127);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 0, 0);
+
+        // 1. Truck #0 spawns in Farm bay 0.
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(true)
+        );
+        assert_eq!(sim.vehicles[0].id, 0);
+
+        // 2. Place incoming Truck #1 outside the interior bay gate waiting for bay 0.
+        let host_node = logistics.facilities[src_id].host_node;
+        let host_r = graph.nodes[host_node].radius;
+        let dw_len = logistics.facilities[src_id].driveway_length();
+        let default_type = TruckType::DEFAULT;
+        let gate_stop_d = (dw_len - 1.2).max(host_r + default_type.length() * 0.5 + 1.0);
+        let incoming_road = graph.nodes[host_node].incoming_roads[0];
+        sim.vehicles.push(Vehicle {
+            id: 1,
+            road_id: incoming_road,
+            lane_index: 0,
+            distance_along_road: 0.0,
+            current_speed: 0.0,
+            length: default_type.length(),
+            width: default_type.width(),
+            target_speed: sim.truck_speed,
+            color: default_type.chassis_color(),
+            brake_intensity: 0.0,
+            next_route: None,
+            prev_route: None,
+            prev_facility_exit: None,
+            facility_drive: Some(FacilityDrive::Entering {
+                facility_id: src_id,
+                bay_index: None,
+                dist: gate_stop_d,
+                from_road: incoming_road,
+                from_lane: 0,
+            }),
+            stop_wait_time: 0.0,
+            intersection_cleared: false,
+            claimed_node: None,
+            trips_completed: 0,
+            role: VehicleRole::DeliveryTruck(TruckState {
+                source_id: src_id,
+                dest_id: dst_id,
+                commodity: logistics.routes[0].commodity,
+                truck_type: default_type,
+                cargo: 0,
+                max_load: default_type.capacity(),
+                phase: TruckPhase::HeadingToSource,
+                round_trips_completed: 0,
+            }),
+        });
+
+        // 3. Queue two additional trucks (#2 and #3) in Farm's spawn queue.
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(false)
+        );
+        assert_eq!(
+            sim.purchase_and_spawn_route_truck_at(&graph, &mut logistics, 0, src_id),
+            Some(false)
+        );
+        assert_eq!(logistics.facilities[src_id].spawn_queue.len(), 2);
+
+        let dt = 1.0 / 60.0;
+        let mut first_replacement: Option<usize> = None;
+        let mut second_replacement: Option<usize> = None;
+
+        for _ in 0..(90 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            let occ = logistics.facilities[src_id].bays[0].occupant;
+            if let Some(id) = occ {
+                if id != 0 && first_replacement.is_none() {
+                    first_replacement = Some(id);
+                } else if first_replacement.is_some()
+                    && Some(id) != first_replacement
+                    && second_replacement.is_none()
+                {
+                    second_replacement = Some(id);
+                    break;
+                }
+            }
+        }
+
+        // First freed slot goes to queued Truck #2 (`prefer_spawn_queue` starts true),
+        // then next freed slot goes to incoming Truck #1 instead of starving behind queued Truck #3.
+        assert_eq!(first_replacement, Some(2));
+        assert_eq!(second_replacement, Some(1));
+
+        // Incoming Truck #1 claimed bay 0 while queued Truck #3 waited cleanly for turn 3.
+        for _ in 0..(40 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            if logistics.facilities[src_id].spawn_queue.is_empty() {
+                break;
+            }
+        }
+        assert!(logistics.facilities[src_id].spawn_queue.is_empty());
+        assert_eq!(sim.vehicles.len(), 4);
     }
 
     #[test]
@@ -6750,15 +7148,43 @@ mod tests {
         assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Medium));
         assert!(!sim.upgrade_all_route_trucks(&graph, &mut logistics, 0, TruckType::Light));
 
-        let before_count = sim.trucks_on_route(route_src, route_dst);
+        let before_count = sim.total_trucks_on_route(&logistics, route_src, route_dst);
         assert!(sim.purchase_and_spawn_route_truck_of_type(
             &graph,
             &mut logistics,
             0,
             TruckType::Medium,
         ));
-        assert_eq!(sim.trucks_on_route(route_src, route_dst), before_count + 1);
+        assert_eq!(
+            sim.total_trucks_on_route(&logistics, route_src, route_dst),
+            before_count + 1
+        );
+        assert_eq!(logistics.facilities[route_src].queued_spawn_count(), 1);
+        assert_eq!(
+            logistics.facilities[route_src].spawn_queue[0].truck_type,
+            TruckType::Medium
+        );
         assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Medium));
+
+        // Upgrading the route to Heavy while a truck is queued updates both active and queued trucks.
+        logistics.credits = 2000;
+        assert!(logistics.license_truck(TruckType::Heavy));
+        assert!(sim.upgrade_all_route_trucks(&graph, &mut logistics, 0, TruckType::Heavy));
+        assert_eq!(logistics.routes[0].truck_type, TruckType::Heavy);
+        assert_eq!(
+            logistics.facilities[route_src].spawn_queue[0].truck_type,
+            TruckType::Heavy
+        );
+        assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Heavy));
+        for _ in 0..(40 * 60) {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+            if logistics.facilities[route_src].queued_spawn_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(logistics.facilities[route_src].queued_spawn_count(), 0);
+        assert_eq!(sim.trucks_on_route(route_src, route_dst), before_count + 1);
+        assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Heavy));
 
         // Expand world to expose a fresh empty route and verify it switches for free before spawning.
         logistics.credits = 1000;
