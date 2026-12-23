@@ -11,9 +11,10 @@ use macroquad::math::Vec2;
 
 use crate::logistics::{
     BayActivity, BaySlot, CommodityKind, DeliveryRateTracker, FacilityUpgrades, GoalProgression,
-    LogisticsWorld, ProgressionGoal, DEFAULT_PRODUCTION_SPEEDS, DEFAULT_PROGRESSION_GOALS,
-    MAX_FACILITY_BAYS, MAX_MAP_EXPANSIONS, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY,
-    MAX_TRANSFER_SPEED, MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
+    LogisticsWorld, ProgressionGoal, TruckType, DEFAULT_PRODUCTION_SPEEDS,
+    DEFAULT_PROGRESSION_GOALS, MAX_FACILITY_BAYS, MAX_MAP_EXPANSIONS, MAX_PRODUCTION_SPEED,
+    MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY,
+    MIN_TRANSFER_SPEED,
 };
 use crate::road_graph::{
     hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, RoadId, SignalAxis, TrafficLightState,
@@ -27,7 +28,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 5;
+pub const SAVE_FORMAT_VERSION: u32 = 6;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
 
@@ -118,7 +119,9 @@ pub struct SavedLogisticsState {
     pub square_delivery_rate: DeliveryRateTracker,
     pub progression: SavedProgressionState,
     pub facilities: Vec<SavedFacilityState>,
+    pub licensed_trucks: [bool; TruckType::COUNT],
     pub routes_trucks_purchased: Vec<u32>,
+    pub routes_truck_types: Vec<TruckType>,
     pub route_paths: Vec<SavedRoutePathState>,
 }
 
@@ -200,6 +203,11 @@ impl GameSave {
             .iter()
             .map(|r| r.trucks_purchased)
             .collect();
+        let routes_truck_types = logistics
+            .routes
+            .iter()
+            .map(|r| r.truck_type)
+            .collect();
         let route_paths = logistics
             .routes
             .iter()
@@ -238,7 +246,9 @@ impl GameSave {
                     current_goal_index: logistics.progression.current_goal_index,
                 },
                 facilities,
+                licensed_trucks: logistics.licensed_trucks,
                 routes_trucks_purchased,
+                routes_truck_types,
                 route_paths,
             },
             sim: SavedSimulationState {
@@ -312,7 +322,10 @@ impl GameSave {
         if self.logistics.facilities.len() != logistics.facilities.len() {
             return None;
         }
-        if self.logistics.routes_trucks_purchased.len() != logistics.routes.len() {
+        if self.logistics.routes_trucks_purchased.len() != logistics.routes.len()
+            || self.logistics.routes_truck_types.len() != logistics.routes.len()
+            || !self.logistics.licensed_trucks[TruckType::DEFAULT.index()]
+        {
             return None;
         }
         for &(fac_id, _) in &self.paused_farm_rates {
@@ -461,12 +474,20 @@ impl GameSave {
             fac.relayout_bays();
         }
 
-        for (route, &purchased) in logistics
+        logistics.licensed_trucks = self.logistics.licensed_trucks;
+        logistics.licensed_trucks[TruckType::DEFAULT.index()] = true;
+
+        for ((route, &purchased), &truck_type) in logistics
             .routes
             .iter_mut()
             .zip(self.logistics.routes_trucks_purchased.iter())
+            .zip(self.logistics.routes_truck_types.iter())
         {
+            if !self.logistics.licensed_trucks[truck_type.index()] {
+                return None;
+            }
             route.trucks_purchased = purchased;
+            route.truck_type = truck_type;
         }
         if !self.logistics.route_paths.is_empty() {
             if self.logistics.route_paths.len() != logistics.routes.len() {
@@ -508,6 +529,18 @@ impl GameSave {
         for v in &self.sim.vehicles {
             if !validate_vehicle(v, &graph, &logistics) {
                 return None;
+            }
+            if let VehicleRole::DeliveryTruck(t) = v.role {
+                let Some(route) = logistics
+                    .routes
+                    .iter()
+                    .find(|r| r.source_id == t.source_id && r.dest_id == t.dest_id)
+                else {
+                    return None;
+                };
+                if t.truck_type != route.truck_type {
+                    return None;
+                }
             }
         }
         sim.tick_count = self.sim.tick_count;
@@ -892,6 +925,8 @@ fn validate_vehicle(v: &Vehicle, graph: &RoadGraph, logistics: &LogisticsWorld) 
                 || t.dest_id >= logistics.facilities.len()
                 || t.commodity != logistics.facilities[t.source_id].commodity
                 || t.commodity != logistics.facilities[t.dest_id].commodity
+                || t.max_load != t.truck_type.capacity()
+                || t.cargo > t.max_load
             {
                 return false;
             }
@@ -1232,10 +1267,24 @@ fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
     }
     w.end_array();
 
+    w.field_key("licensed_trucks");
+    w.begin_array();
+    for &lic in &log.licensed_trucks {
+        w.bool(lic);
+    }
+    w.end_array();
+
     w.field_key("routes_trucks_purchased");
     w.begin_array();
     for &count in &log.routes_trucks_purchased {
         w.u64(count as u64);
+    }
+    w.end_array();
+
+    w.field_key("routes_truck_types");
+    w.begin_array();
+    for &tt in &log.routes_truck_types {
+        w.str(tt.as_str());
     }
     w.end_array();
 
@@ -1374,10 +1423,25 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         });
     }
 
+    let lic_arr = obj.get("licensed_trucks")?.as_array()?;
+    if lic_arr.len() != TruckType::COUNT {
+        return None;
+    }
+    let mut licensed_trucks = [false; TruckType::COUNT];
+    for (dst, item) in licensed_trucks.iter_mut().zip(lic_arr.iter()) {
+        *dst = item.as_bool()?;
+    }
+
     let routes_arr = obj.get("routes_trucks_purchased")?.as_array()?;
     let mut routes_trucks_purchased = Vec::with_capacity(routes_arr.len());
     for item in routes_arr {
         routes_trucks_purchased.push(item.as_u32()?);
+    }
+
+    let route_types_arr = obj.get("routes_truck_types")?.as_array()?;
+    let mut routes_truck_types = Vec::with_capacity(route_types_arr.len());
+    for item in route_types_arr {
+        routes_truck_types.push(TruckType::parse(item.as_str()?)?);
     }
 
     let route_paths = if let Some(rp_val) = obj.get("route_paths") {
@@ -1419,7 +1483,9 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         square_delivery_rate,
         progression,
         facilities,
+        licensed_trucks,
         routes_trucks_purchased,
+        routes_truck_types,
         route_paths,
     })
 }
@@ -1523,6 +1589,7 @@ fn write_vehicle(w: &mut json::Writer, v: &Vehicle) {
             w.field_u64("source_id", t.source_id as u64);
             w.field_u64("dest_id", t.dest_id as u64);
             w.field_str("commodity", commodity_str(t.commodity));
+            w.field_str("truck_type", t.truck_type.as_str());
             w.field_u64("cargo", t.cargo as u64);
             w.field_u64("max_load", t.max_load as u64);
             w.field_u64("round_trips_completed", t.round_trips_completed as u64);
@@ -1694,6 +1761,7 @@ fn read_vehicle(val: &json::Value) -> Option<Vehicle> {
                 source_id: role_obj.get("source_id")?.as_usize()?,
                 dest_id: role_obj.get("dest_id")?.as_usize()?,
                 commodity: parse_commodity(role_obj.get("commodity")?.as_str()?)?,
+                truck_type: TruckType::parse(role_obj.get("truck_type")?.as_str()?)?,
                 cargo: role_obj.get("cargo")?.as_u32()?,
                 max_load: role_obj.get("max_load")?.as_u32()?,
                 phase,
@@ -2713,6 +2781,92 @@ mod tests {
         if broken_json != encoded {
             assert!(GameSave::from_json(&broken_json).is_none());
         }
+    }
+
+    #[test]
+    fn truck_licenses_route_types_and_upgraded_trucks_round_trip() {
+        let graph = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        let mut sim = TrafficSimulation::new(17);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+
+        logistics.credits = 600;
+        assert!(logistics.license_truck(TruckType::Medium));
+        assert!(sim.upgrade_all_route_trucks(&graph, &mut logistics, 0, TruckType::Medium));
+        assert!(sim.purchase_and_spawn_route_truck_of_type(
+            &graph,
+            &mut logistics,
+            0,
+            TruckType::Medium,
+        ));
+
+        let save = GameSave::capture(
+            "harbor-7",
+            45.0,
+            Vec2::ZERO,
+            1.0,
+            false,
+            1.0,
+            &[],
+            &graph,
+            &logistics,
+            &sim,
+        );
+        let raw = save.to_json();
+        let decoded = GameSave::from_json(&raw).expect("Save with upgraded trucks should decode");
+        let restored = decoded
+            .restore_world(1)
+            .expect("Valid upgraded-truck save should restore");
+
+        assert!(restored.logistics.is_truck_licensed(TruckType::Light));
+        assert!(restored.logistics.is_truck_licensed(TruckType::Medium));
+        assert!(!restored.logistics.is_truck_licensed(TruckType::Heavy));
+        assert_eq!(restored.logistics.routes[0].truck_type, TruckType::Medium);
+        assert!(restored.sim.route_trucks_uniform_of_type(
+            restored.logistics.routes[0].source_id,
+            restored.logistics.routes[0].dest_id,
+            TruckType::Medium,
+        ));
+        assert_eq!(
+            restored
+                .sim
+                .trucks_on_route(restored.logistics.routes[0].source_id, restored.logistics.routes[0].dest_id),
+            2
+        );
+        assert_eq!(restored.sim.vehicles.len(), 3);
+
+        // Tampering a single truck to break route uniformity must be rejected on restore.
+        let mut mixed_save = decoded.clone();
+        if let Some(first_truck) = mixed_save
+            .sim
+            .vehicles
+            .iter_mut()
+            .find(|v| v.as_truck().is_some())
+        {
+            if let VehicleRole::DeliveryTruck(ref mut t) = first_truck.role {
+                t.truck_type = TruckType::Light;
+                t.max_load = TruckType::Light.capacity();
+            }
+        }
+        assert!(mixed_save.restore_world(1).is_none());
+
+        // Disabling Light license or mismatching max_load vs truck_type must be rejected.
+        let mut unlic_light = decoded.clone();
+        unlic_light.logistics.licensed_trucks[TruckType::Light.index()] = false;
+        assert!(unlic_light.restore_world(1).is_none());
+
+        let mut bad_cap = decoded;
+        if let Some(first_truck) = bad_cap
+            .sim
+            .vehicles
+            .iter_mut()
+            .find(|v| v.as_truck().is_some())
+        {
+            if let VehicleRole::DeliveryTruck(ref mut t) = first_truck.role {
+                t.max_load = 99;
+            }
+        }
+        assert!(bad_cap.restore_world(1).is_none());
     }
 }
 

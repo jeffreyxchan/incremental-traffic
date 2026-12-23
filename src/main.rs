@@ -19,6 +19,7 @@ mod road_graph;
 mod save;
 mod settings;
 mod storage;
+mod truck_menu;
 mod unlock_popup;
 mod vehicle;
 
@@ -30,7 +31,7 @@ use intersection_dialog::{
 use intersection_menu::{is_rule_unlocked, IntersectionMenu};
 use logistics::{
     CommodityKind, ExpansionStepKind, FacilityId, FacilityKind, LevelUnlockSummary, LogisticsWorld,
-    ProgressionGoal, BAY_TIMEOUT_SECONDS,
+    ProgressionGoal, TruckType, BAY_TIMEOUT_SECONDS,
 };
 use menu::{
     draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
@@ -46,8 +47,9 @@ use save::{
 };
 use settings::{GameSettings, SettingsFrameOutcome, SettingsMenu, HUD_BUTTON_WIDTH};
 use storage::{default_storage, Storage};
+use truck_menu::{TruckMenu, TruckMenuOutcome};
 use unlock_popup::{LevelUnlockPopup, LevelUnlockPopupOutcome};
-use vehicle::{TrafficSimulation, TruckPhase, TRUCK_MAX_LOAD};
+use vehicle::{TrafficSimulation, TruckPhase};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
 const FIXED_DT: f32 = 1.0 / 60.0;
@@ -1168,10 +1170,25 @@ fn draw_hud(
         }
 
         // Combined Fleet Telemetry
+        let (min_cap, max_cap) = logistics
+            .routes
+            .iter()
+            .filter(|r| r.trucks_purchased > 0)
+            .fold((u32::MAX, 0u32), |(lo, hi), r| {
+                let c = r.truck_type.capacity();
+                (lo.min(c), hi.max(c))
+            });
+        let cap_label = if max_cap == 0 {
+            format!("Cap {}", TruckType::DEFAULT.capacity())
+        } else if min_cap == max_cap {
+            format!("Cap {max_cap}")
+        } else {
+            format!("Cap {min_cap}-{max_cap}")
+        };
         draw_text(
             &format!(
-                "FLEET: {} Trucks  ({:.1} m/s | Max {} | {:.0}s)",
-                trucks.total_trucks, sim.truck_speed, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
+                "FLEET: {} Trucks  ({:.1} m/s | {} | {:.0}s)",
+                trucks.total_trucks, sim.truck_speed, cap_label, BAY_TIMEOUT_SECONDS
             ),
             log_x + 12.0,
             cursor_y,
@@ -1641,6 +1658,7 @@ async fn main() {
     let mut settings_menu = SettingsMenu::new();
     let mut node_menu = NodeMenu::new();
     let mut intersection_menu = IntersectionMenu::new();
+    let mut truck_menu = TruckMenu::new();
     let mut path_editor = PathEditor::default();
     let mut intersection_dialog = IntersectionDialog::new();
     let mut level_popup = LevelUnlockPopup::new();
@@ -1695,6 +1713,7 @@ async fn main() {
                             front_page.set_save_summary(Some(summary));
                             node_menu.dismiss();
                             intersection_menu.dismiss();
+                            truck_menu.reset();
                             path_editor.cancel();
                             intersection_dialog.dismiss();
                             level_popup.dismiss();
@@ -1805,6 +1824,7 @@ async fn main() {
                         paused_farm_rates.clear();
                         node_menu.dismiss();
                         intersection_menu.dismiss();
+                        truck_menu.reset();
                         path_editor = PathEditor::default();
                         intersection_dialog.dismiss();
                         level_popup.dismiss();
@@ -1888,6 +1908,7 @@ async fn main() {
                 let top_left_rect = top_left_hud_rect(prev_has_hover_hint);
                 let top_right_rect = top_right_hud_rect(top_left_rect, &logistics);
                 let intersection_rect = intersection_menu.panel_rect();
+                let truck_rect = truck_menu.panel_rect();
                 let (bottom_bar_rect, _) = bottom_controls_bar_rect();
                 let settings_btn_rect = settings_button_rect();
                 let expand_btn_rect = expand_button_rect();
@@ -1896,6 +1917,7 @@ async fn main() {
                 let over_hud_chrome = top_left_rect.contains(mouse_screen)
                     || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
                     || intersection_rect.contains(mouse_screen)
+                    || truck_rect.contains(mouse_screen)
                     || bottom_bar_rect.contains(mouse_screen)
                     || settings_btn_rect.contains(mouse_screen)
                     || expand_btn_rect.contains(mouse_screen)
@@ -1940,17 +1962,20 @@ async fn main() {
                 let mut settings_outcome = SettingsFrameOutcome::default();
                 let mut intersection_outcome =
                     intersection_menu::IntersectionMenuOutcome::default();
+                let mut truck_outcome = TruckMenuOutcome::default();
                 let mut dialog_outcome = IntersectionDialogOutcome::default();
 
                 intersection_menu.sanitize_selection_for_level(logistics.world_level());
 
                 if settings_menu.is_open {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     settings_outcome =
                         settings_menu.update_with_options(&mut settings, true, true, true, false);
                 } else if escape_menu.is_open {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     escape_outcome = escape_menu.update();
                     match escape_outcome.action {
@@ -1967,6 +1992,7 @@ async fn main() {
                     }
                 } else if level_popup.is_open() {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     level_popup_outcome = level_popup.update();
                     settings_outcome = SettingsFrameOutcome {
@@ -1975,6 +2001,7 @@ async fn main() {
                     };
                 } else if node_menu.is_open() {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     intersection_dialog.dismiss();
                     node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
                     if let Some(edit_req) = node_outcome.edit_request {
@@ -2005,6 +2032,7 @@ async fn main() {
                     }
                 } else if path_editor.is_active() {
                     intersection_menu.clear_transient_state();
+                    let _ = truck_menu.update(frame_dt, &mut logistics, true);
                     path_editor_outcome =
                         path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
                     if path_editor_outcome.consumed_escape
@@ -2032,6 +2060,7 @@ async fn main() {
                     let _ = path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
                     intersection_outcome =
                         intersection_menu.update(false, logistics.world_level());
+                    truck_outcome = truck_menu.update(frame_dt, &mut logistics, false);
                     if intersection_menu.selected_tool.is_some() {
                         intersection_dialog.dismiss();
                     }
@@ -2131,6 +2160,7 @@ async fn main() {
                     autosave_timer = 0.0;
                     node_menu.dismiss();
                     intersection_menu.dismiss();
+                    truck_menu.reset();
                     path_editor = PathEditor::default();
                     intersection_dialog.dismiss();
                     level_popup.dismiss();
@@ -2156,6 +2186,7 @@ async fn main() {
                 if settings_outcome.just_opened || escape_outcome.just_opened {
                     node_menu.dismiss();
                     intersection_menu.clear_transient_state();
+                    truck_menu.clear_transient_state();
                     path_editor.cancel();
                     intersection_dialog.dismiss();
                     camera_rig.cancel_drag();
@@ -2169,6 +2200,7 @@ async fn main() {
 
                 if !ui_consumes_world
                     && !intersection_outcome.consumes_mouse
+                    && !truck_outcome.consumes_mouse
                     && !dialog_outcome.consumes_mouse
                     && !settings_menu.is_open
                     && !escape_menu.is_open
@@ -2185,6 +2217,7 @@ async fn main() {
                         intersection_dialog.dismiss();
                         intersection_menu.pending_yield_node = None;
                         intersection_menu.clear_transient_state();
+                        truck_menu.clear_transient_state();
                         camera_rig.reset(&graph, &logistics);
                         renderer.invalidate_static_cache();
                         autosave_timer = 0.0;
@@ -2207,6 +2240,7 @@ async fn main() {
 
                 let effective_block_camera_mouse = block_camera_mouse
                     || intersection_outcome.consumes_mouse
+                    || truck_outcome.consumes_mouse
                     || path_editor_outcome.consumes_pointer_over_ui
                     || dialog_outcome.consumes_mouse;
 
@@ -2565,6 +2599,7 @@ async fn main() {
                     any_modal_open || path_editor.is_active(),
                     logistics.world_level(),
                 );
+                truck_menu.draw(&logistics, any_modal_open || path_editor.is_active());
                 intersection_dialog.draw(&camera, &graph, any_modal_open || path_editor.is_active());
                 intersection_menu.draw_cursor_badge(
                     hud_hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
@@ -2612,6 +2647,7 @@ mod tests {
     use intersection_menu::IntersectionMenuLayout;
     use save::load_save_summary_from;
     use storage::GAME_SAVE_KEY;
+    use truck_menu::TruckMenuLayout;
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
@@ -2732,16 +2768,22 @@ mod tests {
 
             for (sw, sh) in [(1280.0, 800.0), (900.0, 600.0), (800.0, 600.0)] {
                 let side_menu = IntersectionMenuLayout::compute(sw, sh).panel;
+                let truck_menu = TruckMenuLayout::compute(sw, sh).panel;
                 let expand_btn = expand_button_rect_for_size(sw, sh);
                 let bottom_bar_y = sh - 28.0 - 10.0;
                 assert!(!rects_overlap(top_left, side_menu));
+                assert!(!rects_overlap(top_left, truck_menu));
+                assert!(!rects_overlap(side_menu, truck_menu));
                 assert!(!rects_overlap(side_menu, expand_btn));
+                assert!(!rects_overlap(truck_menu, expand_btn));
                 assert!(expand_btn.y + expand_btn.h <= bottom_bar_y - 4.0);
                 if let Some(top_right) = top_right_hud_rect_for_width(sw, top_left, &logistics) {
                     assert!(!rects_overlap(top_right, side_menu));
+                    assert!(!rects_overlap(top_right, truck_menu));
                     assert!(!rects_overlap(top_right, expand_btn));
                 }
                 assert!(side_menu.y + side_menu.h <= bottom_bar_y - 4.0);
+                assert!(truck_menu.y + truck_menu.h <= bottom_bar_y - 4.0);
             }
         }
     }

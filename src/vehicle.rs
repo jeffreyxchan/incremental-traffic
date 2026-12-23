@@ -9,7 +9,7 @@ use macroquad::math::Vec2;
 
 use crate::logistics::{
     BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsWorld, RouteDirection, RouteId,
-    BAY_STALL_EXIT_CLEARANCE, BAY_TIMEOUT_SECONDS,
+    TruckType, BAY_STALL_EXIT_CLEARANCE, BAY_TIMEOUT_SECONDS,
 };
 pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
@@ -124,14 +124,9 @@ const AMBIENT_PRESETS: [FleetPreset; 5] = [
     },
 ];
 
-/// Distinct high-contrast chassis palette for active delivery trucks.
-const TRUCK_COLOR: [f32; 4] = [0.95, 0.96, 0.98, 1.0];
-const TRUCK_LENGTH: f32 = 7.4;
-const TRUCK_WIDTH: f32 = 2.45;
 pub const DEFAULT_TRUCK_SPEED: f32 = 13.8;
 pub const MIN_TRUCK_SPEED: f32 = 2.0;
 pub const MAX_TRUCK_SPEED: f32 = 30.0;
-pub const TRUCK_MAX_LOAD: u32 = 5;
 
 /// Clamps a configured truck speed into valid finite `[MIN_TRUCK_SPEED, MAX_TRUCK_SPEED]` bounds.
 #[inline]
@@ -179,6 +174,7 @@ pub struct TruckState {
     pub source_id: FacilityId,
     pub dest_id: FacilityId,
     pub commodity: CommodityKind,
+    pub truck_type: TruckType,
     pub cargo: u32,
     pub max_load: u32,
     pub phase: TruckPhase,
@@ -466,6 +462,7 @@ impl TrafficSimulation {
                 let source_id = route.source_id;
                 let dest_id = route.dest_id;
                 let commodity = route.commodity;
+                let truck_type = route.truck_type;
                 if let Some(bay_idx) =
                     logistics.facilities[source_id].claim_free_bay(next_id, BayActivity::Loading)
                 {
@@ -475,10 +472,10 @@ impl TrafficSimulation {
                         lane_index: 0,
                         distance_along_road: 0.0,
                         current_speed: 0.0,
-                        length: TRUCK_LENGTH,
-                        width: TRUCK_WIDTH,
+                        length: truck_type.length(),
+                        width: truck_type.width(),
                         target_speed: self.truck_speed,
-                        color: TRUCK_COLOR,
+                        color: truck_type.chassis_color(),
                         brake_intensity: 0.0,
                         next_route: None,
                         prev_route: None,
@@ -492,8 +489,9 @@ impl TrafficSimulation {
                             source_id,
                             dest_id,
                             commodity,
+                            truck_type,
                             cargo: 0,
-                            max_load: TRUCK_MAX_LOAD,
+                            max_load: truck_type.capacity(),
                             phase: TruckPhase::LoadingAtSource {
                                 bay_index: bay_idx,
                                 wait_timer: 0.0,
@@ -585,6 +583,8 @@ impl TrafficSimulation {
                     let source_id = route.source_id;
                     let dest_id = route.dest_id;
                     let commodity = route.commodity;
+                    let truck_type = route.truck_type;
+                    let max_load = truck_type.capacity();
 
                     // Alternate initial road trucks between heading to Destination (with cargo)
                     // and heading back to Source (empty) for immediate visual activity.
@@ -595,7 +595,7 @@ impl TrafficSimulation {
                         TruckPhase::HeadingToSource
                     };
                     let initial_cargo = if heading_to_dest {
-                        2 + (trucks_spawned_on_road as u32 % (TRUCK_MAX_LOAD - 1))
+                        1 + (trucks_spawned_on_road as u32 % max_load.max(1))
                     } else {
                         0
                     };
@@ -619,10 +619,10 @@ impl TrafficSimulation {
                         lane_index,
                         distance_along_road: dist,
                         current_speed: initial_speed,
-                        length: TRUCK_LENGTH,
-                        width: TRUCK_WIDTH,
+                        length: truck_type.length(),
+                        width: truck_type.width(),
                         target_speed,
-                        color: TRUCK_COLOR,
+                        color: truck_type.chassis_color(),
                         brake_intensity: 0.0,
                         next_route,
                         prev_route: None,
@@ -636,8 +636,9 @@ impl TrafficSimulation {
                             source_id,
                             dest_id,
                             commodity,
+                            truck_type,
                             cargo: initial_cargo,
-                            max_load: TRUCK_MAX_LOAD,
+                            max_load,
                             phase,
                             round_trips_completed: 0,
                         }),
@@ -4004,38 +4005,166 @@ impl TrafficSimulation {
             .count()
     }
 
-    /// Purchases and spawns a new delivery truck assigned to `route_id`.
-    /// Places the truck directly into an open Source bay when available, or onto the nearest
-    /// clear road lane heading toward the Source if all bays are currently occupied.
+    /// Returns true if every active truck on `(source_id, dest_id)` matches `expected_type`.
+    pub fn route_trucks_uniform_of_type(
+        &self,
+        source_id: FacilityId,
+        dest_id: FacilityId,
+        expected_type: TruckType,
+    ) -> bool {
+        self.vehicles
+            .iter()
+            .filter_map(|v| v.as_truck())
+            .filter(|t| t.source_id == source_id && t.dest_id == dest_id)
+            .all(|t| t.truck_type == expected_type && t.max_load == expected_type.capacity())
+    }
+
+    /// Upgrades all trucks currently assigned to `route_id` uniformly to `to_type`.
+    /// If the route currently has 0 active trucks, switches its assigned type for free.
+    pub fn upgrade_all_route_trucks(
+        &mut self,
+        graph: &RoadGraph,
+        logistics: &mut LogisticsWorld,
+        route_id: RouteId,
+        to_type: TruckType,
+    ) -> bool {
+        let Some(route) = logistics.routes.get(route_id) else {
+            return false;
+        };
+        let active_trucks = self.trucks_on_route(route.source_id, route.dest_id);
+        let Some((src, dst, new_type, _cost)) =
+            logistics.try_upgrade_route_trucks(route_id, active_trucks, to_type)
+        else {
+            return false;
+        };
+
+        let new_len = new_type.length();
+        let new_width = new_type.width();
+        let new_color = new_type.chassis_color();
+        let new_cap = new_type.capacity();
+
+        for v in &mut self.vehicles {
+            let VehicleRole::DeliveryTruck(mut truck) = v.role else {
+                continue;
+            };
+            if truck.source_id != src || truck.dest_id != dst {
+                continue;
+            }
+            let old_len = v.length;
+            v.length = new_len;
+            v.width = new_width;
+            v.color = new_color;
+
+            if new_len > old_len {
+                if v.is_on_road() && !v.intersection_cleared {
+                    let edge = &graph.edges[v.road_id];
+                    let end_r = graph.nodes[edge.end_node].radius;
+                    let stop_line_d = edge.stop_line_distance(end_r);
+                    let old_front = v.distance_along_road + old_len * 0.5;
+                    let new_front = v.distance_along_road + new_len * 0.5;
+                    if old_front <= stop_line_d + 0.15 && new_front > stop_line_d - 0.15 {
+                        v.distance_along_road = (stop_line_d - new_len * 0.5 - 0.15).max(0.0);
+                    }
+                } else if let Some(FacilityDrive::Exiting {
+                    facility_id,
+                    path_bay_index,
+                    ref mut dist,
+                    intersection_cleared: false,
+                    ..
+                }) = v.facility_drive
+                {
+                    let fac = &logistics.facilities[facility_id];
+                    let safe_bay = path_bay_index.min(fac.bays.len().max(1) - 1);
+                    let total_len = fac.outbound_total_length(safe_bay);
+                    let host_r = graph.nodes[fac.host_node].radius;
+                    let stop_line_d = (total_len - host_r - 1.2)
+                        .max(fac.bays[safe_bay].exit_to_gate.length() + 1.0);
+                    let old_front = *dist + old_len * 0.5;
+                    let new_front = *dist + new_len * 0.5;
+                    if old_front <= stop_line_d + 0.15 && new_front > stop_line_d - 0.15 {
+                        *dist = (stop_line_d - new_len * 0.5 - 0.15).max(0.0);
+                    }
+                }
+            }
+
+            truck.truck_type = new_type;
+            truck.max_load = new_cap;
+            v.role = VehicleRole::DeliveryTruck(truck);
+        }
+
+        true
+    }
+
+    /// Purchases and spawns a new delivery truck of the route's current uniform type.
+    #[cfg(test)]
     pub fn purchase_and_spawn_route_truck(
         &mut self,
         graph: &RoadGraph,
         logistics: &mut LogisticsWorld,
         route_id: RouteId,
     ) -> bool {
+        let Some(route_type) = logistics.routes.get(route_id).map(|r| r.truck_type) else {
+            return false;
+        };
+        self.purchase_and_spawn_route_truck_of_type(graph, logistics, route_id, route_type)
+    }
+
+    /// Purchases and spawns a new delivery truck of `requested_type` on `route_id`.
+    /// Enforces route uniformity: if active trucks already run on the route with a different type,
+    /// returns `false` until [`Self::upgrade_all_route_trucks`] is executed first.
+    pub fn purchase_and_spawn_route_truck_of_type(
+        &mut self,
+        graph: &RoadGraph,
+        logistics: &mut LogisticsWorld,
+        route_id: RouteId,
+        requested_type: TruckType,
+    ) -> bool {
+        if !logistics.is_truck_licensed(requested_type) {
+            return false;
+        }
         let Some(route) = logistics.routes.get(route_id) else {
             return false;
         };
         let source_id = route.source_id;
-        let cost = route.next_truck_cost();
+        let dest_id = route.dest_id;
+        let active_count = self.trucks_on_route(source_id, dest_id);
+        if active_count > 0
+            && (route.truck_type != requested_type
+                || !self.route_trucks_uniform_of_type(source_id, dest_id, requested_type))
+        {
+            return false;
+        }
+        if active_count == 0 && route.truck_type != requested_type {
+            if !logistics.set_empty_route_truck_type(route_id, requested_type, 0) {
+                return false;
+            }
+        }
+
+        let cost = logistics.routes[route_id].next_truck_cost();
         if logistics.credits < cost {
             return false;
         }
 
+        let truck_len = requested_type.length();
         // Verify spawn room (free Source bay or open road lane) before charging credits.
         let has_free_bay = logistics.facilities[source_id].find_free_bay().is_some();
         let fallback_road_spot = if has_free_bay {
             None
         } else {
             self.rebuild_lane_buckets(graph);
-            self.find_clear_spawn_spot_near(graph, logistics.facilities[source_id].host_node)
+            self.find_clear_spawn_spot_near(
+                graph,
+                logistics.facilities[source_id].host_node,
+                truck_len,
+            )
         };
 
         if !has_free_bay && fallback_road_spot.is_none() {
             return false;
         }
 
-        let Some((src, dst, commodity)) = logistics.try_purchase_route_truck(route_id) else {
+        let Some((src, dst, commodity, truck_type)) = logistics.try_purchase_route_truck(route_id)
+        else {
             return false;
         };
 
@@ -4051,10 +4180,10 @@ impl TrafficSimulation {
                 lane_index: 0,
                 distance_along_road: 0.0,
                 current_speed: 0.0,
-                length: TRUCK_LENGTH,
-                width: TRUCK_WIDTH,
+                length: truck_type.length(),
+                width: truck_type.width(),
                 target_speed,
-                color: TRUCK_COLOR,
+                color: truck_type.chassis_color(),
                 brake_intensity: 0.0,
                 next_route: None,
                 prev_route: None,
@@ -4068,8 +4197,9 @@ impl TrafficSimulation {
                     source_id: src,
                     dest_id: dst,
                     commodity,
+                    truck_type,
                     cargo: 0,
-                    max_load: TRUCK_MAX_LOAD,
+                    max_load: truck_type.capacity(),
                     phase: TruckPhase::LoadingAtSource {
                         bay_index: bay_idx,
                         wait_timer: 0.0,
@@ -4096,10 +4226,10 @@ impl TrafficSimulation {
                 lane_index,
                 distance_along_road: spawn_d,
                 current_speed: 2.0,
-                length: TRUCK_LENGTH,
-                width: TRUCK_WIDTH,
+                length: truck_type.length(),
+                width: truck_type.width(),
                 target_speed,
-                color: TRUCK_COLOR,
+                color: truck_type.chassis_color(),
                 brake_intensity: 0.0,
                 next_route,
                 prev_route: None,
@@ -4113,8 +4243,9 @@ impl TrafficSimulation {
                     source_id: src,
                     dest_id: dst,
                     commodity,
+                    truck_type,
                     cargo: 0,
-                    max_load: TRUCK_MAX_LOAD,
+                    max_load: truck_type.capacity(),
                     phase: TruckPhase::HeadingToSource,
                     round_trips_completed: 0,
                 }),
@@ -4183,6 +4314,7 @@ impl TrafficSimulation {
         &self,
         graph: &RoadGraph,
         host_node: NodeId,
+        truck_len: f32,
     ) -> Option<(RoadId, LaneIndex, f32)> {
         // Prefer incoming roads into the facility's host node so the truck queues right outside.
         for &road_id in &graph.nodes[host_node].incoming_roads {
@@ -4190,7 +4322,7 @@ impl TrafficSimulation {
             let start_r = graph.nodes[edge.start_node].radius;
             let spawn_d = edge.entry_clearance_distance(start_r) + 2.0;
             for lane in &edge.lanes {
-                if self.lane_entry_is_clear(road_id, lane.index, spawn_d, TRUCK_LENGTH) {
+                if self.lane_entry_is_clear(road_id, lane.index, spawn_d, truck_len) {
                     return Some((road_id, lane.index, spawn_d));
                 }
             }
@@ -4200,7 +4332,7 @@ impl TrafficSimulation {
             let start_r = graph.nodes[edge.start_node].radius;
             let spawn_d = edge.entry_clearance_distance(start_r) + 2.0;
             for lane in &edge.lanes {
-                if self.lane_entry_is_clear(edge.id, lane.index, spawn_d, TRUCK_LENGTH) {
+                if self.lane_entry_is_clear(edge.id, lane.index, spawn_d, truck_len) {
                     return Some((edge.id, lane.index, spawn_d));
                 }
             }
@@ -4596,6 +4728,7 @@ mod tests {
                 source_id: src,
                 dest_id: dst,
                 commodity: CommodityKind::Circle,
+                truck_type: TruckType::Medium,
                 cargo: 0,
                 max_load: 4,
                 phase: TruckPhase::LoadingAtSource {
@@ -4636,6 +4769,7 @@ mod tests {
                 source_id: src,
                 dest_id: dst,
                 commodity: CommodityKind::Circle,
+                truck_type: TruckType::Medium,
                 cargo: 0,
                 max_load: 4,
                 phase: TruckPhase::LoadingAtSource {
@@ -4691,6 +4825,7 @@ mod tests {
                 source_id: src,
                 dest_id: dst,
                 commodity: CommodityKind::Circle,
+                truck_type: TruckType::Heavy,
                 cargo: 3,
                 max_load: 5,
                 phase: TruckPhase::UnloadingAtDestination {
@@ -4729,6 +4864,7 @@ mod tests {
                 source_id: src,
                 dest_id: dst,
                 commodity: CommodityKind::Circle,
+                truck_type: TruckType::Heavy,
                 cargo: 0,
                 max_load: 5,
                 phase: TruckPhase::UnloadingAtDestination {
@@ -4898,8 +5034,8 @@ mod tests {
             truck.round_trips_completed
         );
         assert!(
-            logistics.destination().total_delivered >= 10,
-            "Expected at least 10 circles delivered across round trips, got {}",
+            logistics.destination().total_delivered >= 4,
+            "Expected at least 4 circles delivered across round trips with 2-item trucks, got {}",
             logistics.destination().total_delivered
         );
     }
@@ -4961,7 +5097,7 @@ mod tests {
             logistics_b.destination().total_delivered
         );
         assert!(
-            logistics_a.destination().total_delivered >= 5,
+            logistics_a.destination().total_delivered >= 2,
             "Expected deliveries on procedural curvy map, got {}",
             logistics_a.destination().total_delivered
         );
@@ -5190,14 +5326,15 @@ mod tests {
                 source_id: logistics.source_id,
                 dest_id,
                 commodity: CommodityKind::Circle,
+                truck_type: TruckType::Medium,
                 cargo: 3,
-                max_load: TRUCK_MAX_LOAD,
+                max_load: TruckType::Medium.capacity(),
                 phase: TruckPhase::HeadingToDestination,
                 round_trips_completed: 0,
             }),
         );
-        truck.length = TRUCK_LENGTH;
-        truck.width = TRUCK_WIDTH;
+        truck.length = TruckType::Medium.length();
+        truck.width = TruckType::Medium.width();
         truck.target_speed = DEFAULT_TRUCK_SPEED;
         sim.vehicles.push(truck);
 
@@ -5304,14 +5441,15 @@ mod tests {
                     source_id: logistics.source_id,
                     dest_id,
                     commodity: CommodityKind::Circle,
+                    truck_type: TruckType::Heavy,
                     cargo,
-                    max_load: TRUCK_MAX_LOAD,
+                    max_load: TruckType::Heavy.capacity(),
                     phase: TruckPhase::HeadingToDestination,
                     round_trips_completed: 0,
                 }),
             );
-            truck.length = TRUCK_LENGTH;
-            truck.width = TRUCK_WIDTH;
+            truck.length = TruckType::Heavy.length();
+            truck.width = TruckType::Heavy.width();
             truck.target_speed = DEFAULT_TRUCK_SPEED;
             sim.vehicles.push(truck);
         }
@@ -5412,7 +5550,7 @@ mod tests {
             logistics.destination_for(CommodityKind::Circle).unwrap().total_delivered
         );
         assert!(
-            logistics.destination_for(CommodityKind::Square).unwrap().total_delivered >= 4,
+            logistics.destination_for(CommodityKind::Square).unwrap().total_delivered >= 2,
             "Expected Train Station Square deliveries, got {}",
             logistics.destination_for(CommodityKind::Square).unwrap().total_delivered
         );
@@ -6571,5 +6709,73 @@ mod tests {
             y_min_speed_before_cross < 6.0,
             "Yielding vehicle should decelerate while waiting for priority car (min={y_min_speed_before_cross:.2})"
         );
+    }
+
+    #[test]
+    fn route_uniformity_and_upgrading_route_trucks_in_sim() {
+        let mut graph = RoadGraph::new_organic(crate::road_graph::hash_seed("TruckUniform"), 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        let mut sim = TrafficSimulation::new(7);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+
+        let route_src = logistics.routes[0].source_id;
+        let route_dst = logistics.routes[0].dest_id;
+        assert_eq!(TruckType::DEFAULT.capacity(), 2);
+        assert_eq!(sim.trucks_on_route(route_src, route_dst), 1);
+        assert_eq!(sim.vehicles.len(), 2);
+        assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Light));
+
+        // Unlicensed Box Truck cannot be added.
+        logistics.credits = 500;
+        assert!(!sim.purchase_and_spawn_route_truck_of_type(
+            &graph,
+            &mut logistics,
+            0,
+            TruckType::Medium,
+        ));
+
+        // Once licensed, adding Box Truck still fails until existing Light trucks are upgraded.
+        assert!(logistics.license_truck(TruckType::Medium));
+        assert!(!sim.purchase_and_spawn_route_truck_of_type(
+            &graph,
+            &mut logistics,
+            0,
+            TruckType::Medium,
+        ));
+
+        // Upgrading all active trucks on the route succeeds, makes them Box Trucks (4 capacity),
+        // and lets the player add new Box Trucks on the route.
+        assert!(sim.upgrade_all_route_trucks(&graph, &mut logistics, 0, TruckType::Medium));
+        assert_eq!(logistics.routes[0].truck_type, TruckType::Medium);
+        assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Medium));
+        assert!(!sim.upgrade_all_route_trucks(&graph, &mut logistics, 0, TruckType::Light));
+
+        let before_count = sim.trucks_on_route(route_src, route_dst);
+        assert!(sim.purchase_and_spawn_route_truck_of_type(
+            &graph,
+            &mut logistics,
+            0,
+            TruckType::Medium,
+        ));
+        assert_eq!(sim.trucks_on_route(route_src, route_dst), before_count + 1);
+        assert!(sim.route_trucks_uniform_of_type(route_src, route_dst, TruckType::Medium));
+
+        // Expand world to expose a fresh empty route and verify it switches for free before spawning.
+        logistics.credits = 1000;
+        assert!(logistics.expand_for_region(&mut graph));
+        assert!(logistics.routes.len() > 2);
+        let empty_r = logistics.routes.len() - 1;
+        let er_src = logistics.routes[empty_r].source_id;
+        let er_dst = logistics.routes[empty_r].dest_id;
+        assert_eq!(sim.trucks_on_route(er_src, er_dst), 0);
+        assert!(sim.purchase_and_spawn_route_truck_of_type(
+            &graph,
+            &mut logistics,
+            empty_r,
+            TruckType::Medium,
+        ));
+        assert_eq!(logistics.routes[empty_r].truck_type, TruckType::Medium);
+        assert_eq!(sim.trucks_on_route(er_src, er_dst), 1);
+        assert!(sim.route_trucks_uniform_of_type(er_src, er_dst, TruckType::Medium));
     }
 }

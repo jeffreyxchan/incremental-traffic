@@ -4,12 +4,12 @@
 use macroquad::prelude::*;
 
 use crate::logistics::{
-    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, NodeUpgradeKind, RouteDirection,
-    RouteId, UpgradeOffer, BAY_TIMEOUT_SECONDS,
+    CommodityKind, FacilityId, FacilityKind, LogisticsRoute, LogisticsWorld, NodeUpgradeKind,
+    RouteDirection, RouteId, TruckType, UpgradeOffer, BAY_TIMEOUT_SECONDS,
 };
 use crate::path_editor::PathEditRequest;
 use crate::road_graph::RoadGraph;
-use crate::vehicle::{TrafficSimulation, TRUCK_MAX_LOAD};
+use crate::vehicle::TrafficSimulation;
 
 /// Frame outcome returned by [`NodeMenu::update`] so the main loop can coordinate
 /// input routing and `Esc` precedence alongside [`crate::settings::SettingsMenu`].
@@ -38,6 +38,8 @@ struct RouteRowLayout {
     route_id: RouteId,
     card_rect: Rect,
     add_truck_button: Rect,
+    type_buttons: [(TruckType, Rect); TruckType::COUNT],
+    upgrade_all_button: Rect,
     legs: [RouteLegRowLayout; 2],
 }
 
@@ -60,6 +62,7 @@ struct NodePopupLayout {
 #[derive(Clone, Debug, Default)]
 pub struct NodeMenu {
     pub open_facility: Option<FacilityId>,
+    selected_route_types: Vec<(RouteId, TruckType)>,
     /// Brief status feedback message displayed in the footer (e.g. "Added Truck #2").
     feedback_text: Option<String>,
     feedback_timer: f32,
@@ -77,19 +80,56 @@ impl NodeMenu {
 
     pub fn open(&mut self, facility_id: FacilityId) {
         self.open_facility = Some(facility_id);
+        self.selected_route_types.clear();
         self.feedback_text = None;
         self.feedback_timer = 0.0;
     }
 
     pub fn dismiss(&mut self) {
         self.open_facility = None;
+        self.selected_route_types.clear();
         self.feedback_text = None;
         self.feedback_timer = 0.0;
     }
 
     fn set_feedback(&mut self, msg: impl Into<String>) {
         self.feedback_text = Some(msg.into());
-        self.feedback_timer = 2.6;
+        self.feedback_timer = 2.8;
+    }
+
+    fn selected_type_for(
+        &self,
+        route: &LogisticsRoute,
+        logistics: &LogisticsWorld,
+        active_trucks: usize,
+    ) -> TruckType {
+        if let Some(&(_, sel)) = self
+            .selected_route_types
+            .iter()
+            .find(|&&(id, _)| id == route.id)
+        {
+            if !logistics.is_truck_licensed(sel) {
+                return route.truck_type;
+            }
+            if active_trucks > 0 && sel < route.truck_type {
+                return route.truck_type;
+            }
+            sel
+        } else {
+            route.truck_type
+        }
+    }
+
+    fn set_selected_type(&mut self, route_id: RouteId, truck_type: TruckType) {
+        if let Some((_, slot)) = self
+            .selected_route_types
+            .iter_mut()
+            .find(|(id, _)| *id == route_id)
+        {
+            *slot = truck_type;
+        } else {
+            self.selected_route_types.push((route_id, truck_type));
+        }
     }
 
     /// Processes keyboard/mouse interactions for the node popup when open.
@@ -175,26 +215,119 @@ impl NodeMenu {
                 }
             }
 
-            // Check Route "+ Add Truck", "[Edit]", and "[Reset]" buttons.
+            // Check Route truck type selector, "Upgrade All Trucks", "+ Add Truck", "[Edit]", and "[Reset]".
             for row in &layout.route_rows {
+                for &(kind, type_btn) in &row.type_buttons {
+                    if type_btn.contains(mouse) {
+                        if let Some(route) = logistics.routes.get(row.route_id).cloned() {
+                            let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
+                            if !logistics.is_truck_licensed(kind) {
+                                self.set_feedback(format!(
+                                    "License {} in bottom-left Truck Menu first",
+                                    kind.label()
+                                ));
+                            } else if active_trucks == 0 {
+                                if logistics.set_empty_route_truck_type(row.route_id, kind, 0) {
+                                    self.set_selected_type(row.route_id, kind);
+                                    self.set_feedback(format!(
+                                        "{} set to {} ({} items)",
+                                        route.name,
+                                        kind.label(),
+                                        kind.capacity()
+                                    ));
+                                }
+                            } else if kind < route.truck_type {
+                                self.set_selected_type(row.route_id, route.truck_type);
+                                self.set_feedback(format!(
+                                    "Route already upgraded to {}",
+                                    route.truck_type.label()
+                                ));
+                            } else {
+                                self.set_selected_type(row.route_id, kind);
+                                if kind != route.truck_type {
+                                    let up_cost =
+                                        route.upgrade_all_trucks_cost(active_trucks, kind);
+                                    self.set_feedback(format!(
+                                        "Upgrade all {} trucks (${}) before adding {}",
+                                        active_trucks,
+                                        up_cost,
+                                        kind.short_label()
+                                    ));
+                                }
+                            }
+                        }
+                        return NodeMenuOutcome {
+                            is_open: true,
+                            consumes_world_input: true,
+                            consumed_escape: false,
+                            edit_request: None,
+                        };
+                    }
+                }
+
+                if row.upgrade_all_button.contains(mouse) {
+                    if let Some(route) = logistics.routes.get(row.route_id).cloned() {
+                        let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
+                        let selected = self.selected_type_for(&route, logistics, active_trucks);
+                        if active_trucks > 0 && selected != route.truck_type {
+                            let cost = route.upgrade_all_trucks_cost(active_trucks, selected);
+                            if logistics.credits < cost {
+                                self.set_feedback(format!(
+                                    "Need ${} to upgrade {} trucks",
+                                    cost, active_trucks
+                                ));
+                            } else if sim.upgrade_all_route_trucks(
+                                graph,
+                                logistics,
+                                row.route_id,
+                                selected,
+                            ) {
+                                self.set_selected_type(row.route_id, selected);
+                                self.set_feedback(format!(
+                                    "Upgraded {} trucks to {}!",
+                                    active_trucks,
+                                    selected.label()
+                                ));
+                            }
+                        }
+                    }
+                    return NodeMenuOutcome {
+                        is_open: true,
+                        consumes_world_input: true,
+                        consumed_escape: false,
+                        edit_request: None,
+                    };
+                }
+
                 if row.add_truck_button.contains(mouse) {
-                    if let Some(route) = logistics.routes.get(row.route_id) {
-                        let cost = route.next_truck_cost();
-                        let route_name = route.name.clone();
-                        if logistics.credits < cost {
-                            self.set_feedback(format!("Need ${} to add truck", cost));
-                        } else if sim.purchase_and_spawn_route_truck(graph, logistics, row.route_id)
-                        {
-                            let total = sim.trucks_on_route(
-                                logistics.routes[row.route_id].source_id,
-                                logistics.routes[row.route_id].dest_id,
-                            );
+                    if let Some(route) = logistics.routes.get(row.route_id).cloned() {
+                        let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
+                        let selected = self.selected_type_for(&route, logistics, active_trucks);
+                        if active_trucks > 0 && selected != route.truck_type {
                             self.set_feedback(format!(
-                                "Added truck #{} on {}",
-                                total, route_name
+                                "Upgrade all trucks to {} first!",
+                                selected.short_label()
                             ));
                         } else {
-                            self.set_feedback("No open bay or lane to spawn truck");
+                            let cost = route.next_truck_cost_for(selected);
+                            if logistics.credits < cost {
+                                self.set_feedback(format!("Need ${} to add truck", cost));
+                            } else if sim.purchase_and_spawn_route_truck_of_type(
+                                graph,
+                                logistics,
+                                row.route_id,
+                                selected,
+                            ) {
+                                let total = sim.trucks_on_route(route.source_id, route.dest_id);
+                                self.set_feedback(format!(
+                                    "Added {} #{} on {}",
+                                    selected.short_label(),
+                                    total,
+                                    route.name
+                                ));
+                            } else {
+                                self.set_feedback("No open bay or lane to spawn truck");
+                            }
                         }
                     }
                     return NodeMenuOutcome {
@@ -573,9 +706,12 @@ impl NodeMenu {
             let card_rect = row.card_rect;
             let add_btn = &row.add_truck_button;
             let active_trucks = sim.trucks_on_route(route.source_id, route.dest_id);
-            let cost = route.next_truck_cost();
-            let affordable = logistics.credits >= cost;
-            let btn_hovered = add_btn.contains(mouse) && affordable;
+            let selected_type = self.selected_type_for(route, logistics, active_trucks);
+            let needs_uniform_upgrade = active_trucks > 0 && selected_type != route.truck_type;
+            let upgrade_cost = route.upgrade_all_trucks_cost(active_trucks, selected_type);
+            let add_cost = route.next_truck_cost_for(selected_type);
+            let affordable_add = !needs_uniform_upgrade && logistics.credits >= add_cost;
+            let btn_hovered = add_btn.contains(mouse) && affordable_add;
 
             draw_rectangle(
                 card_rect.x,
@@ -593,13 +729,13 @@ impl NodeMenu {
                 Color::new(0.24, 0.42, 0.58, 0.85),
             );
 
-            let compact_card = card_rect.h < 110.0;
-            let tight_card = card_rect.h < 94.0;
+            let compact_card = card_rect.h < 134.0;
+            let tight_card = card_rect.h < 116.0;
             draw_text(
                 &route.name,
                 card_rect.x + 12.0,
-                card_rect.y + if tight_card { 15.5 } else if compact_card { 17.0 } else { 20.0 },
-                if tight_card { 14.5 } else if compact_card { 15.0 } else { 16.0 },
+                card_rect.y + if tight_card { 14.5 } else if compact_card { 16.5 } else { 19.0 },
+                if tight_card { 14.0 } else if compact_card { 14.5 } else { 15.5 },
                 title_color,
             );
             let route_col = match route.commodity {
@@ -609,15 +745,16 @@ impl NodeMenu {
             if compact_card {
                 draw_text(
                     &format!(
-                        "{}  |  Trucks: {}  |  Max {} · {:.0}s",
+                        "{}  |  Trucks: {}  |  {} ({} max) · {:.0}s",
                         route.commodity.label(),
                         active_trucks,
-                        TRUCK_MAX_LOAD,
+                        route.truck_type.short_label(),
+                        route.truck_type.capacity(),
                         BAY_TIMEOUT_SECONDS
                     ),
                     card_rect.x + 12.0,
-                    card_rect.y + if tight_card { 31.5 } else { 34.0 },
-                    if tight_card { 12.0 } else { 12.5 },
+                    card_rect.y + if tight_card { 28.5 } else { 32.0 },
+                    if tight_card { 11.5 } else { 12.0 },
                     route_col,
                 );
             } else {
@@ -628,23 +765,32 @@ impl NodeMenu {
                         active_trucks
                     ),
                     card_rect.x + 12.0,
-                    card_rect.y + 39.0,
-                    14.0,
+                    card_rect.y + 36.0,
+                    13.5,
                     route_col,
                 );
                 draw_text(
                     &format!(
-                        "Max Load: {}  |  Timeout: {:.0}s",
-                        TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
+                        "Type: {} ({} items)  |  Timeout: {:.0}s",
+                        route.truck_type.label(),
+                        route.truck_type.capacity(),
+                        BAY_TIMEOUT_SECONDS
                     ),
                     card_rect.x + 12.0,
-                    card_rect.y + 55.0,
-                    13.0,
+                    card_rect.y + 51.0,
+                    12.5,
                     muted_color,
                 );
             }
 
-            let (btn_bg, btn_border, btn_fg) = if affordable {
+            let (btn_bg, btn_border, btn_fg, add_label) = if needs_uniform_upgrade {
+                (
+                    Color::new(0.14, 0.14, 0.17, 0.72),
+                    Color::new(0.45, 0.40, 0.28, 0.75),
+                    Color::new(0.68, 0.64, 0.54, 0.90),
+                    "Upgrade Route First".to_owned(),
+                )
+            } else if affordable_add {
                 (
                     if btn_hovered {
                         Color::new(0.28, 0.68, 0.94, 0.36)
@@ -653,25 +799,170 @@ impl NodeMenu {
                     },
                     accent_color,
                     title_color,
+                    format!("+ Add {} (${})", selected_type.short_label(), add_cost),
                 )
             } else {
                 (
                     Color::new(0.10, 0.13, 0.18, 0.65),
                     Color::new(0.24, 0.30, 0.38, 0.65),
                     Color::new(0.50, 0.56, 0.64, 0.85),
+                    format!("+ Add {} (${})", selected_type.short_label(), add_cost),
                 )
             };
 
             draw_rectangle(add_btn.x, add_btn.y, add_btn.w, add_btn.h, btn_bg);
             draw_rectangle_lines(add_btn.x, add_btn.y, add_btn.w, add_btn.h, 1.3, btn_border);
             draw_centered_text(
-                &format!("+ Add Truck (${})", cost),
+                &add_label,
                 *add_btn,
-                if tight_card { 13.5 } else if compact_card { 14.0 } else { 15.0 },
+                if tight_card { 12.5 } else if compact_card { 13.0 } else { 14.0 },
                 btn_fg,
             );
 
-            let div_y = card_rect.y + if tight_card { 38.5 } else if compact_card { 41.0 } else { 63.0 };
+            // Truck type selector strip + "Upgrade All Trucks" button
+            let strip_y = row.type_buttons[0].1.y + row.type_buttons[0].1.h * 0.5 + 4.0;
+            draw_text(
+                "Truck:",
+                card_rect.x + 12.0,
+                strip_y,
+                if tight_card { 11.5 } else { 12.0 },
+                muted_color,
+            );
+
+            for &(kind, tbtn) in &row.type_buttons {
+                let licensed = logistics.is_truck_licensed(kind);
+                let superseded = active_trucks > 0 && kind < route.truck_type;
+                let is_selected = kind == selected_type;
+                let is_current = kind == route.truck_type;
+                let selectable = licensed && !superseded;
+                let t_hovered = selectable && tbtn.contains(mouse);
+                let [ar, ag, ab, _] = kind.accent_rgba();
+                let k_col = Color::new(ar, ag, ab, 1.0);
+
+                let (t_bg, t_border, t_fg) = if !licensed {
+                    (
+                        Color::new(0.06, 0.08, 0.12, 0.72),
+                        Color::new(0.18, 0.22, 0.30, 0.65),
+                        Color::new(0.42, 0.48, 0.58, 0.80),
+                    )
+                } else if superseded {
+                    (
+                        Color::new(0.07, 0.09, 0.13, 0.65),
+                        Color::new(0.20, 0.25, 0.32, 0.60),
+                        Color::new(0.48, 0.54, 0.62, 0.78),
+                    )
+                } else if is_selected {
+                    (
+                        Color::new(k_col.r * 0.24, k_col.g * 0.30, k_col.b * 0.36, 0.96),
+                        k_col,
+                        title_color,
+                    )
+                } else if t_hovered {
+                    (
+                        Color::new(0.14, 0.20, 0.28, 0.95),
+                        k_col,
+                        title_color,
+                    )
+                } else if is_current {
+                    (
+                        Color::new(0.10, 0.15, 0.22, 0.92),
+                        Color::new(k_col.r, k_col.g, k_col.b, 0.65),
+                        muted_color,
+                    )
+                } else {
+                    (
+                        Color::new(0.09, 0.13, 0.19, 0.90),
+                        Color::new(0.24, 0.36, 0.50, 0.82),
+                        Color::new(0.84, 0.90, 0.97, 0.95),
+                    )
+                };
+
+                draw_rectangle(tbtn.x, tbtn.y, tbtn.w, tbtn.h, t_bg);
+                draw_rectangle_lines(
+                    tbtn.x,
+                    tbtn.y,
+                    tbtn.w,
+                    tbtn.h,
+                    if is_selected { 1.4 } else { 1.0 },
+                    t_border,
+                );
+                let pill_label = if !licensed {
+                    format!("{} ({}) *", kind.short_label(), kind.capacity())
+                } else {
+                    format!("{} ({})", kind.short_label(), kind.capacity())
+                };
+                draw_centered_text(
+                    &pill_label,
+                    tbtn,
+                    if tight_card { 11.0 } else { 11.5 },
+                    t_fg,
+                );
+            }
+
+            let up_btn = row.upgrade_all_button;
+            if needs_uniform_upgrade {
+                let can_afford_up = logistics.credits >= upgrade_cost;
+                let up_hovered = can_afford_up && up_btn.contains(mouse);
+                let amber_col = Color::new(0.98, 0.78, 0.26, 1.0);
+                let (u_bg, u_border, u_fg) = if can_afford_up {
+                    (
+                        if up_hovered {
+                            Color::new(0.24, 0.74, 0.46, 0.38)
+                        } else {
+                            Color::new(0.18, 0.60, 0.38, 0.25)
+                        },
+                        farm_color,
+                        farm_color,
+                    )
+                } else {
+                    (
+                        Color::new(0.14, 0.13, 0.11, 0.75),
+                        Color::new(0.56, 0.44, 0.20, 0.75),
+                        amber_col,
+                    )
+                };
+                draw_rectangle(up_btn.x, up_btn.y, up_btn.w, up_btn.h, u_bg);
+                draw_rectangle_lines(up_btn.x, up_btn.y, up_btn.w, up_btn.h, 1.3, u_border);
+                draw_centered_text(
+                    &format!("Upgrade All Trucks (${})", upgrade_cost),
+                    up_btn,
+                    if tight_card { 11.0 } else { 11.5 },
+                    u_fg,
+                );
+            } else {
+                let status_label = if active_trucks == 0 {
+                    format!("Ready: {} ({})", selected_type.short_label(), selected_type.capacity())
+                } else {
+                    format!(
+                        "Uniform: {} ({})",
+                        route.truck_type.short_label(),
+                        route.truck_type.capacity()
+                    )
+                };
+                draw_rectangle(
+                    up_btn.x,
+                    up_btn.y,
+                    up_btn.w,
+                    up_btn.h,
+                    Color::new(0.07, 0.10, 0.15, 0.72),
+                );
+                draw_rectangle_lines(
+                    up_btn.x,
+                    up_btn.y,
+                    up_btn.w,
+                    up_btn.h,
+                    1.0,
+                    Color::new(0.20, 0.30, 0.42, 0.55),
+                );
+                draw_centered_text(
+                    &status_label,
+                    up_btn,
+                    if tight_card { 11.0 } else { 11.5 },
+                    muted_color,
+                );
+            }
+
+            let div_y = card_rect.y + if tight_card { 58.0 } else if compact_card { 65.0 } else { 86.0 };
             draw_line(
                 card_rect.x + 10.0,
                 div_y,
@@ -699,8 +990,8 @@ impl NodeMenu {
                 draw_text(
                     &leg_text,
                     leg.row_rect.x + 12.0,
-                    leg.row_rect.y + if tight_card { 14.5 } else { 17.5 },
-                    if tight_card { 12.5 } else { 13.0 },
+                    leg.row_rect.y + if tight_card { 14.0 } else { 16.5 },
+                    if tight_card { 12.0 } else { 12.5 },
                     leg_color,
                 );
 
@@ -738,7 +1029,7 @@ impl NodeMenu {
                     1.1,
                     r_border,
                 );
-                draw_centered_text("Reset", leg.reset_button, 12.5, r_fg);
+                draw_centered_text("Reset", leg.reset_button, 12.0, r_fg);
 
                 // [Edit] button.
                 let edit_hovered = leg.edit_button.contains(mouse);
@@ -762,7 +1053,7 @@ impl NodeMenu {
                     1.1,
                     accent_color,
                 );
-                draw_centered_text("Edit", leg.edit_button, 12.5, title_color);
+                draw_centered_text("Edit", leg.edit_button, 12.0, title_color);
             }
         }
 
@@ -785,7 +1076,13 @@ impl NodeMenu {
         } else {
             muted_color
         };
-        draw_text(footer_msg, ft.x + 18.0, ft.y + 27.0, 14.0, footer_col);
+        draw_text(
+            footer_msg,
+            ft.x + 18.0,
+            ft.y + ft.h * 0.5 + 4.5,
+            if layout.footer.h < 35.0 { 13.0 } else { 14.0 },
+            footer_col,
+        );
 
         let db = layout.done_button;
         let done_hovered = db.contains(mouse);
@@ -801,7 +1098,7 @@ impl NodeMenu {
             },
         );
         draw_rectangle_lines(db.x, db.y, db.w, db.h, 1.2, border_color);
-        draw_centered_text("Close", db, 15.0, title_color);
+        draw_centered_text("Close", db, 14.5, title_color);
     }
 }
 
@@ -842,11 +1139,11 @@ fn compute_layout(
             + footer_h
     };
 
-    let full_gaps = (10.0, 22.0, 8.0, 5.0, 20.0, 8.0, 14.0);
-    let full_desired = calc_desired(46.0, 30.0, 44.0, 7.0, 126.0, 44.0, full_gaps);
-    let compact_gaps = (8.0, 18.0, 6.0, 3.0, 16.0, 6.0, 10.0);
-    let compact_desired = calc_desired(40.0, 26.0, 36.0, 5.0, 98.0, 40.0, compact_gaps);
-    let tight_gaps = (6.0, 16.0, 5.0, 3.0, 14.0, 5.0, 8.0);
+    let full_gaps = (8.0, 20.0, 6.0, 4.0, 18.0, 6.0, 10.0);
+    let full_desired = calc_desired(44.0, 28.0, 40.0, 6.0, 148.0, 42.0, full_gaps);
+    let compact_gaps = (6.0, 16.0, 4.0, 4.0, 15.0, 4.0, 8.0);
+    let compact_desired = calc_desired(38.0, 25.0, 34.0, 5.0, 124.0, 38.0, compact_gaps);
+    let tight_gaps = (4.0, 14.0, 3.0, 2.0, 12.0, 3.0, 5.0);
 
     let compact = full_desired > max_h;
     let tight = compact_desired > max_h;
@@ -860,11 +1157,11 @@ fn compute_layout(
         footer_h,
         (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad),
     ) = if tight {
-        (38.0, 24.0, 33.0, 4.0, 87.0, 36.0, tight_gaps)
+        (34.0, 22.0, 30.0, 3.0, 110.0, 32.0, tight_gaps)
     } else if compact {
-        (40.0, 26.0, 36.0, 5.0, 98.0, 40.0, compact_gaps)
+        (38.0, 25.0, 34.0, 5.0, 124.0, 38.0, compact_gaps)
     } else {
-        (46.0, 30.0, 44.0, 7.0, 126.0, 44.0, full_gaps)
+        (44.0, 28.0, 40.0, 6.0, 148.0, 42.0, full_gaps)
     };
 
     let desired_h = calc_desired(
@@ -876,7 +1173,7 @@ fn compute_layout(
         footer_h,
         (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad),
     );
-    let popup_w = 532.0f32.min((sw - 28.0).max(320.0));
+    let popup_w = 572.0f32.min((sw - 28.0).max(320.0));
     let popup_h = desired_h.min(max_h);
 
     let popup_x = ((sw - popup_w) * 0.5).round();
@@ -885,9 +1182,9 @@ fn compute_layout(
 
     let close_button = Rect::new(
         popup.x + popup.w - 36.0,
-        popup.y + ((header_h - 26.0) * 0.5).round(),
-        26.0,
-        26.0,
+        popup.y + ((header_h - 24.0) * 0.5).round(),
+        24.0,
+        24.0,
     );
     let stats_bar = Rect::new(
         popup.x + 16.0,
@@ -900,11 +1197,11 @@ fn compute_layout(
     let mut y = upgrades_title_y + up_list;
     let buy_w = 96.0;
     let btn_pad = if tight {
-        4.0
+        3.5
     } else if compact {
-        5.0
+        4.5
     } else {
-        7.0
+        6.5
     };
     let mut upgrade_rows = Vec::with_capacity(offers.len());
     for offer in offers {
@@ -922,7 +1219,7 @@ fn compute_layout(
     let routes_divider_y = y + rt_div;
     let routes_title_y = routes_divider_y + rt_title;
     let mut ry = routes_title_y + rt_list;
-    let add_w = 152.0;
+    let add_w = 160.0;
     let edit_w = 52.0;
     let reset_w = 58.0;
     let leg_btn_gap = 6.0;
@@ -933,21 +1230,35 @@ fn compute_layout(
             card_rect.x + card_rect.w - add_w - 10.0,
             card_rect.y
                 + if tight {
-                    6.0
+                    4.0
                 } else if compact {
-                    7.0
+                    5.0
                 } else {
-                    14.0
+                    10.0
                 },
             add_w,
             if tight {
-                27.0
+                25.0
             } else if compact {
                 28.0
             } else {
-                34.0
+                32.0
             },
         );
+
+        let (strip_y, strip_h, pill_w, up_w) = if tight {
+            (card_rect.y + 33.0, 21.0, 76.0, 194.0)
+        } else if compact {
+            (card_rect.y + 38.0, 22.0, 78.0, 198.0)
+        } else {
+            (card_rect.y + 56.0, 24.0, 82.0, 204.0)
+        };
+        let mut type_buttons = [(TruckType::Light, Rect::default()); TruckType::COUNT];
+        for (idx, &kind) in TruckType::ALL.iter().enumerate() {
+            let px = card_rect.x + 56.0 + idx as f32 * (pill_w + 5.0);
+            type_buttons[idx] = (kind, Rect::new(px, strip_y, pill_w, strip_h));
+        }
+        let upgrade_all_button = Rect::new(card_rect.right() - 10.0 - up_w, strip_y, up_w, strip_h);
 
         let is_source = logistics
             .routes
@@ -961,11 +1272,11 @@ fn compute_layout(
 
         let make_leg = |idx: usize, direction: RouteDirection| {
             let (leg_start, leg_step, leg_h, btn_h, btn_y_off) = if tight {
-                (43.0, 21.0, 20.0, 18.0, 1.0)
+                (61.0, 22.0, 20.0, 18.0, 1.0)
             } else if compact {
-                (44.0, 26.0, 24.0, 20.0, 2.0)
+                (69.0, 25.0, 23.0, 19.0, 2.0)
             } else {
-                (66.0, 28.0, 26.0, 22.0, 2.0)
+                (90.0, 27.0, 25.0, 21.0, 2.0)
             };
             let row_y = card_rect.y + leg_start + idx as f32 * leg_step;
             let row_rect = Rect::new(card_rect.x, row_y, card_rect.w, leg_h);
@@ -983,17 +1294,20 @@ fn compute_layout(
             route_id,
             card_rect,
             add_truck_button,
+            type_buttons,
+            upgrade_all_button,
             legs: [make_leg(0, dirs[0]), make_leg(1, dirs[1])],
         });
         ry += route_h + row_gap;
     }
 
     let footer = Rect::new(popup.x, popup.y + popup.h - footer_h, popup.w, footer_h);
+    let done_h = if tight { 24.0 } else { 28.0 };
     let done_button = Rect::new(
         footer.x + footer.w - 94.0,
-        footer.y + ((footer_h - 28.0) * 0.5).round(),
+        footer.y + ((footer_h - done_h) * 0.5).round(),
         78.0,
-        28.0,
+        done_h,
     );
     let _ = bot_pad;
 
@@ -1072,6 +1386,22 @@ mod tests {
                             row.add_truck_button.x + 1.0,
                             row.add_truck_button.y + 1.0
                         )));
+                        for (idx, &(_, tbtn)) in row.type_buttons.iter().enumerate() {
+                            assert!(row.card_rect.contains(Vec2::new(tbtn.x + 1.0, tbtn.y + 1.0)));
+                            assert!(tbtn.y > row.add_truck_button.bottom());
+                            assert!(tbtn.bottom() < row.legs[0].row_rect.y);
+                            if idx + 1 < row.type_buttons.len() {
+                                assert!(tbtn.right() < row.type_buttons[idx + 1].1.x);
+                            }
+                        }
+                        assert!(row.card_rect.contains(Vec2::new(
+                            row.upgrade_all_button.x + 1.0,
+                            row.upgrade_all_button.y + 1.0
+                        )));
+                        assert!(
+                            row.type_buttons.last().unwrap().1.right() < row.upgrade_all_button.x
+                        );
+                        assert!(row.upgrade_all_button.bottom() < row.legs[0].row_rect.y);
                         let expected_first_dir =
                             if logistics.facilities[fid].kind == FacilityKind::Source {
                                 RouteDirection::ToDestination

@@ -570,6 +570,128 @@ pub enum RouteDirection {
     ToSource,
 }
 
+/// Licensed delivery truck tiers with increasing cargo capacity and chassis dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TruckType {
+    /// Default starting truck holding 2 items.
+    Light = 0,
+    /// Second truck tier holding 4 items.
+    Medium = 1,
+    /// Third truck tier holding 6 items.
+    Heavy = 2,
+}
+
+impl TruckType {
+    pub const COUNT: usize = 3;
+    pub const DEFAULT: Self = Self::Light;
+    pub const ALL: [Self; Self::COUNT] = [Self::Light, Self::Medium, Self::Heavy];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Heavy => "heavy",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "light" => Some(Self::Light),
+            "medium" => Some(Self::Medium),
+            "heavy" => Some(Self::Heavy),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light Truck",
+            Self::Medium => "Box Truck",
+            Self::Heavy => "Heavy Truck",
+        }
+    }
+
+    #[inline]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Medium => "Box",
+            Self::Heavy => "Heavy",
+        }
+    }
+
+    #[inline]
+    pub const fn capacity(self) -> u32 {
+        match self {
+            Self::Light => 2,
+            Self::Medium => 4,
+            Self::Heavy => 6,
+        }
+    }
+
+    #[inline]
+    pub const fn license_cost(self) -> u64 {
+        match self {
+            Self::Light => 0,
+            Self::Medium => 120,
+            Self::Heavy => 300,
+        }
+    }
+
+    #[inline]
+    pub const fn cost_multiplier(self) -> f32 {
+        match self {
+            Self::Light => 1.0,
+            Self::Medium => 1.6,
+            Self::Heavy => 2.4,
+        }
+    }
+
+    #[inline]
+    pub const fn length(self) -> f32 {
+        match self {
+            Self::Light => 6.4,
+            Self::Medium => 7.4,
+            Self::Heavy => 8.4,
+        }
+    }
+
+    #[inline]
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Light => 2.25,
+            Self::Medium => 2.45,
+            Self::Heavy => 2.60,
+        }
+    }
+
+    #[inline]
+    pub const fn chassis_color(self) -> [f32; 4] {
+        match self {
+            Self::Light => [0.95, 0.96, 0.98, 1.0],
+            Self::Medium => [0.84, 0.93, 1.0, 1.0],
+            Self::Heavy => [0.98, 0.90, 0.70, 1.0],
+        }
+    }
+
+    #[inline]
+    pub const fn accent_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Light => [0.66, 0.80, 0.94, 1.0],
+            Self::Medium => [0.36, 0.78, 0.98, 1.0],
+            Self::Heavy => [0.98, 0.76, 0.24, 1.0],
+        }
+    }
+}
+
 /// A logistics route linking a Source facility to a Destination facility.
 #[derive(Clone, Debug)]
 pub struct LogisticsRoute {
@@ -580,6 +702,8 @@ pub struct LogisticsRoute {
     pub commodity: CommodityKind,
     pub base_truck_cost: u64,
     pub trucks_purchased: u32,
+    /// Uniform truck type currently assigned to all trucks on this route.
+    pub truck_type: TruckType,
     /// Single ordered directed road path from `source_id` to `dest_id`.
     pub to_dest_path: Vec<RoadId>,
     /// Single ordered directed road path from `dest_id` back to `source_id`.
@@ -591,9 +715,36 @@ pub struct LogisticsRoute {
 }
 
 impl LogisticsRoute {
-    /// Cost to add the next delivery truck to this route (scales smoothly per purchase).
+    /// Base per-truck cost for `kind` on this route, rounded cleanly to `$5` increments.
+    pub fn unit_base_cost(&self, kind: TruckType) -> u64 {
+        let raw = self.base_truck_cost as f32 * kind.cost_multiplier();
+        ((raw / 5.0).round() as u64 * 5).max(self.base_truck_cost)
+    }
+
+    /// Cost to add the next delivery truck of `kind` to this route.
+    pub fn next_truck_cost_for(&self, kind: TruckType) -> u64 {
+        scaled_cost(self.unit_base_cost(kind), self.trucks_purchased, 1.35)
+    }
+
+    /// Cost to add the next delivery truck of the route's current uniform type.
     pub fn next_truck_cost(&self) -> u64 {
-        scaled_cost(self.base_truck_cost, self.trucks_purchased, 1.35)
+        self.next_truck_cost_for(self.truck_type)
+    }
+
+    /// Cost per existing truck to upgrade this route from `self.truck_type` to `to_type`.
+    pub fn upgrade_per_truck_cost(&self, to_type: TruckType) -> u64 {
+        if to_type <= self.truck_type {
+            0
+        } else {
+            self.unit_base_cost(to_type)
+                .saturating_sub(self.unit_base_cost(self.truck_type))
+        }
+    }
+
+    /// Total cost to upgrade all `active_trucks` currently on this route to `to_type`.
+    pub fn upgrade_all_trucks_cost(&self, active_trucks: usize, to_type: TruckType) -> u64 {
+        self.upgrade_per_truck_cost(to_type)
+            .saturating_mul(active_trucks as u64)
     }
 
     #[inline]
@@ -987,6 +1138,8 @@ pub struct LogisticsWorld {
     pub square_delivery_rate: DeliveryRateTracker,
     /// Active multi-tier progression goals (Goals 1-4) and completion event queue.
     pub progression: GoalProgression,
+    /// Which [`TruckType`] tiers have been licensed for purchase/route upgrades.
+    pub licensed_trucks: [bool; TruckType::COUNT],
     cached_graph_revision: u64,
 }
 
@@ -1238,6 +1391,7 @@ impl LogisticsWorld {
                 commodity: starting_commodity,
                 base_truck_cost,
                 trucks_purchased: 0,
+                truck_type: TruckType::DEFAULT,
                 to_dest_path: fwd,
                 to_source_path: rev,
                 to_dest_custom: false,
@@ -1271,6 +1425,7 @@ impl LogisticsWorld {
             delivery_rate: DeliveryRateTracker::default(),
             square_delivery_rate: DeliveryRateTracker::default(),
             progression: GoalProgression::new(default_goals_for(starting_commodity)),
+            licensed_trucks: [true, false, false],
             cached_graph_revision: graph.geometry_revision,
         }
     }
@@ -1572,6 +1727,7 @@ impl LogisticsWorld {
                     commodity,
                     base_truck_cost,
                     trucks_purchased: 0,
+                    truck_type: TruckType::DEFAULT,
                     to_dest_path: fwd,
                     to_source_path: rev,
                     to_dest_custom: false,
@@ -1853,6 +2009,7 @@ impl LogisticsWorld {
                     commodity: chain_commodity,
                     base_truck_cost,
                     trucks_purchased: 0,
+                    truck_type: TruckType::DEFAULT,
                     to_dest_path: fwd,
                     to_source_path: rev,
                     to_dest_custom: false,
@@ -2426,11 +2583,88 @@ impl LogisticsWorld {
         true
     }
 
-    /// Deducts credits for adding a truck to `route_id` and increments the route's purchase counter.
+    /// Returns whether `kind` has been licensed for deployment and route upgrades.
+    #[inline]
+    pub fn is_truck_licensed(&self, kind: TruckType) -> bool {
+        self.licensed_trucks
+            .get(kind.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Number of currently licensed truck tiers.
+    #[inline]
+    pub fn licensed_truck_count(&self) -> usize {
+        self.licensed_trucks.iter().filter(|&&v| v).count()
+    }
+
+    /// Purchases a license for `kind` if not already owned and affordable.
+    pub fn license_truck(&mut self, kind: TruckType) -> bool {
+        if self.is_truck_licensed(kind) {
+            return false;
+        }
+        let cost = kind.license_cost();
+        if self.credits < cost {
+            return false;
+        }
+        self.credits -= cost;
+        self.licensed_trucks[kind.index()] = true;
+        true
+    }
+
+    /// Switches an empty route (`active_trucks_on_route == 0`) to any licensed `kind` at no cost.
+    pub fn set_empty_route_truck_type(
+        &mut self,
+        route_id: RouteId,
+        kind: TruckType,
+        active_trucks_on_route: usize,
+    ) -> bool {
+        if active_trucks_on_route != 0 || !self.is_truck_licensed(kind) {
+            return false;
+        }
+        let Some(route) = self.routes.get_mut(route_id) else {
+            return false;
+        };
+        route.truck_type = kind;
+        true
+    }
+
+    /// Deducts credits to upgrade all existing trucks on `route_id` uniformly to `to_type`.
+    pub fn try_upgrade_route_trucks(
+        &mut self,
+        route_id: RouteId,
+        active_trucks_on_route: usize,
+        to_type: TruckType,
+    ) -> Option<(FacilityId, FacilityId, TruckType, u64)> {
+        if !self.is_truck_licensed(to_type) {
+            return None;
+        }
+        let route = self.routes.get_mut(route_id)?;
+        if active_trucks_on_route == 0 {
+            route.truck_type = to_type;
+            return Some((route.source_id, route.dest_id, to_type, 0));
+        }
+        if to_type <= route.truck_type {
+            return None;
+        }
+        let cost = route.upgrade_all_trucks_cost(active_trucks_on_route, to_type);
+        if self.credits < cost {
+            return None;
+        }
+        self.credits -= cost;
+        route.truck_type = to_type;
+        Some((route.source_id, route.dest_id, to_type, cost))
+    }
+
+    /// Deducts credits for adding a truck of the route's current uniform type to `route_id`.
     pub fn try_purchase_route_truck(
         &mut self,
         route_id: RouteId,
-    ) -> Option<(FacilityId, FacilityId, CommodityKind)> {
+    ) -> Option<(FacilityId, FacilityId, CommodityKind, TruckType)> {
+        let truck_type = self.routes.get(route_id)?.truck_type;
+        if !self.is_truck_licensed(truck_type) {
+            return None;
+        }
         let route = self.routes.get_mut(route_id)?;
         let cost = route.next_truck_cost();
         if self.credits < cost {
@@ -2438,7 +2672,7 @@ impl LogisticsWorld {
         }
         self.credits -= cost;
         route.trucks_purchased = route.trucks_purchased.saturating_add(1);
-        Some((route.source_id, route.dest_id, route.commodity))
+        Some((route.source_id, route.dest_id, route.commodity, truck_type))
     }
 
     /// Returns true if a circle centered at `pt` with radius `pad_radius` overlaps any facility pad or driveway.
@@ -3624,5 +3858,58 @@ mod tests {
             graph.reverse_path_edges(&world.routes[0].to_dest_path).as_ref(),
             Some(&world.routes[0].to_source_path)
         );
+    }
+
+    #[test]
+    fn truck_licensing_and_route_upgrade_cost_rules() {
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_city(&graph);
+
+        assert_eq!(TruckType::DEFAULT, TruckType::Light);
+        assert_eq!(TruckType::DEFAULT.capacity(), 2);
+        assert_eq!(TruckType::Medium.capacity(), 4);
+        assert_eq!(TruckType::Heavy.capacity(), 6);
+        assert!(world.is_truck_licensed(TruckType::Light));
+        assert!(!world.is_truck_licensed(TruckType::Medium));
+        assert!(!world.is_truck_licensed(TruckType::Heavy));
+        assert_eq!(world.licensed_truck_count(), 1);
+        assert_eq!(world.routes[0].truck_type, TruckType::Light);
+
+        // Cannot license Box Truck without sufficient credits or license an already owned tier.
+        world.credits = 100;
+        assert!(!world.license_truck(TruckType::Medium));
+        assert!(!world.license_truck(TruckType::Light));
+
+        world.credits = 150;
+        assert!(world.license_truck(TruckType::Medium));
+        assert_eq!(world.credits, 30);
+        assert!(world.is_truck_licensed(TruckType::Medium));
+        assert_eq!(world.licensed_truck_count(), 2);
+        assert!(!world.license_truck(TruckType::Medium));
+
+        // Empty route switches for free, non-empty route requires paying uniform upgrade cost.
+        assert!(!world.set_empty_route_truck_type(0, TruckType::Heavy, 0));
+        assert!(!world.set_empty_route_truck_type(0, TruckType::Medium, 2));
+        assert!(world.set_empty_route_truck_type(0, TruckType::Medium, 0));
+        assert_eq!(world.routes[0].truck_type, TruckType::Medium);
+        assert!(world.set_empty_route_truck_type(0, TruckType::Light, 0));
+
+        // Upgrading 2 Light trucks ($50 base) to Box ($80 base) costs 2 * ($80 - $50) = $60.
+        let expected_upgrade_cost = world.routes[0].upgrade_all_trucks_cost(2, TruckType::Medium);
+        assert_eq!(expected_upgrade_cost, 60);
+        world.credits = 59;
+        assert!(world.try_upgrade_route_trucks(0, 2, TruckType::Medium).is_none());
+
+        world.credits = 200;
+        let upgraded = world
+            .try_upgrade_route_trucks(0, 2, TruckType::Medium)
+            .expect("Affordable route upgrade should succeed");
+        assert_eq!(upgraded.2, TruckType::Medium);
+        assert_eq!(upgraded.3, 60);
+        assert_eq!(world.credits, 140);
+        assert_eq!(world.routes[0].truck_type, TruckType::Medium);
+
+        // Downgrading while active trucks run on the route is disallowed.
+        assert!(world.try_upgrade_route_trucks(0, 2, TruckType::Light).is_none());
     }
 }

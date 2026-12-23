@@ -2504,7 +2504,7 @@ impl InstancedWorldRenderer {
                     [0.24, 0.98, 0.56, 0.92]
                 };
                 // Subtle cab-back color stripe so empty trucks remain distinguishable by route.
-                let stripe_pos = pose.position + pose.heading * (0.04 * vehicle.length);
+                let stripe_pos = pose.position + pose.heading * (0.06 * vehicle.length);
                 self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
                     stripe_pos,
                     Vec2::new(0.55, vehicle.width * 0.72),
@@ -2515,16 +2515,30 @@ impl InstancedWorldRenderer {
                 if truck.cargo > 0 {
                     let right = Vec2::new(-pose.heading.y, pose.heading.x);
                     let cargo_count = truck.cargo.min(truck.max_load) as usize;
+                    let base_scale = (vehicle.width / 2.45).clamp(0.88, 1.05);
+                    let pip_scale = if cargo_count >= 5 {
+                        base_scale * 0.90
+                    } else {
+                        base_scale
+                    };
                     for c in 0..cargo_count {
                         let (along, across) = match cargo_count {
-                            1 => (-0.14 * vehicle.length, 0.0),
-                            2 => ((-0.28 + c as f32 * 0.21) * vehicle.length, 0.0),
-                            3 => ((-0.31 + c as f32 * 0.16) * vehicle.length, 0.0),
+                            1 => (-0.18 * vehicle.length, 0.0),
+                            2 => ((-0.31 + c as f32 * 0.23) * vehicle.length, 0.0),
+                            3 => ((-0.34 + c as f32 * 0.15) * vehicle.length, 0.0),
+                            4 => {
+                                let row = (c / 2) as f32;
+                                let col = if c % 2 == 0 { -0.22 } else { 0.22 };
+                                (
+                                    (-0.32 + row * 0.21) * vehicle.length,
+                                    col * vehicle.width,
+                                )
+                            }
                             _ => {
                                 let row = (c / 2) as f32;
                                 let col = if c % 2 == 0 { -0.22 } else { 0.22 };
                                 (
-                                    (-0.33 + row * 0.17) * vehicle.length,
+                                    (-0.37 + row * 0.15) * vehicle.length,
                                     col * vehicle.width,
                                 )
                             }
@@ -2533,7 +2547,7 @@ impl InstancedWorldRenderer {
                         if is_square {
                             self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
                                 pip_pos,
-                                Vec2::splat(1.38),
+                                Vec2::splat(1.38 * pip_scale),
                                 pose.heading,
                                 [0.30, 0.84, 1.0, 1.0],
                                 0.35,
@@ -2541,7 +2555,7 @@ impl InstancedWorldRenderer {
                         } else {
                             self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                                 pip_pos,
-                                1.45,
+                                1.45 * pip_scale,
                                 [0.24, 0.98, 0.56, 1.0],
                                 0.0,
                             ));

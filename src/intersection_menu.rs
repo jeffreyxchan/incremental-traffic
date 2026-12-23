@@ -42,8 +42,9 @@ impl IntersectionMenuLayout {
         let row_gap = 6.0;
         let footer_h = 26.0;
 
-        let max_bottom = (sh - 46.0).max(panel_y + 186.0);
-        let available_h = (max_bottom - panel_y).max(186.0);
+        let truck_top = crate::truck_menu::TruckMenuLayout::compute(sw, sh).panel.y;
+        let max_bottom = (truck_top - 10.0).min(sh - 46.0).max(panel_y + 184.0);
+        let available_h = (max_bottom - panel_y).max(184.0);
         let row_h = ((available_h - header_h - pad_y * 2.0 - footer_h - 2.0 * row_gap) / 3.0)
             .clamp(34.0, 48.0);
         let panel_h = header_h + pad_y * 2.0 + 3.0 * row_h + 2.0 * row_gap + footer_h;
