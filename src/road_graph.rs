@@ -213,7 +213,7 @@ impl TrafficRuleKind {
             TrafficRuleKind::TrafficLight => {
                 TrafficRule::TrafficLight(TrafficLightState::new(SignalAxis::NorthSouth, 0.0))
             }
-            TrafficRuleKind::Roundabout => TrafficRule::Roundabout { inner_radius: 4.5 },
+            TrafficRuleKind::Roundabout => TrafficRule::Roundabout { inner_radius: 5.85 },
         }
     }
 }
@@ -227,7 +227,7 @@ pub enum TrafficRule {
     StopSign { min_stop_time: f32 },
     /// Timed two-axis traffic light.
     TrafficLight(TrafficLightState),
-    /// Roundabout junction with counter-clockwise circulation around a center island.
+    /// Roundabout junction: multi-vehicle counter-clockwise circulation with ring-yield semantics.
     Roundabout { inner_radius: f32 },
 }
 
@@ -252,7 +252,7 @@ impl TrafficRule {
             TrafficRule::StopSign { .. } => {
                 TrafficRule::TrafficLight(TrafficLightState::new(SignalAxis::NorthSouth, 0.0))
             }
-            TrafficRule::TrafficLight(_) => TrafficRule::Roundabout { inner_radius: 4.5 },
+            TrafficRule::TrafficLight(_) => TrafficRule::Roundabout { inner_radius: 5.85 },
             TrafficRule::Roundabout { .. } => TrafficRule::Yield,
         }
     }
@@ -274,7 +274,7 @@ pub enum ApproachClearance {
 /// Live runtime occupancy state for an intersection conflict box.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IntersectionOccupancy {
-    /// Vehicle ID currently holding exclusive traversal priority (used for Yield/Stop/Roundabout).
+    /// Vehicle ID currently holding exclusive traversal priority (used for Yield/Stop).
     pub active_vehicle: Option<usize>,
     /// Axis currently traversing a signalized intersection to avoid cross-axis clipping during phase change.
     pub active_axis: Option<SignalAxis>,
@@ -289,13 +289,13 @@ pub struct IntersectionOccupancy {
 /// Computes the enlarged outer junction radius when an intersection becomes a roundabout.
 #[inline]
 pub fn roundabout_outer_radius(base_radius: f32) -> f32 {
-    base_radius + 3.6
+    base_radius + 6.0
 }
 
 /// Computes the landscaped center island radius for a roundabout of outer radius `outer_radius`.
 #[inline]
 pub fn roundabout_inner_radius(outer_radius: f32) -> f32 {
-    (outer_radius * 0.36).clamp(2.8, 5.2)
+    (outer_radius * 0.48).clamp(3.2, 6.8)
 }
 
 /// A graph vertex connecting incoming and outgoing [`RoadEdge`]s.
@@ -444,9 +444,9 @@ impl IntersectionNode {
                     Some(_) => ApproachClearance::HoldAtStopLine,
                 }
             }
-            TrafficRule::Yield | TrafficRule::Roundabout { .. } => {
+            TrafficRule::Yield => {
                 // Only allow entry if no other vehicle currently occupies the box,
-                // or if traffic is moving along the same/opposite corridor at a Yield node.
+                // or if traffic is moving along the same/opposite corridor.
                 match self.occupancy.active_vehicle {
                     None => ApproachClearance::Proceed,
                     Some(holder) if holder == vehicle_id => ApproachClearance::Proceed,
@@ -455,10 +455,7 @@ impl IntersectionNode {
                             .occupancy
                             .active_approach_dir
                             .is_none_or(|active_dir| active_dir.dot(dir_norm).abs() >= 0.45);
-                        if matches!(self.rule, TrafficRule::Yield)
-                            && self.occupancy.active_axis == Some(axis)
-                            && same_corridor
-                        {
+                        if self.occupancy.active_axis == Some(axis) && same_corridor {
                             ApproachClearance::Proceed
                         } else {
                             ApproachClearance::HoldAtStopLine
@@ -466,13 +463,18 @@ impl IntersectionNode {
                     }
                 }
             }
+            // Multi-vehicle roundabout entry conflict & ring car-following are evaluated
+            // geometrically across live occupants inside `TrafficSimulation`.
+            TrafficRule::Roundabout { .. } => ApproachClearance::Proceed,
         }
     }
 
     /// Claims traversal occupancy when a vehicle commits to entering the intersection box.
     pub fn claim(&mut self, vehicle_id: usize, approach_dir: Vec2) {
         let axis = self.axis_for_approach(approach_dir);
-        if self.occupancy.active_vehicle.is_none() {
+        if !matches!(self.rule, TrafficRule::Roundabout { .. })
+            && self.occupancy.active_vehicle.is_none()
+        {
             self.occupancy.active_vehicle = Some(vehicle_id);
         }
         self.occupancy.active_axis = Some(axis);
@@ -714,9 +716,67 @@ pub struct RoundaboutTurnParams {
     pub end_lane_count: usize,
 }
 
+/// Closed-form angular & radial metadata for a [`RoundaboutTurnParams`] traversal.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundaboutArcGeometry {
+    pub r_start: f32,
+    pub r_end: f32,
+    pub theta_in: f32,
+    pub pt_sweep: f32,
+    pub theta_enter: f32,
+    pub theta_exit: f32,
+    pub arc_sweep: f32,
+}
+
+impl RoundaboutTurnParams {
+    /// Computes the circulating ring radii and counter-clockwise polar sweep angles in O(1).
+    pub fn arc_geometry(self) -> RoundaboutArcGeometry {
+        let island_curb_r = self.inner_radius + 0.8;
+        let min_r = (island_curb_r + 1.1).min((self.outer_radius - 0.5).max(1.0));
+        let max_r = (self.outer_radius - 1.1).max(min_r);
+
+        let lane_ring_radius = |lane_idx: LaneIndex, lane_count: usize| -> f32 {
+            let count = lane_count.max(1);
+            let idx = lane_idx.min(count - 1);
+            let frac = (idx as f32 + 0.5) / count as f32;
+            min_r + (max_r - min_r) * frac
+        };
+
+        let r_start = lane_ring_radius(self.start_lane_index, self.start_lane_count);
+        let r_end = lane_ring_radius(self.end_lane_index, self.end_lane_count);
+
+        let v_in = self.start_pos - self.center;
+        let v_out = self.end_pos - self.center;
+        let theta_in = v_in.y.atan2(v_in.x);
+        let theta_out = v_out.y.atan2(v_out.x);
+
+        // In screen coordinates (+X right, +Y down), right-hand traffic circulates
+        // counter-clockwise around the center island, which decreases polar angle `theta`.
+        let mut pt_sweep = (theta_in - theta_out).rem_euclid(std::f32::consts::TAU);
+        if pt_sweep < 0.05 {
+            pt_sweep += std::f32::consts::TAU;
+        }
+
+        let delta = 0.42f32.min(pt_sweep * 0.44);
+        let theta_enter = theta_in - delta;
+        let arc_sweep = (pt_sweep - 2.0 * delta).max(0.0);
+        let theta_exit = theta_enter - arc_sweep;
+
+        RoundaboutArcGeometry {
+            r_start,
+            r_end,
+            theta_in,
+            pt_sweep,
+            theta_enter,
+            theta_exit,
+            arc_sweep,
+        }
+    }
+}
+
 const ROUNDABOUT_ARC_SAMPLES: usize = 16;
 
-struct RoundaboutCurve {
+pub struct RoundaboutCurve {
     center: Vec2,
     r_start: f32,
     r_end: f32,
@@ -726,10 +786,11 @@ struct RoundaboutCurve {
     arc_len: f32,
     entry_spline: Spline1D,
     exit_spline: Spline1D,
+    geom: RoundaboutArcGeometry,
 }
 
 impl RoundaboutCurve {
-    fn new(params: RoundaboutTurnParams) -> Self {
+    pub fn new(params: RoundaboutTurnParams) -> Self {
         let start_dir = params.start_dir.normalize_or_zero();
         let end_dir = params.end_dir.normalize_or_zero();
         let start_dir = if start_dir.length_squared() > 1e-6 {
@@ -743,36 +804,12 @@ impl RoundaboutCurve {
             Vec2::X
         };
 
-        let island_curb_r = params.inner_radius + 0.8;
-        let min_r = (island_curb_r + 1.1).min((params.outer_radius - 0.5).max(1.0));
-        let max_r = (params.outer_radius - 1.1).max(min_r);
-
-        let lane_ring_radius = |lane_idx: LaneIndex, lane_count: usize| -> f32 {
-            let count = lane_count.max(1);
-            let idx = lane_idx.min(count - 1);
-            let frac = (idx as f32 + 0.5) / count as f32;
-            min_r + (max_r - min_r) * frac
-        };
-
-        let r_start = lane_ring_radius(params.start_lane_index, params.start_lane_count);
-        let r_end = lane_ring_radius(params.end_lane_index, params.end_lane_count);
-
-        let v_in = params.start_pos - params.center;
-        let v_out = params.end_pos - params.center;
-        let theta_in_pt = v_in.y.atan2(v_in.x);
-        let theta_out_pt = v_out.y.atan2(v_out.x);
-
-        // In screen coordinates (+X right, +Y down), right-hand traffic circulates
-        // counter-clockwise around the center island, which decreases polar angle `theta`.
-        let mut pt_sweep = (theta_in_pt - theta_out_pt).rem_euclid(std::f32::consts::TAU);
-        if pt_sweep < 0.05 {
-            pt_sweep += std::f32::consts::TAU;
-        }
-
-        let delta = 0.42f32.min(pt_sweep * 0.44);
-        let theta_enter = theta_in_pt - delta;
-        let arc_sweep = (pt_sweep - 2.0 * delta).max(0.0);
-        let theta_exit = theta_enter - arc_sweep;
+        let geom = params.arc_geometry();
+        let r_start = geom.r_start;
+        let r_end = geom.r_end;
+        let theta_enter = geom.theta_enter;
+        let arc_sweep = geom.arc_sweep;
+        let theta_exit = geom.theta_exit;
 
         let p_enter =
             params.center + Vec2::new(theta_enter.cos(), theta_enter.sin()) * r_start;
@@ -833,11 +870,17 @@ impl RoundaboutCurve {
             arc_len,
             entry_spline,
             exit_spline,
+            geom,
         }
     }
 
     #[inline]
-    fn total_length(&self) -> f32 {
+    pub fn geometry(&self) -> RoundaboutArcGeometry {
+        self.geom
+    }
+
+    #[inline]
+    pub fn total_length(&self) -> f32 {
         (self.entry_spline.length() + self.arc_len + self.exit_spline.length()).max(0.001)
     }
 
@@ -881,7 +924,7 @@ impl RoundaboutCurve {
         }
     }
 
-    fn sample(&self, u: f32) -> SplineSample {
+    pub fn sample(&self, u: f32) -> SplineSample {
         let total = self.total_length();
         let s = u.clamp(0.0, 1.0) * total;
         let entry_len = self.entry_spline.length();
@@ -3152,15 +3195,32 @@ mod tests {
         };
         let roundabout_r = graph.nodes[node_id].radius;
         assert!(
-            roundabout_r > base_r + 2.0,
-            "Roundabout node should be enlarged beyond normal radius: base={base_r}, roundabout={roundabout_r}"
+            (roundabout_r - (base_r + 6.0)).abs() < 1e-4 && (roundabout_r - 12.2).abs() < 1e-4,
+            "1-lane roundabout outer radius should match moderate sizing (12.2m): base={base_r}, roundabout={roundabout_r}"
         );
-        assert!(inner_r >= 2.8 && inner_r < roundabout_r - 3.5);
+        assert!(
+            (inner_r - 5.856).abs() < 1e-3 && roundabout_r - inner_r > 6.0,
+            "1-lane roundabout inner radius should scale moderately (~5.856m) with wide ring: inner={inner_r}, outer={roundabout_r}"
+        );
 
         // Upgrading an attached edge while in Roundabout keeps enlarged scaling.
         graph.add_directed_road(node_id, 6, 2, graph.lane_width);
         let multi_base = 2.0 * graph.lane_width + 2.4;
-        assert!(graph.nodes[node_id].radius > multi_base + 2.0);
+        assert!(
+            (graph.nodes[node_id].radius - (multi_base + 6.0)).abs() < 1e-4
+                && (graph.nodes[node_id].radius - 16.0).abs() < 1e-4,
+            "2-lane roundabout outer radius should scale to 16.0m: got {}",
+            graph.nodes[node_id].radius
+        );
+        match graph.nodes[node_id].rule {
+            TrafficRule::Roundabout { inner_radius } => {
+                assert!(
+                    (inner_radius - 6.8).abs() < 1e-4,
+                    "2-lane roundabout inner radius should clamp to 6.8m: got {inner_radius}"
+                );
+            }
+            other => panic!("Expected Roundabout after upgrade, got {other:?}"),
+        }
 
         // Cycle Roundabout -> Yield: radius returns to the multi-lane base_radius.
         let next_rule = graph.cycle_intersection_rule(node_id).unwrap();

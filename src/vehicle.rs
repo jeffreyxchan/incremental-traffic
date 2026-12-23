@@ -14,8 +14,14 @@ use crate::logistics::{
 pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
     roundabout_turn_length, sample_hermite_turn, sample_roundabout_turn, ApproachClearance,
-    LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutTurnParams, SplineSample, TrafficRule,
+    LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutArcGeometry, RoundaboutCurve,
+    RoundaboutTurnParams, SplineSample, TrafficRule,
 };
+
+const ROUNDABOUT_SPEED_2D: f32 = 9.0;
+const ROUNDABOUT_APPROACH_DECEL_DIST: f32 = 20.0;
+const ROUNDABOUT_COURTESY_WAIT_SECONDS: f32 = 4.5;
+const ROUNDABOUT_CLAIM_DIST: f32 = 6.5;
 
 /// Parameters governing the Intelligent Driver Model (IDM) car-following behavior.
 #[derive(Clone, Copy, Debug)]
@@ -310,6 +316,55 @@ pub struct TruckSummary {
     pub total_round_trips: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RoundaboutOccupant {
+    veh_idx: usize,
+    node_id: NodeId,
+    entry_road: Option<(RoadId, LaneIndex)>,
+    entry_facility: Option<FacilityId>,
+    exit_road: Option<(RoadId, LaneIndex)>,
+    exit_facility: Option<FacilityId>,
+    inside_curve: bool,
+    u: f32,
+    path_len: f32,
+    dist_before_entry: f32,
+    dist_after_exit: f32,
+    theta: f32,
+    r_curr: f32,
+    geom: RoundaboutArcGeometry,
+    speed_2d: f32,
+    length: f32,
+    width: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RoundaboutWaiter {
+    veh_idx: usize,
+    node_id: NodeId,
+    theta_in: f32,
+    stop_wait_time: f32,
+    downstream_has_room: bool,
+    dist_to_stop: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClaimCandidate {
+    veh_idx: usize,
+    veh_id: usize,
+    is_facility_exit: bool,
+    node_id: NodeId,
+    approach_dir: Vec2,
+    stop_wait_time: f32,
+    dist_to_stop: f32,
+    downstream_has_room: bool,
+    speed: f32,
+    length: f32,
+    width: f32,
+    entry_road: Option<(RoadId, LaneIndex)>,
+    entry_facility: Option<FacilityId>,
+    rb_params: Option<RoundaboutTurnParams>,
+}
+
 /// Deterministic 1D traffic & logistics simulation manager.
 pub struct TrafficSimulation {
     pub vehicles: Vec<Vehicle>,
@@ -324,6 +379,10 @@ pub struct TrafficSimulation {
     accelerations: Vec<f32>,
     max_safe_advances: Vec<f32>,
     stop_line_caps: Vec<Option<f32>>,
+    rb_occupants: Vec<RoundaboutOccupant>,
+    rb_waiters: Vec<RoundaboutWaiter>,
+    claim_candidates: Vec<ClaimCandidate>,
+    just_merged_from_exit: Vec<bool>,
 }
 
 impl TrafficSimulation {
@@ -339,6 +398,10 @@ impl TrafficSimulation {
             accelerations: Vec::new(),
             max_safe_advances: Vec::new(),
             stop_line_caps: Vec::new(),
+            rb_occupants: Vec::new(),
+            rb_waiters: Vec::new(),
+            claim_candidates: Vec::new(),
+            just_merged_from_exit: Vec::new(),
         }
     }
 
@@ -603,26 +666,37 @@ impl TrafficSimulation {
         //    and starting bay exit onto the facility exit loop).
         self.update_docked_trucks(graph, logistics, dt);
 
-        // 4. Advance trucks driving inside facility driveways, courtyards, and parking into bays.
-        let merged_onto_road = self.update_facility_drives(graph, logistics, dt);
+        // 4. Advance trucks entering facility driveways and parking into bays.
+        self.rebuild_roundabout_occupants(graph, logistics);
+        self.update_facility_entering(graph, logistics, dt);
 
-        // Ensure buckets remain sorted if any trucks just exited facility driveways onto roads.
+        // 5. Update wait timers, snapshot roundabout occupants/waiters, and grant intersection
+        //    clearances fairly across both road vehicles and exiting facility trucks.
+        let n = self.vehicles.len();
+        self.just_merged_from_exit.resize(n, false);
+        self.just_merged_from_exit.fill(false);
+        self.resolve_intersection_claims(graph, logistics, dt);
+
+        // 6. Advance trucks exiting facility bays & driveways, merging onto roads when ready.
+        let merged_onto_road = self.update_facility_exiting(graph, logistics, dt);
+
+        // Ensure buckets and roundabout snapshot remain fresh if any trucks merged onto roads.
         if merged_onto_road {
             for bucket in &mut self.lane_buckets {
                 if bucket.len() > 1 {
                     bucket.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 }
             }
+            self.rebuild_roundabout_occupants(graph, logistics);
         }
 
-        let n = self.vehicles.len();
         self.accelerations.resize(n, 0.0);
         self.max_safe_advances.resize(n, f32::INFINITY);
         self.stop_line_caps.resize(n, None);
 
-        // 5. Evaluate IDM-lite car-following, intersection stopping rules, and facility entry.
+        // 7. Evaluate IDM-lite car-following (plus 2D roundabout ring physics) and intersection holding.
         for idx in 0..n {
-            if !self.vehicles[idx].is_on_road() {
+            if !self.vehicles[idx].is_on_road() || self.just_merged_from_exit[idx] {
                 self.accelerations[idx] = 0.0;
                 self.max_safe_advances[idx] = 0.0;
                 self.stop_line_caps[idx] = None;
@@ -634,25 +708,15 @@ impl TrafficSimulation {
             let target_facility = self.vehicles[idx]
                 .as_truck()
                 .and_then(TruckState::driving_target_facility);
-
-            // Ensure vehicle has an upcoming route decision (unless entering target facility at end_node).
             let end_node_id = graph.edges[road_id].end_node;
             let arriving_at_target_facility = target_facility
                 .filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
-
-            if arriving_at_target_facility.is_none() && self.vehicles[idx].next_route.is_none() {
-                self.vehicles[idx].next_route = match target_facility {
-                    Some(fid) => {
-                        self.choose_truck_route(graph, logistics, road_id, lane_index, fid)
-                    }
-                    None => self.choose_ambient_route(graph, road_id, lane_index),
-                };
-            }
 
             let veh_id = self.vehicles[idx].id;
             let dist = self.vehicles[idx].distance_along_road;
             let speed = self.vehicles[idx].current_speed;
             let length = self.vehicles[idx].length;
+            let width = self.vehicles[idx].width;
             let target_speed = self.vehicles[idx].target_speed;
             let next_route = self.vehicles[idx].next_route;
 
@@ -664,11 +728,11 @@ impl TrafficSimulation {
             let base_desired_speed = target_speed.min(lane_speed_limit);
             let mut desired_speed = base_desired_speed;
 
-            const ROUNDABOUT_SPEED_2D: f32 = 10.5;
-            const ROUNDABOUT_APPROACH_DECEL_DIST: f32 = 20.0;
+            let start_is_rb = matches!(graph.nodes[start_node_id].rule, TrafficRule::Roundabout { .. });
+            let end_is_rb = matches!(graph.nodes[end_node_id].rule, TrafficRule::Roundabout { .. });
 
-            if dist < start_node_radius {
-                let rb_params = if let Some((prev_road, prev_lane)) = self.vehicles[idx].prev_route {
+            let start_rb_params = if start_is_rb && dist < start_node_radius {
+                if let Some((prev_road, prev_lane)) = self.vehicles[idx].prev_route {
                     Self::roundabout_params_for_transition(
                         graph, prev_road, prev_lane, road_id, lane_index,
                     )
@@ -678,19 +742,22 @@ impl TrafficSimulation {
                     )
                 } else {
                     None
-                };
-                if let Some(params) = rb_params {
-                    let path_len = roundabout_turn_length(params);
-                    let span_1d = 2.0 * start_node_radius;
-                    let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
-                        .clamp(3.2, base_desired_speed);
-                    desired_speed = desired_speed.min(v_1d);
                 }
+            } else {
+                None
+            };
+
+            if let Some(params) = start_rb_params {
+                let path_len = roundabout_turn_length(params);
+                let span_1d = 2.0 * start_node_radius;
+                let v_1d =
+                    (ROUNDABOUT_SPEED_2D * span_1d / path_len).clamp(3.2, base_desired_speed);
+                desired_speed = desired_speed.min(v_1d);
             }
 
             let entry_d = (edge.length() - end_node_radius).max(0.0);
-            if dist > entry_d - ROUNDABOUT_APPROACH_DECEL_DIST {
-                let rb_params = if let Some((next_road, next_lane)) = next_route {
+            let end_rb_params = if end_is_rb {
+                if let Some((next_road, next_lane)) = next_route {
                     Self::roundabout_params_for_transition(
                         graph, road_id, lane_index, next_road, next_lane,
                     )
@@ -700,124 +767,346 @@ impl TrafficSimulation {
                     )
                 } else {
                     None
-                };
-                if let Some(params) = rb_params {
+                }
+            } else {
+                None
+            };
+
+            if dist > entry_d - ROUNDABOUT_APPROACH_DECEL_DIST {
+                if let Some(params) = end_rb_params {
                     let path_len = roundabout_turn_length(params);
                     let span_1d = 2.0 * end_node_radius;
                     let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
                         .clamp(3.2, base_desired_speed);
-                    let blend = ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST))
-                        / ROUNDABOUT_APPROACH_DECEL_DIST)
-                        .clamp(0.0, 1.0);
+                    let blend_span = (ROUNDABOUT_APPROACH_DECEL_DIST - 1.2).max(1.0);
+                    let blend =
+                        ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST)) / blend_span)
+                            .clamp(0.0, 1.0);
                     let ramped = base_desired_speed + (v_1d - base_desired_speed) * blend;
                     desired_speed = desired_speed.min(ramped);
                 }
             }
 
+            // Determine whether this vehicle is currently traversing a roundabout curve `[entry_d, exit_d]`
+            // so IDM spacing, speed, and braking operate in true 2D curvilinear distance.
+            let active_rb_ctx = if let Some(params) = start_rb_params {
+                let u = (0.5 + 0.5 * (dist / start_node_radius.max(0.1))).clamp(0.5, 1.0);
+                let curve = RoundaboutCurve::new(params);
+                let path_len = curve.total_length();
+                let scale = path_len / (2.0 * start_node_radius).max(0.1);
+                Some((
+                    start_node_id,
+                    params,
+                    curve,
+                    path_len,
+                    u,
+                    0.0f32,
+                    scale,
+                    true,
+                    self.vehicles[idx].prev_route,
+                    self.vehicles[idx].prev_facility_exit.map(|(f, _)| f),
+                    Some((road_id, lane_index)),
+                    None,
+                ))
+            } else if let Some(params) = end_rb_params {
+                if dist > entry_d {
+                    let u = (0.5 * (dist - entry_d) / end_node_radius.max(0.1)).clamp(0.0, 0.5);
+                    let curve = RoundaboutCurve::new(params);
+                    let path_len = curve.total_length();
+                    let scale = path_len / (2.0 * end_node_radius).max(0.1);
+                    Some((
+                        end_node_id,
+                        params,
+                        curve,
+                        path_len,
+                        u,
+                        0.0f32,
+                        scale,
+                        true,
+                        Some((road_id, lane_index)),
+                        None,
+                        next_route,
+                        arriving_at_target_facility,
+                    ))
+                } else if self.vehicles[idx].claimed_node == Some(end_node_id) {
+                    let curve = RoundaboutCurve::new(params);
+                    let path_len = curve.total_length();
+                    Some((
+                        end_node_id,
+                        params,
+                        curve,
+                        path_len,
+                        0.0f32,
+                        (entry_d - dist).max(0.0),
+                        1.0f32,
+                        false,
+                        Some((road_id, lane_index)),
+                        None,
+                        next_route,
+                        arriving_at_target_facility,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let scale_1d_to_2d = active_rb_ctx.as_ref().map_or(1.0, |c| c.6);
             let stop_line_d = edge.stop_line_distance(end_node_radius);
             let front_bumper = dist + length * 0.5;
             let dist_to_stop = stop_line_d - front_bumper;
 
-            // --- Obstacle A: Car immediately ahead in same lane (or rear-most car on next lane / driveway) ---
-            let mut car_obstacle: Option<(f32, f32)> = None;
-            let mut hard_gap_cap = f32::INFINITY;
+            // --- Obstacle A: Car immediately ahead (1D road + 2D roundabout ring/exit) ---
+            let mut best_obstacle: Option<(f32, f32)> = None; // (gap_in_active_units, speed_in_active_units)
+            let mut consider_obstacle = |gap: f32, lead_speed: f32| {
+                if best_obstacle.is_none_or(|(bg, _)| gap < bg) {
+                    best_obstacle = Some((gap, lead_speed));
+                }
+            };
 
             let bucket_idx = self.bucket_index(road_id, lane_index);
             let bucket = &self.lane_buckets[bucket_idx];
             if let Some(pos_in_bucket) = bucket.iter().position(|&(_, vi)| vi == idx) {
-                if pos_in_bucket + 1 < bucket.len() {
-                    let lead_idx = bucket[pos_in_bucket + 1].1;
+                // Find first vehicle ahead on the same road beyond any shared roundabout entry/exit zone.
+                let mut found_same_road_lead = false;
+                for &(_, lead_idx) in &bucket[(pos_in_bucket + 1)..] {
                     let lead = &self.vehicles[lead_idx];
-                    let lead_rear = lead.distance_along_road - lead.length * 0.5;
-                    let gap = lead_rear - front_bumper;
-                    car_obstacle = Some((gap, lead.current_speed));
-                    hard_gap_cap = (gap - 0.35).max(0.0);
-                } else if let Some(fid) = arriving_at_target_facility {
-                    if let Some((lead_rear, lead_speed)) = self.earliest_entering_rear(fid) {
-                        let remaining_on_edge = edge.length() - front_bumper;
-                        let gap = remaining_on_edge + lead_rear;
-                        car_obstacle = Some((gap, lead_speed));
-                        hard_gap_cap = (gap - 0.35).max(0.0);
+                    // If both are inside `start_node` roundabout (`d < start_r`), ring physics below tracks true 2D gap.
+                    if start_rb_params.is_some() && lead.distance_along_road < start_node_radius {
+                        continue;
                     }
-                } else if let Some((next_road, next_lane)) = next_route {
-                    let next_bucket =
-                        &self.lane_buckets[self.bucket_index(next_road, next_lane)];
-                    if let Some(&(_, lead_idx)) = next_bucket.first() {
-                        if lead_idx != idx {
+                    // If both are past `entry_d` on `end_node` roundabout, ring physics below tracks true 2D gap.
+                    if end_is_rb && dist > entry_d && lead.distance_along_road > entry_d {
+                        continue;
+                    }
+
+                    found_same_road_lead = true;
+                    if let Some((_, _, _, path_len, u, _, _, true, _, _, _, _)) = &active_rb_ctx {
+                        if start_rb_params.is_some() {
+                            // `V` is exiting `start_node` roundabout (`u ∈ [0.5, 1)`), `lead` is past `start_node_radius`.
+                            let rem_2d = (1.0 - *u) * *path_len;
+                            let dist_past = lead.distance_along_road - start_node_radius;
+                            let gap_2d = (rem_2d + dist_past) - 0.5 * (length + lead.length);
+                            consider_obstacle(gap_2d, lead.current_speed);
+                        } else {
+                            // `V` is inside `end_node` roundabout (`u ∈ (0, 0.5]`), `lead` is somehow ahead past `entry_d`.
+                            let gap = (lead.distance_along_road - lead.length * 0.5) - front_bumper;
+                            consider_obstacle(gap * scale_1d_to_2d, lead.current_speed * scale_1d_to_2d);
+                        }
+                    } else if end_is_rb && lead.distance_along_road > entry_d {
+                        // `V` is approaching `entry_d` (`scale == 1.0`), `lead` is inside `end_node` roundabout: handled by ring check if occupant,
+                        // or fallback here via 1D gap if `lead` lacks occupant entry.
+                        let lead_rear = lead.distance_along_road - lead.length * 0.5;
+                        let gap = lead_rear - front_bumper;
+                        consider_obstacle(gap, lead.current_speed);
+                    } else {
+                        let lead_rear = lead.distance_along_road - lead.length * 0.5;
+                        let gap = lead_rear - front_bumper;
+                        consider_obstacle(gap, lead.current_speed);
+                    }
+                    break;
+                }
+
+                if !found_same_road_lead {
+                    if let Some(fid) = arriving_at_target_facility {
+                        if let Some((lead_dist, lead_speed, lead_len)) =
+                            self.earliest_entering_past(fid, if end_is_rb { end_node_radius } else { 0.0 })
+                        {
+                            let gap = if let Some((_, _, _, path_len, u, _, _, true, _, _, _, _)) =
+                                &active_rb_ctx
+                            {
+                                if end_is_rb && dist > entry_d {
+                                    let rem_2d = (1.0 - *u) * *path_len;
+                                    let dist_past = lead_dist - end_node_radius;
+                                    (rem_2d + dist_past) - 0.5 * (length + lead_len)
+                                } else {
+                                    (edge.length() - front_bumper) + (lead_dist - lead_len * 0.5)
+                                }
+                            } else if end_is_rb {
+                                let params = end_rb_params.unwrap();
+                                let path_len = roundabout_turn_length(params);
+                                (entry_d - dist) + path_len + (lead_dist - end_node_radius)
+                                    - 0.5 * (length + lead_len)
+                            } else {
+                                (edge.length() - front_bumper) + (lead_dist - lead_len * 0.5)
+                            };
+                            consider_obstacle(gap, lead_speed);
+                        }
+                    } else if let Some((next_road, next_lane)) = next_route {
+                        let next_bucket =
+                            &self.lane_buckets[self.bucket_index(next_road, next_lane)];
+                        for &(_, lead_idx) in next_bucket {
+                            if lead_idx == idx {
+                                continue;
+                            }
                             let lead = &self.vehicles[lead_idx];
-                            let remaining_on_edge = edge.length() - front_bumper;
-                            let lead_rear = lead.distance_along_road - lead.length * 0.5;
-                            let gap = remaining_on_edge + lead_rear;
-                            car_obstacle = Some((gap, lead.current_speed));
-                            hard_gap_cap = (gap - 0.35).max(0.0);
+                            if end_is_rb && lead.distance_along_road < end_node_radius {
+                                // Still inside `end_node` roundabout; tracked by 2D ring check below.
+                                continue;
+                            }
+                            let gap = if let Some((_, _, _, path_len, u, _, _, true, _, _, _, _)) =
+                                &active_rb_ctx
+                            {
+                                if end_is_rb && dist > entry_d {
+                                    let rem_2d = (1.0 - *u) * *path_len;
+                                    let dist_past = lead.distance_along_road - end_node_radius;
+                                    (rem_2d + dist_past) - 0.5 * (length + lead.length)
+                                } else {
+                                    (edge.length() - front_bumper)
+                                        + (lead.distance_along_road - lead.length * 0.5)
+                                }
+                            } else if end_is_rb {
+                                let params = end_rb_params.unwrap();
+                                let path_len = roundabout_turn_length(params);
+                                (entry_d - dist) + path_len + (lead.distance_along_road - end_node_radius)
+                                    - 0.5 * (length + lead.length)
+                            } else {
+                                (edge.length() - front_bumper)
+                                    + (lead.distance_along_road - lead.length * 0.5)
+                            };
+                            consider_obstacle(gap, lead.current_speed);
+                            break;
                         }
                     }
                 }
             }
 
-            // --- Obstacle B: Upcoming intersection stopping / yield / signal / downstream clearance ---
+            // Also check 2D roundabout ring obstacles whenever inside or committed to a roundabout.
+            if let Some((
+                rb_node_id,
+                params,
+                ref curve,
+                path_len,
+                u,
+                dist_before_entry,
+                _,
+                inside_curve,
+                entry_road,
+                entry_facility,
+                exit_road,
+                exit_facility,
+            )) = active_rb_ctx
+            {
+                let geom = curve.geometry();
+                let pose = if inside_curve {
+                    curve.sample(u)
+                } else {
+                    curve.sample(0.0)
+                };
+                let rel = pose.position - params.center;
+                let theta = rel.y.atan2(rel.x);
+                let r_curr = rel.length();
+                if let Some((ring_gap, ring_speed_2d)) = self.roundabout_ring_obstacle(
+                    idx,
+                    rb_node_id,
+                    geom,
+                    u,
+                    path_len,
+                    dist_before_entry,
+                    inside_curve,
+                    theta,
+                    r_curr,
+                    length,
+                    width,
+                    entry_road,
+                    entry_facility,
+                    exit_road,
+                    exit_facility,
+                ) {
+                    consider_obstacle(ring_gap, ring_speed_2d);
+                }
+            }
+
+            let hard_gap_cap = match best_obstacle {
+                Some((gap_active, _)) => (gap_active - 0.35).max(0.0) / scale_1d_to_2d,
+                None => f32::INFINITY,
+            };
+
+            // --- Obstacle B: Upcoming intersection stopping / yield / signal / roundabout clearance ---
             let mut must_hold_at_stop = false;
 
             if !self.vehicles[idx].intersection_cleared {
-                if dist_to_stop > -0.75 && dist_to_stop < 48.0 {
-                    if dist_to_stop <= 3.0 && speed <= 0.45 {
-                        self.vehicles[idx].stop_wait_time += dt;
-                    } else if dist_to_stop > 4.0 {
-                        self.vehicles[idx].stop_wait_time = 0.0;
-                    }
-
-                    // Check "don't block the box": downstream road lane (or facility driveway) must have room.
+                let min_stop_check = if end_is_rb {
+                    -(1.2 + length * 0.5)
+                } else {
+                    -0.75
+                };
+                if dist_to_stop > min_stop_check && dist_to_stop < 48.0 {
                     let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
-                        self.earliest_entering_rear(fid)
-                            .is_none_or(|(rear_d, _)| rear_d > end_node_radius + length * 0.5 + 1.4)
+                        self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
                     } else if let Some((next_road, next_lane)) = next_route {
-                        let next_bucket =
-                            &self.lane_buckets[self.bucket_index(next_road, next_lane)];
-                        match next_bucket.first() {
-                            Some(&(_, rear_idx)) if rear_idx != idx => {
-                                let rear = &self.vehicles[rear_idx];
-                                let rear_bumper = rear.distance_along_road - rear.length * 0.5;
-                                let next_edge = &graph.edges[next_road];
-                                let next_start_r = graph.nodes[next_edge.start_node].radius;
-                                rear_bumper > next_start_r + length * 0.5 + 1.2
-                            }
-                            _ => true,
-                        }
+                        self.downstream_road_has_room(
+                            graph,
+                            next_road,
+                            next_lane,
+                            end_is_rb,
+                            end_node_radius,
+                            length,
+                            idx,
+                        )
                     } else {
                         true
                     };
 
                     let approach_dir = edge.spline.sample_at_distance(stop_line_d).tangent;
-                    let clearance = if downstream_has_room {
+                    let clearance = if !downstream_has_room {
+                        ApproachClearance::HoldAtStopLine
+                    } else if end_is_rb {
+                        if let Some(params) = end_rb_params {
+                            let dist_before = (entry_d - dist).max(0.0);
+                            let entry_ok = self.is_roundabout_entry_clear(
+                                idx,
+                                end_node_id,
+                                params,
+                                Some((road_id, lane_index)),
+                                None,
+                                speed,
+                                length,
+                                width,
+                                dist_to_stop,
+                                dist_before,
+                            );
+                            let courtesy_yield = dist_to_stop <= 26.0
+                                && self.should_courtesy_yield_at_roundabout(
+                                    idx,
+                                    self.vehicles[idx].stop_wait_time,
+                                    params.arc_geometry(),
+                                    end_node_id,
+                                );
+                            if entry_ok && !courtesy_yield {
+                                ApproachClearance::Proceed
+                            } else {
+                                ApproachClearance::HoldAtStopLine
+                            }
+                        } else {
+                            ApproachClearance::Proceed
+                        }
+                    } else {
                         graph.nodes[end_node_id].evaluate_clearance(
                             approach_dir,
                             veh_id,
                             self.vehicles[idx].stop_wait_time,
                             dist_to_stop,
                         )
-                    } else {
-                        ApproachClearance::HoldAtStopLine
                     };
 
-                    match clearance {
-                        ApproachClearance::Proceed => {
-                            if dist_to_stop <= 6.5 {
-                                graph.nodes[end_node_id].claim(veh_id, approach_dir);
-                                self.vehicles[idx].intersection_cleared = true;
-                                self.vehicles[idx].claimed_node = Some(end_node_id);
-                                self.vehicles[idx].stop_wait_time = 0.0;
-                            }
-                        }
-                        ApproachClearance::HoldAtStopLine => {
-                            must_hold_at_stop = true;
-                        }
+                    if clearance == ApproachClearance::HoldAtStopLine {
+                        must_hold_at_stop = true;
                     }
                 }
             }
 
-            let accel_car = self
-                .idm
-                .compute_acceleration(speed, desired_speed, car_obstacle);
+            let accel_car = if scale_1d_to_2d != 1.0 {
+                let v_2d = speed * scale_1d_to_2d;
+                let des_2d = desired_speed * scale_1d_to_2d;
+                self.idm
+                    .compute_acceleration(v_2d, des_2d, best_obstacle)
+                    / scale_1d_to_2d
+            } else {
+                self.idm
+                    .compute_acceleration(speed, desired_speed, best_obstacle)
+            };
 
             let (final_accel, stop_cap) = if must_hold_at_stop {
                 let stop_gap = (dist_to_stop + (self.idm.min_gap - 0.45)).max(0.05);
@@ -835,9 +1124,9 @@ impl TrafficSimulation {
             self.stop_line_caps[idx] = stop_cap;
         }
 
-        // 6. Integrate 1D kinematics and perform deterministic edge-to-edge or edge-to-facility transitions.
+        // 8. Integrate 1D kinematics and perform deterministic edge-to-edge or edge-to-facility transitions.
         for idx in 0..n {
-            if !self.vehicles[idx].is_on_road() {
+            if !self.vehicles[idx].is_on_road() || self.just_merged_from_exit[idx] {
                 continue;
             }
 
@@ -992,6 +1281,32 @@ impl TrafficSimulation {
             }
         }
         best.map(|(_, rear, spd)| (rear, spd))
+    }
+
+    /// Returns `(dist, speed, length)` of the earliest truck on `facility_id`'s inbound driveway
+    /// whose center has passed `min_dist`.
+    fn earliest_entering_past(
+        &self,
+        facility_id: FacilityId,
+        min_dist: f32,
+    ) -> Option<(f32, f32, f32)> {
+        let mut best: Option<(f32, f32, f32)> = None;
+        for v in &self.vehicles {
+            if let Some(FacilityDrive::Entering {
+                facility_id: fid,
+                dist,
+                ..
+            }) = v.facility_drive
+            {
+                if fid == facility_id
+                    && dist >= min_dist
+                    && best.is_none_or(|(bd, _, _)| dist < bd)
+                {
+                    best = Some((dist, v.current_speed, v.length));
+                }
+            }
+        }
+        best
     }
 
     /// Updates all delivery trucks currently docked in Source or Destination bays.
@@ -1221,17 +1536,13 @@ impl TrafficSimulation {
         }
     }
 
-    /// Advances trucks driving through facility driveways, courtyards, and bay maneuvers.
-    /// Returns `true` if any exiting truck merged onto a road edge this tick.
-    fn update_facility_drives(
+    /// Advances trucks entering facility driveways, courtyards, and parking into bays.
+    fn update_facility_entering(
         &mut self,
         graph: &mut RoadGraph,
         logistics: &mut LogisticsWorld,
         dt: f32,
-    ) -> bool {
-        let mut merged_onto_road = false;
-        let n = self.vehicles.len();
-
+    ) {
         // Process Entering trucks in descending `dist` order so the front-most unassigned
         // truck claims any newly opened bay first.
         let mut entering_indices: Vec<(f32, usize)> = self
@@ -1260,10 +1571,12 @@ impl TrafficSimulation {
             let veh_id = self.vehicles[idx].id;
             let speed = self.vehicles[idx].current_speed;
             let length = self.vehicles[idx].length;
+            let width = self.vehicles[idx].width;
             let target_speed = self.vehicles[idx].target_speed;
 
             let host_node = logistics.facilities[facility_id].host_node;
             let host_r = graph.nodes[host_node].radius;
+            let host_is_rb = matches!(graph.nodes[host_node].rule, TrafficRule::Roundabout { .. });
             let dw_len = logistics.facilities[facility_id].driveway_length();
             let gate_stop_d = (dw_len - 1.2).max(host_r + length * 0.5 + 1.0);
 
@@ -1310,19 +1623,27 @@ impl TrafficSimulation {
             }
 
             let mut desired_speed = target_speed.min(13.0);
-            if dist < host_r {
+            let mut rb_scale = 1.0f32;
+            let mut rb_ctx = None;
+            if host_is_rb && dist < host_r {
                 if let Some(params) = Self::roundabout_params_for_facility_entry(
                     graph, logistics, from_road, from_lane, facility_id,
                 ) {
-                    let path_len = roundabout_turn_length(params);
-                    let v_1d = (10.5 * 2.0 * host_r / path_len).clamp(3.2, desired_speed);
+                    let curve = RoundaboutCurve::new(params);
+                    let path_len = curve.total_length();
+                    let span_1d = (2.0 * host_r).max(0.1);
+                    let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len).clamp(3.2, desired_speed);
                     desired_speed = desired_speed.min(v_1d);
+                    rb_scale = path_len / span_1d;
+                    let u = (0.5 + 0.5 * (dist / host_r.max(0.1))).clamp(0.5, 1.0);
+                    rb_ctx = Some((params, curve, path_len, u));
                 }
             }
             if dist >= dw_len - 10.0 {
                 let blend = ((dist - (dw_len - 10.0)) / 10.0).clamp(0.0, 1.0);
                 let yard_speed = if bay_index.is_some() { 9.5 } else { 10.5 };
-                desired_speed = desired_speed.min(desired_speed + (yard_speed - desired_speed) * blend);
+                desired_speed =
+                    desired_speed.min(desired_speed + (yard_speed - desired_speed) * blend);
             }
             if let Some(bi) = bay_index {
                 let total_len = fac.inbound_total_length(bi);
@@ -1332,9 +1653,14 @@ impl TrafficSimulation {
                 }
             }
 
-            // Car-following against any Entering truck ahead in the driveway or shared courtyard.
-            let mut car_obstacle: Option<(f32, f32)> = None;
-            let mut hard_gap_cap = f32::INFINITY;
+            // Car-following against any Entering truck ahead in the driveway, courtyard, or roundabout ring.
+            let mut best_obstacle: Option<(f32, f32)> = None;
+            let mut consider_obstacle = |gap: f32, lead_speed: f32| {
+                if best_obstacle.is_none_or(|(bg, _)| gap < bg) {
+                    best_obstacle = Some((gap, lead_speed));
+                }
+            };
+
             let mut best_lead_dist = f32::INFINITY;
             for (vi, other) in self.vehicles.iter().enumerate() {
                 if vi == idx {
@@ -1352,17 +1678,65 @@ impl TrafficSimulation {
                         && other_dist < best_lead_dist
                         && (other_dist < dw_len + 12.0 || other_bay == bay_index)
                     {
+                        if rb_ctx.is_some() && other_dist < host_r {
+                            // Both are inside the roundabout ring; handled in 2D by `rb_occupants`.
+                            continue;
+                        }
                         best_lead_dist = other_dist;
-                        let gap = (other_dist - other.length * 0.5) - (dist + length * 0.5);
-                        car_obstacle = Some((gap, other.current_speed));
-                        hard_gap_cap = (gap - 0.35).max(0.0);
+                        let gap = if let Some((_, _, path_len, u)) = &rb_ctx {
+                            let rem_2d = (1.0 - *u) * *path_len;
+                            let past_r = other_dist - host_r;
+                            (rem_2d + past_r) - 0.5 * (length + other.length)
+                        } else {
+                            (other_dist - other.length * 0.5) - (dist + length * 0.5)
+                        };
+                        consider_obstacle(gap, other.current_speed);
                     }
                 }
             }
 
-            let accel_car = self
-                .idm
-                .compute_acceleration(speed, desired_speed, car_obstacle);
+            if let Some((params, ref curve, path_len, u)) = rb_ctx {
+                let geom = curve.geometry();
+                let pose = curve.sample(u);
+                let rel = pose.position - params.center;
+                let theta = rel.y.atan2(rel.x);
+                let r_curr = rel.length();
+                if let Some((ring_gap, ring_speed_2d)) = self.roundabout_ring_obstacle(
+                    idx,
+                    host_node,
+                    geom,
+                    u,
+                    path_len,
+                    0.0,
+                    true,
+                    theta,
+                    r_curr,
+                    length,
+                    width,
+                    Some((from_road, from_lane)),
+                    None,
+                    None,
+                    Some(facility_id),
+                ) {
+                    consider_obstacle(ring_gap, ring_speed_2d);
+                }
+            }
+
+            let hard_gap_cap = match best_obstacle {
+                Some((gap_active, _)) => (gap_active - 0.35).max(0.0) / rb_scale,
+                None => f32::INFINITY,
+            };
+
+            let accel_car = if rb_scale != 1.0 {
+                self.idm.compute_acceleration(
+                    speed * rb_scale,
+                    desired_speed * rb_scale,
+                    best_obstacle,
+                ) / rb_scale
+            } else {
+                self.idm
+                    .compute_acceleration(speed, desired_speed, best_obstacle)
+            };
 
             let (final_accel, stop_cap) = if let Some(bi) = bay_index {
                 let total_len = fac.inbound_total_length(bi);
@@ -1467,8 +1841,406 @@ impl TrafficSimulation {
                 from_lane,
             });
         }
+    }
 
-        // Process Exiting trucks.
+    /// Updates stop-line wait timers, rebuilds the live roundabout occupant/waiter snapshots,
+    /// and resolves intersection entry claims in fair `(stop_wait_time DESC, dist_to_stop ASC)` order.
+    fn resolve_intersection_claims(
+        &mut self,
+        graph: &mut RoadGraph,
+        logistics: &LogisticsWorld,
+        dt: f32,
+    ) {
+        self.rb_waiters.clear();
+        self.claim_candidates.clear();
+
+        let n = self.vehicles.len();
+        for idx in 0..n {
+            if let Some(FacilityDrive::Exiting {
+                facility_id,
+                path_bay_index,
+                dist,
+                target_fid,
+                mut out_route,
+                mut stop_wait_time,
+                intersection_cleared,
+                ..
+            }) = self.vehicles[idx].facility_drive
+            {
+                let host_node = logistics.facilities[facility_id].host_node;
+                if out_route.is_none() {
+                    out_route =
+                        self.choose_truck_route_from_node(graph, logistics, host_node, target_fid);
+                    if let Some(FacilityDrive::Exiting {
+                        out_route: ref mut stored,
+                        ..
+                    }) = self.vehicles[idx].facility_drive
+                    {
+                        *stored = out_route;
+                    }
+                }
+                if !intersection_cleared {
+                    let fac = &logistics.facilities[facility_id];
+                    let safe_bay = path_bay_index.min(fac.bays.len().max(1) - 1);
+                    let total_len = fac.outbound_total_length(safe_bay);
+                    let host_r = graph.nodes[host_node].radius;
+                    let stop_line_d =
+                        (total_len - host_r - 1.2).max(fac.bays[safe_bay].exit_to_gate.length() + 1.0);
+                    let length = self.vehicles[idx].length;
+                    let width = self.vehicles[idx].width;
+                    let speed = self.vehicles[idx].current_speed;
+                    let dist_to_stop = stop_line_d - (dist + length * 0.5);
+
+                    if dist_to_stop > -0.75 && dist_to_stop < 42.0 {
+                        if dist_to_stop <= 3.0 && speed <= 0.45 {
+                            stop_wait_time += dt;
+                        } else if dist_to_stop > 4.0 {
+                            stop_wait_time = 0.0;
+                        }
+                        if let Some(FacilityDrive::Exiting {
+                            stop_wait_time: ref mut stored_wait,
+                            ..
+                        }) = self.vehicles[idx].facility_drive
+                        {
+                            *stored_wait = stop_wait_time;
+                        }
+
+                        let host_is_rb =
+                            matches!(graph.nodes[host_node].rule, TrafficRule::Roundabout { .. });
+                        let downstream_has_room = if let Some((out_road, out_lane)) = out_route {
+                            self.downstream_road_has_room(
+                                graph,
+                                out_road,
+                                out_lane,
+                                host_is_rb,
+                                host_r,
+                                length,
+                                idx,
+                            )
+                        } else {
+                            true
+                        };
+                        let rb_params = if host_is_rb {
+                            out_route.and_then(|(out_road, out_lane)| {
+                                Self::roundabout_params_for_facility_exit(
+                                    graph,
+                                    logistics,
+                                    facility_id,
+                                    out_road,
+                                    out_lane,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(params) = rb_params {
+                            if dist_to_stop <= 3.5 && downstream_has_room {
+                                self.rb_waiters.push(RoundaboutWaiter {
+                                    veh_idx: idx,
+                                    node_id: host_node,
+                                    theta_in: params.arc_geometry().theta_in,
+                                    stop_wait_time,
+                                    downstream_has_room,
+                                    dist_to_stop,
+                                });
+                            }
+                        }
+
+                        let claim_limit = match graph.nodes[host_node].rule {
+                            TrafficRule::StopSign { .. } => 2.8,
+                            _ => ROUNDABOUT_CLAIM_DIST,
+                        };
+                        let min_stop_ok = match graph.nodes[host_node].rule {
+                            TrafficRule::StopSign { min_stop_time } => {
+                                stop_wait_time >= min_stop_time
+                            }
+                            _ => true,
+                        };
+                        if downstream_has_room && dist_to_stop <= claim_limit && min_stop_ok {
+                            let approach_dir = -fac.fwd();
+                            self.claim_candidates.push(ClaimCandidate {
+                                veh_idx: idx,
+                                veh_id: self.vehicles[idx].id,
+                                is_facility_exit: true,
+                                node_id: host_node,
+                                approach_dir,
+                                stop_wait_time,
+                                dist_to_stop,
+                                downstream_has_room,
+                                speed,
+                                length,
+                                width,
+                                entry_road: None,
+                                entry_facility: Some(facility_id),
+                                rb_params,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !self.vehicles[idx].is_on_road() {
+                continue;
+            }
+
+            let road_id = self.vehicles[idx].road_id;
+            let lane_index = self.vehicles[idx].lane_index;
+            let target_facility = self.vehicles[idx]
+                .as_truck()
+                .and_then(TruckState::driving_target_facility);
+            let end_node_id = graph.edges[road_id].end_node;
+            let arriving_at_target_facility =
+                target_facility.filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
+
+            if arriving_at_target_facility.is_none() && self.vehicles[idx].next_route.is_none() {
+                self.vehicles[idx].next_route = match target_facility {
+                    Some(fid) => {
+                        self.choose_truck_route(graph, logistics, road_id, lane_index, fid)
+                    }
+                    None => self.choose_ambient_route(graph, road_id, lane_index),
+                };
+            }
+
+            if self.vehicles[idx].intersection_cleared {
+                continue;
+            }
+
+            let edge = &graph.edges[road_id];
+            let end_node_radius = graph.nodes[end_node_id].radius;
+            let stop_line_d = edge.stop_line_distance(end_node_radius);
+            let length = self.vehicles[idx].length;
+            let width = self.vehicles[idx].width;
+            let speed = self.vehicles[idx].current_speed;
+            let dist_to_stop = stop_line_d - (self.vehicles[idx].distance_along_road + length * 0.5);
+
+            let end_is_rb =
+                matches!(graph.nodes[end_node_id].rule, TrafficRule::Roundabout { .. });
+            let min_stop_check = if end_is_rb {
+                -(1.2 + length * 0.5)
+            } else {
+                -0.75
+            };
+            if dist_to_stop > min_stop_check && dist_to_stop < 48.0 {
+                if dist_to_stop <= 3.0 && speed <= 0.45 {
+                    self.vehicles[idx].stop_wait_time += dt;
+                } else if dist_to_stop > 4.0 {
+                    self.vehicles[idx].stop_wait_time = 0.0;
+                }
+                let stop_wait_time = self.vehicles[idx].stop_wait_time;
+
+                let next_route = self.vehicles[idx].next_route;
+                let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
+                    self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
+                } else if let Some((next_road, next_lane)) = next_route {
+                    self.downstream_road_has_room(
+                        graph,
+                        next_road,
+                        next_lane,
+                        end_is_rb,
+                        end_node_radius,
+                        length,
+                        idx,
+                    )
+                } else {
+                    true
+                };
+
+                let rb_params = if end_is_rb {
+                    if let Some((next_road, next_lane)) = next_route {
+                        Self::roundabout_params_for_transition(
+                            graph, road_id, lane_index, next_road, next_lane,
+                        )
+                    } else if let Some(fid) = arriving_at_target_facility {
+                        Self::roundabout_params_for_facility_entry(
+                            graph, logistics, road_id, lane_index, fid,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(params) = rb_params {
+                    if dist_to_stop <= 3.5 && downstream_has_room {
+                        self.rb_waiters.push(RoundaboutWaiter {
+                            veh_idx: idx,
+                            node_id: end_node_id,
+                            theta_in: params.arc_geometry().theta_in,
+                            stop_wait_time,
+                            downstream_has_room,
+                            dist_to_stop,
+                        });
+                    }
+                }
+
+                let claim_limit = match graph.nodes[end_node_id].rule {
+                    TrafficRule::StopSign { .. } => 2.8,
+                    _ => ROUNDABOUT_CLAIM_DIST,
+                };
+                let min_stop_ok = match graph.nodes[end_node_id].rule {
+                    TrafficRule::StopSign { min_stop_time } => stop_wait_time >= min_stop_time,
+                    _ => true,
+                };
+                if downstream_has_room && dist_to_stop <= claim_limit && min_stop_ok {
+                    let approach_dir = edge.spline.sample_at_distance(stop_line_d).tangent;
+                    self.claim_candidates.push(ClaimCandidate {
+                        veh_idx: idx,
+                        veh_id: self.vehicles[idx].id,
+                        is_facility_exit: false,
+                        node_id: end_node_id,
+                        approach_dir,
+                        stop_wait_time,
+                        dist_to_stop,
+                        downstream_has_room,
+                        speed,
+                        length,
+                        width,
+                        entry_road: Some((road_id, lane_index)),
+                        entry_facility: None,
+                        rb_params,
+                    });
+                }
+            }
+        }
+
+        // Rebuild live roundabout occupant snapshot right before granting new claims.
+        self.rebuild_roundabout_occupants(graph, logistics);
+
+        if self.claim_candidates.is_empty() {
+            return;
+        }
+
+        // Prioritize longest-waiting vehicles first, then closest to the stop line,
+        // eliminating array-index drain bias across approaches.
+        self.claim_candidates.sort_unstable_by(|a, b| {
+            b.stop_wait_time
+                .total_cmp(&a.stop_wait_time)
+                .then_with(|| a.dist_to_stop.total_cmp(&b.dist_to_stop))
+                .then_with(|| (a.veh_id ^ a.node_id).cmp(&(b.veh_id ^ b.node_id)))
+                .then_with(|| a.veh_id.cmp(&b.veh_id))
+        });
+
+        let candidate_count = self.claim_candidates.len();
+        for ci in 0..candidate_count {
+            let cand = self.claim_candidates[ci];
+            if !cand.downstream_has_room {
+                continue;
+            }
+            let is_rb = matches!(
+                graph.nodes[cand.node_id].rule,
+                TrafficRule::Roundabout { .. }
+            );
+            let granted = if is_rb {
+                if let Some(params) = cand.rb_params {
+                    let dist_before = (cand.dist_to_stop + 1.2 + cand.length * 0.5).max(0.0);
+                    let entry_ok = self.is_roundabout_entry_clear(
+                        cand.veh_idx,
+                        cand.node_id,
+                        params,
+                        cand.entry_road,
+                        cand.entry_facility,
+                        cand.speed,
+                        cand.length,
+                        cand.width,
+                        cand.dist_to_stop,
+                        dist_before,
+                    );
+                    let courtesy_yield = self.should_courtesy_yield_at_roundabout(
+                        cand.veh_idx,
+                        cand.stop_wait_time,
+                        params.arc_geometry(),
+                        cand.node_id,
+                    );
+                    entry_ok && !courtesy_yield
+                } else {
+                    true
+                }
+            } else {
+                graph.nodes[cand.node_id].evaluate_clearance(
+                    cand.approach_dir,
+                    cand.veh_id,
+                    cand.stop_wait_time,
+                    cand.dist_to_stop,
+                ) == ApproachClearance::Proceed
+            };
+
+            if !granted {
+                continue;
+            }
+
+            graph.nodes[cand.node_id].claim(cand.veh_id, cand.approach_dir);
+            self.vehicles[cand.veh_idx].claimed_node = Some(cand.node_id);
+            if cand.is_facility_exit {
+                if let Some(FacilityDrive::Exiting {
+                    ref mut intersection_cleared,
+                    ref mut stop_wait_time,
+                    ..
+                }) = self.vehicles[cand.veh_idx].facility_drive
+                {
+                    *intersection_cleared = true;
+                    *stop_wait_time = 0.0;
+                }
+            } else {
+                self.vehicles[cand.veh_idx].intersection_cleared = true;
+                self.vehicles[cand.veh_idx].stop_wait_time = 0.0;
+            }
+
+            if is_rb {
+                if let Some(params) = cand.rb_params {
+                    let (exit_road, exit_facility) = if cand.is_facility_exit {
+                        match self.vehicles[cand.veh_idx].facility_drive {
+                            Some(FacilityDrive::Exiting { out_route, .. }) => (out_route, None),
+                            _ => (None, None),
+                        }
+                    } else {
+                        let road_id = self.vehicles[cand.veh_idx].road_id;
+                        let end_node_id = graph.edges[road_id].end_node;
+                        let arriving_fid = self.vehicles[cand.veh_idx]
+                            .as_truck()
+                            .and_then(TruckState::driving_target_facility)
+                            .filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
+                        if let Some(fid) = arriving_fid {
+                            (None, Some(fid))
+                        } else {
+                            (self.vehicles[cand.veh_idx].next_route, None)
+                        }
+                    };
+                    let occ = Self::build_roundabout_occupant(
+                        cand.veh_idx,
+                        cand.node_id,
+                        params,
+                        cand.entry_road,
+                        cand.entry_facility,
+                        exit_road,
+                        exit_facility,
+                        false,
+                        0.0,
+                        (cand.dist_to_stop + 1.2 + cand.length * 0.5).max(0.0),
+                        0.0,
+                        cand.speed,
+                        graph.nodes[cand.node_id].radius,
+                        cand.length,
+                        cand.width,
+                    );
+                    self.rb_occupants.push(occ);
+                }
+            }
+        }
+    }
+
+    /// Advances trucks driving along facility exit loops and outbound driveways onto the road network.
+    /// Returns `true` if any exiting truck merged onto a road edge this tick.
+    fn update_facility_exiting(
+        &mut self,
+        graph: &mut RoadGraph,
+        logistics: &mut LogisticsWorld,
+        dt: f32,
+    ) -> bool {
+        let mut merged_onto_road = false;
+        let n = self.vehicles.len();
+
         for idx in 0..n {
             let Some(FacilityDrive::Exiting {
                 facility_id,
@@ -1476,9 +2248,9 @@ impl TrafficSimulation {
                 path_bay_index,
                 dist,
                 target_fid,
-                mut out_route,
-                mut stop_wait_time,
-                mut intersection_cleared,
+                out_route,
+                stop_wait_time,
+                intersection_cleared,
             }) = self.vehicles[idx].facility_drive
             else {
                 continue;
@@ -1487,14 +2259,12 @@ impl TrafficSimulation {
             let veh_id = self.vehicles[idx].id;
             let speed = self.vehicles[idx].current_speed;
             let length = self.vehicles[idx].length;
+            let width = self.vehicles[idx].width;
             let target_speed = self.vehicles[idx].target_speed;
 
             let host_node = logistics.facilities[facility_id].host_node;
             let host_r = graph.nodes[host_node].radius;
-            if out_route.is_none() {
-                out_route =
-                    self.choose_truck_route_from_node(graph, logistics, host_node, target_fid);
-            }
+            let host_is_rb = matches!(graph.nodes[host_node].rule, TrafficRule::Roundabout { .. });
 
             let fac = &logistics.facilities[facility_id];
             let bay_count = fac.bays.len().max(1);
@@ -1512,23 +2282,62 @@ impl TrafficSimulation {
                 target_speed.min(13.5)
             };
             let entry_d = (total_len - host_r).max(0.0);
-            if dist > entry_d - 20.0 {
-                if let Some((out_road, out_lane)) = out_route {
-                    if let Some(params) = Self::roundabout_params_for_facility_exit(
-                        graph, logistics, facility_id, out_road, out_lane,
-                    ) {
-                        let path_len = roundabout_turn_length(params);
-                        let v_1d = (10.5 * 2.0 * host_r / path_len).clamp(3.2, desired_speed);
-                        let blend = ((dist - (entry_d - 20.0)) / 20.0).clamp(0.0, 1.0);
-                        desired_speed = desired_speed.min(desired_speed + (v_1d - desired_speed) * blend);
-                    }
+            let rb_params = if host_is_rb {
+                out_route.and_then(|(out_road, out_lane)| {
+                    Self::roundabout_params_for_facility_exit(
+                        graph,
+                        logistics,
+                        facility_id,
+                        out_road,
+                        out_lane,
+                    )
+                })
+            } else {
+                None
+            };
+            if dist > entry_d - ROUNDABOUT_APPROACH_DECEL_DIST {
+                if let Some(params) = rb_params {
+                    let path_len = roundabout_turn_length(params);
+                    let v_1d =
+                        (ROUNDABOUT_SPEED_2D * 2.0 * host_r / path_len).clamp(3.2, desired_speed);
+                    let blend_span = (ROUNDABOUT_APPROACH_DECEL_DIST - 1.2).max(1.0);
+                    let blend = ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST)) / blend_span)
+                        .clamp(0.0, 1.0);
+                    desired_speed =
+                        desired_speed.min(desired_speed + (v_1d - desired_speed) * blend);
                 }
             }
 
-            // Car-following against any Exiting truck closer to `host_node` (smaller `rem`).
-            let mut car_obstacle: Option<(f32, f32)> = None;
-            let mut hard_gap_cap = f32::INFINITY;
+            let active_rb_ctx = if let Some(params) = rb_params {
+                if dist > entry_d {
+                    let u = (0.5 * (dist - entry_d) / host_r.max(0.1)).clamp(0.0, 0.5);
+                    let curve = RoundaboutCurve::new(params);
+                    let path_len = curve.total_length();
+                    let scale = path_len / (2.0 * host_r).max(0.1);
+                    Some((curve, path_len, u, 0.0f32, scale, true))
+                } else if self.vehicles[idx].claimed_node == Some(host_node) {
+                    let curve = RoundaboutCurve::new(params);
+                    let path_len = curve.total_length();
+                    Some((curve, path_len, 0.0f32, (entry_d - dist).max(0.0), 1.0f32, false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let rb_scale = active_rb_ctx.as_ref().map_or(1.0, |c| c.4);
+
+            // Car-following against any Exiting truck closer to `host_node` (smaller `rem`),
+            // outgoing road vehicles past `host_r`, and 2D roundabout ring occupants.
+            let mut best_obstacle: Option<(f32, f32)> = None;
+            let mut consider_obstacle = |gap: f32, lead_speed: f32| {
+                if best_obstacle.is_none_or(|(bg, _)| gap < bg) {
+                    best_obstacle = Some((gap, lead_speed));
+                }
+            };
+
             let mut best_lead_rem = f32::NEG_INFINITY;
+            let mut found_same_fac_lead = false;
             for (vi, other) in self.vehicles.iter().enumerate() {
                 if vi == idx {
                     continue;
@@ -1541,86 +2350,163 @@ impl TrafficSimulation {
                 }) = other.facility_drive
                 {
                     if other_fid == facility_id {
-                        let other_rem =
-                            logistics.facilities[other_fid].outbound_total_length(other_bay)
-                                - other_dist;
+                        let other_total =
+                            logistics.facilities[other_fid].outbound_total_length(other_bay);
+                        let other_rem = other_total - other_dist;
                         if other_rem < rem && other_rem > best_lead_rem {
+                            if host_is_rb
+                                && dist > entry_d
+                                && other_dist > (other_total - host_r).max(0.0)
+                            {
+                                continue;
+                            }
+                            found_same_fac_lead = true;
                             best_lead_rem = other_rem;
                             let gap = (rem - other_rem) - 0.5 * (length + other.length);
-                            car_obstacle = Some((gap, other.current_speed));
-                            hard_gap_cap = (gap - 0.35).max(0.0);
+                            consider_obstacle(gap * rb_scale, other.current_speed * rb_scale);
                         }
                     }
                 }
             }
 
-            if car_obstacle.is_none() {
+            if !found_same_fac_lead {
                 if let Some((out_road, out_lane)) = out_route {
                     let next_bucket = &self.lane_buckets[self.bucket_index(out_road, out_lane)];
-                    if let Some(&(_, lead_idx)) = next_bucket.first() {
-                        if lead_idx != idx {
-                            let lead = &self.vehicles[lead_idx];
-                            let lead_rear = lead.distance_along_road - lead.length * 0.5;
-                            let gap = (rem - length * 0.5) + lead_rear;
-                            car_obstacle = Some((gap, lead.current_speed));
-                            hard_gap_cap = (gap - 0.35).max(0.0);
+                    for &(_, lead_idx) in next_bucket {
+                        if lead_idx == idx {
+                            continue;
                         }
+                        let lead = &self.vehicles[lead_idx];
+                        if host_is_rb && lead.distance_along_road < host_r {
+                            continue;
+                        }
+                        let gap = if let Some((_, path_len, u, _, _, true)) = &active_rb_ctx {
+                            let rem_2d = (1.0 - *u) * *path_len;
+                            let dist_past = lead.distance_along_road - host_r;
+                            (rem_2d + dist_past) - 0.5 * (length + lead.length)
+                        } else if let Some(params) = rb_params {
+                            let path_len = roundabout_turn_length(params);
+                            (entry_d - dist) + path_len + (lead.distance_along_road - host_r)
+                                - 0.5 * (length + lead.length)
+                        } else {
+                            let lead_rear = lead.distance_along_road - lead.length * 0.5;
+                            (rem - length * 0.5) + lead_rear
+                        };
+                        consider_obstacle(gap, lead.current_speed);
+                        break;
                     }
                 }
             }
+
+            if let (Some(params), Some((ref curve, path_len, u, dist_before, _, inside_curve))) =
+                (rb_params, active_rb_ctx.as_ref())
+            {
+                let geom = curve.geometry();
+                let pose = if *inside_curve {
+                    curve.sample(*u)
+                } else {
+                    curve.sample(0.0)
+                };
+                let rel = pose.position - params.center;
+                let theta = rel.y.atan2(rel.x);
+                let r_curr = rel.length();
+                if let Some((ring_gap, ring_speed_2d)) = self.roundabout_ring_obstacle(
+                    idx,
+                    host_node,
+                    geom,
+                    *u,
+                    *path_len,
+                    *dist_before,
+                    *inside_curve,
+                    theta,
+                    r_curr,
+                    length,
+                    width,
+                    None,
+                    Some(facility_id),
+                    out_route,
+                    None,
+                ) {
+                    consider_obstacle(ring_gap, ring_speed_2d);
+                }
+            }
+
+            let hard_gap_cap = match best_obstacle {
+                Some((gap_active, _)) => (gap_active - 0.35).max(0.0) / rb_scale,
+                None => f32::INFINITY,
+            };
 
             let mut must_hold_at_stop = false;
             if !intersection_cleared && dist_to_stop > -0.75 && dist_to_stop < 42.0 {
-                if dist_to_stop <= 3.0 && speed <= 0.45 {
-                    stop_wait_time += dt;
-                } else if dist_to_stop > 4.0 {
-                    stop_wait_time = 0.0;
-                }
-
                 let downstream_has_room = if let Some((out_road, out_lane)) = out_route {
-                    let next_bucket = &self.lane_buckets[self.bucket_index(out_road, out_lane)];
-                    match next_bucket.first() {
-                        Some(&(_, rear_idx)) if rear_idx != idx => {
-                            let rear = &self.vehicles[rear_idx];
-                            let rear_bumper = rear.distance_along_road - rear.length * 0.5;
-                            rear_bumper > host_r + length * 0.5 + 1.2
-                        }
-                        _ => true,
-                    }
+                    self.downstream_road_has_room(
+                        graph,
+                        out_road,
+                        out_lane,
+                        host_is_rb,
+                        host_r,
+                        length,
+                        idx,
+                    )
                 } else {
                     true
                 };
 
                 let approach_dir = -fac.fwd();
-                let clearance = if downstream_has_room {
+                let clearance = if !downstream_has_room {
+                    ApproachClearance::HoldAtStopLine
+                } else if host_is_rb {
+                    if let Some(params) = rb_params {
+                        let dist_before = (entry_d - dist).max(0.0);
+                        let entry_ok = self.is_roundabout_entry_clear(
+                            idx,
+                            host_node,
+                            params,
+                            None,
+                            Some(facility_id),
+                            speed,
+                            length,
+                            width,
+                            dist_to_stop,
+                            dist_before,
+                        );
+                        let courtesy_yield = dist_to_stop <= 26.0
+                            && self.should_courtesy_yield_at_roundabout(
+                                idx,
+                                stop_wait_time,
+                                params.arc_geometry(),
+                                host_node,
+                            );
+                        if entry_ok && !courtesy_yield {
+                            ApproachClearance::Proceed
+                        } else {
+                            ApproachClearance::HoldAtStopLine
+                        }
+                    } else {
+                        ApproachClearance::Proceed
+                    }
+                } else {
                     graph.nodes[host_node].evaluate_clearance(
                         approach_dir,
                         veh_id,
                         stop_wait_time,
                         dist_to_stop,
                     )
-                } else {
-                    ApproachClearance::HoldAtStopLine
                 };
 
-                match clearance {
-                    ApproachClearance::Proceed => {
-                        if dist_to_stop <= 6.5 {
-                            graph.nodes[host_node].claim(veh_id, approach_dir);
-                            intersection_cleared = true;
-                            self.vehicles[idx].claimed_node = Some(host_node);
-                            stop_wait_time = 0.0;
-                        }
-                    }
-                    ApproachClearance::HoldAtStopLine => {
-                        must_hold_at_stop = true;
-                    }
+                if clearance == ApproachClearance::HoldAtStopLine {
+                    must_hold_at_stop = true;
                 }
             }
 
-            let accel_car = self
-                .idm
-                .compute_acceleration(speed, desired_speed, car_obstacle);
+            let accel_car = if rb_scale != 1.0 {
+                self.idm
+                    .compute_acceleration(speed * rb_scale, desired_speed * rb_scale, best_obstacle)
+                    / rb_scale
+            } else {
+                self.idm
+                    .compute_acceleration(speed, desired_speed, best_obstacle)
+            };
             let (final_accel, stop_cap) = if must_hold_at_stop {
                 let stop_gap = (dist_to_stop + (self.idm.min_gap - 0.45)).max(0.05);
                 let accel_stop = self
@@ -1698,6 +2584,7 @@ impl TrafficSimulation {
 
                     let b_idx = self.bucket_index(out_road, out_lane);
                     self.lane_buckets[b_idx].push((entry_d, idx));
+                    self.just_merged_from_exit[idx] = true;
                     merged_onto_road = true;
                     continue;
                 } else {
@@ -1719,6 +2606,690 @@ impl TrafficSimulation {
         }
 
         merged_onto_road
+    }
+
+    #[inline]
+    fn rem_sweep_from(
+        u: f32,
+        dist_before_entry: f32,
+        dist_after_exit: f32,
+        theta: f32,
+        geom: RoundaboutArcGeometry,
+    ) -> f32 {
+        if dist_before_entry > 0.0 {
+            return geom.pt_sweep;
+        }
+        if dist_after_exit > 0.0 || u >= 0.999 {
+            return 0.0;
+        }
+        let mut progressed = (geom.theta_in - theta).rem_euclid(std::f32::consts::TAU);
+        if progressed > geom.pt_sweep + 0.35 {
+            progressed = if u < 0.25 { 0.0 } else { geom.pt_sweep };
+        }
+        (geom.pt_sweep - progressed).max(0.0)
+    }
+
+    #[inline]
+    fn roundabout_lanes_overlap(
+        r_a_curr: f32,
+        geom_a: RoundaboutArcGeometry,
+        w_a: f32,
+        r_b_curr: f32,
+        geom_b: RoundaboutArcGeometry,
+        w_b: f32,
+    ) -> bool {
+        let same_lane_tier = (geom_a.r_start - geom_b.r_start).abs() < 1.2
+            && (geom_a.r_end - geom_b.r_end).abs() < 1.2;
+        if same_lane_tier {
+            return true;
+        }
+        let thresh = 0.5 * (w_a + w_b) + 0.35;
+        (r_a_curr - r_b_curr).abs() < thresh
+            || ((r_a_curr - geom_b.r_end).abs() < thresh
+                && (geom_b.r_start - geom_b.r_end).abs() > 0.5)
+            || ((geom_a.r_end - r_b_curr).abs() < thresh
+                && (geom_a.r_start - geom_a.r_end).abs() > 0.5)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_roundabout_occupant(
+        veh_idx: usize,
+        node_id: NodeId,
+        params: RoundaboutTurnParams,
+        entry_road: Option<(RoadId, LaneIndex)>,
+        entry_facility: Option<FacilityId>,
+        exit_road: Option<(RoadId, LaneIndex)>,
+        exit_facility: Option<FacilityId>,
+        inside_curve: bool,
+        u: f32,
+        dist_before_entry: f32,
+        dist_after_exit: f32,
+        v_speed_1d: f32,
+        node_r: f32,
+        length: f32,
+        width: f32,
+    ) -> RoundaboutOccupant {
+        let curve = RoundaboutCurve::new(params);
+        let geom = curve.geometry();
+        let path_len = curve.total_length();
+        let pose = if dist_after_exit > 0.0 {
+            curve.sample(1.0)
+        } else if !inside_curve {
+            curve.sample(0.0)
+        } else {
+            curve.sample(u)
+        };
+        let rel = pose.position - params.center;
+        let theta = rel.y.atan2(rel.x);
+        let r_curr = rel.length();
+        let span_1d = (2.0 * node_r).max(0.1);
+        let speed_2d = if inside_curve {
+            v_speed_1d * (path_len / span_1d)
+        } else {
+            v_speed_1d
+        };
+
+        RoundaboutOccupant {
+            veh_idx,
+            node_id,
+            entry_road,
+            entry_facility,
+            exit_road,
+            exit_facility,
+            inside_curve,
+            u,
+            path_len,
+            dist_before_entry,
+            dist_after_exit,
+            theta,
+            r_curr,
+            geom,
+            speed_2d,
+            length,
+            width,
+        }
+    }
+
+    fn rebuild_roundabout_occupants(&mut self, graph: &RoadGraph, logistics: &LogisticsWorld) {
+        self.rb_occupants.clear();
+
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if let Some(drive) = v.facility_drive {
+                match drive {
+                    FacilityDrive::Entering {
+                        facility_id,
+                        dist,
+                        from_road,
+                        from_lane,
+                        ..
+                    } => {
+                        let host_node = logistics.facilities[facility_id].host_node;
+                        if matches!(graph.nodes[host_node].rule, TrafficRule::Roundabout { .. }) {
+                            let host_r = graph.nodes[host_node].radius;
+                            if dist < host_r || v.claimed_node == Some(host_node) {
+                                if let Some(params) = Self::roundabout_params_for_facility_entry(
+                                    graph,
+                                    logistics,
+                                    from_road,
+                                    from_lane,
+                                    facility_id,
+                                ) {
+                                    let inside = dist < host_r;
+                                    let u = if inside {
+                                        (0.5 + 0.5 * (dist / host_r.max(0.1))).clamp(0.5, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    self.rb_occupants.push(Self::build_roundabout_occupant(
+                                        vi,
+                                        host_node,
+                                        params,
+                                        Some((from_road, from_lane)),
+                                        None,
+                                        None,
+                                        Some(facility_id),
+                                        inside,
+                                        u,
+                                        0.0,
+                                        (dist - host_r).max(0.0),
+                                        v.current_speed,
+                                        host_r,
+                                        v.length,
+                                        v.width,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    FacilityDrive::Exiting {
+                        facility_id,
+                        path_bay_index,
+                        dist,
+                        out_route,
+                        ..
+                    } => {
+                        let fac = &logistics.facilities[facility_id];
+                        let host_node = fac.host_node;
+                        if matches!(graph.nodes[host_node].rule, TrafficRule::Roundabout { .. }) {
+                            let host_r = graph.nodes[host_node].radius;
+                            let safe_bay = path_bay_index.min(fac.bays.len().max(1) - 1);
+                            let total_len = fac.outbound_total_length(safe_bay);
+                            let entry_d = (total_len - host_r).max(0.0);
+                            if v.claimed_node == Some(host_node) || dist > entry_d {
+                                if let Some((out_road, out_lane)) = out_route {
+                                    if let Some(params) = Self::roundabout_params_for_facility_exit(
+                                        graph,
+                                        logistics,
+                                        facility_id,
+                                        out_road,
+                                        out_lane,
+                                    ) {
+                                        let inside = dist > entry_d;
+                                        let u = if inside {
+                                            (0.5 * (dist - entry_d) / host_r.max(0.1))
+                                                .clamp(0.0, 0.5)
+                                        } else {
+                                            0.0
+                                        };
+                                        self.rb_occupants.push(Self::build_roundabout_occupant(
+                                            vi,
+                                            host_node,
+                                            params,
+                                            None,
+                                            Some(facility_id),
+                                            Some((out_road, out_lane)),
+                                            None,
+                                            inside,
+                                            u,
+                                            (entry_d - dist).max(0.0),
+                                            0.0,
+                                            v.current_speed,
+                                            host_r,
+                                            v.length,
+                                            v.width,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !v.is_on_road() {
+                continue;
+            }
+
+            let edge = &graph.edges[v.road_id];
+            let d = v.distance_along_road;
+
+            let start_node = edge.start_node;
+            let start_r = graph.nodes[start_node].radius;
+            if matches!(graph.nodes[start_node].rule, TrafficRule::Roundabout { .. })
+                && (d < start_r || v.claimed_node == Some(start_node))
+            {
+                let params = if let Some((prev_road, prev_lane)) = v.prev_route {
+                    Self::roundabout_params_for_transition(
+                        graph,
+                        prev_road,
+                        prev_lane,
+                        v.road_id,
+                        v.lane_index,
+                    )
+                } else if let Some((fid, _)) = v.prev_facility_exit {
+                    Self::roundabout_params_for_facility_exit(
+                        graph,
+                        logistics,
+                        fid,
+                        v.road_id,
+                        v.lane_index,
+                    )
+                } else {
+                    None
+                };
+                if let Some(params) = params {
+                    let inside = d < start_r;
+                    let u = if inside {
+                        (0.5 + 0.5 * (d / start_r.max(0.1))).clamp(0.5, 1.0)
+                    } else {
+                        1.0
+                    };
+                    self.rb_occupants.push(Self::build_roundabout_occupant(
+                        vi,
+                        start_node,
+                        params,
+                        v.prev_route,
+                        v.prev_facility_exit.map(|(f, _)| f),
+                        Some((v.road_id, v.lane_index)),
+                        None,
+                        inside,
+                        u,
+                        0.0,
+                        (d - start_r).max(0.0),
+                        v.current_speed,
+                        start_r,
+                        v.length,
+                        v.width,
+                    ));
+                }
+            }
+
+            let end_node = edge.end_node;
+            let end_r = graph.nodes[end_node].radius;
+            let entry_d = (edge.length() - end_r).max(0.0);
+            if matches!(graph.nodes[end_node].rule, TrafficRule::Roundabout { .. })
+                && (v.claimed_node == Some(end_node) || d > entry_d)
+            {
+                let arriving_fid = v
+                    .as_truck()
+                    .and_then(TruckState::driving_target_facility)
+                    .filter(|&fid| logistics.facilities[fid].host_node == end_node);
+                let (params, exit_road, exit_facility) = if let Some((next_road, next_lane)) =
+                    v.next_route
+                {
+                    (
+                        Self::roundabout_params_for_transition(
+                            graph,
+                            v.road_id,
+                            v.lane_index,
+                            next_road,
+                            next_lane,
+                        ),
+                        Some((next_road, next_lane)),
+                        None,
+                    )
+                } else if let Some(fid) = arriving_fid {
+                    (
+                        Self::roundabout_params_for_facility_entry(
+                            graph,
+                            logistics,
+                            v.road_id,
+                            v.lane_index,
+                            fid,
+                        ),
+                        None,
+                        Some(fid),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                if let Some(params) = params {
+                    let inside = d > entry_d;
+                    let u = if inside {
+                        (0.5 * (d - entry_d) / end_r.max(0.1)).clamp(0.0, 0.5)
+                    } else {
+                        0.0
+                    };
+                    self.rb_occupants.push(Self::build_roundabout_occupant(
+                        vi,
+                        end_node,
+                        params,
+                        Some((v.road_id, v.lane_index)),
+                        None,
+                        exit_road,
+                        exit_facility,
+                        inside,
+                        u,
+                        (entry_d - d).max(0.0),
+                        0.0,
+                        v.current_speed,
+                        end_r,
+                        v.length,
+                        v.width,
+                    ));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_roundabout_entry_clear(
+        &self,
+        v_idx: usize,
+        node_id: NodeId,
+        params: RoundaboutTurnParams,
+        v_entry_road: Option<(RoadId, LaneIndex)>,
+        v_entry_facility: Option<FacilityId>,
+        v_speed: f32,
+        v_length: f32,
+        v_width: f32,
+        dist_to_stop: f32,
+        dist_before_entry: f32,
+    ) -> bool {
+        let geom_v = params.arc_geometry();
+        let r_ring_v = 0.5 * (geom_v.r_start + geom_v.r_end);
+        let tau = std::f32::consts::TAU;
+        let t_v = if dist_to_stop <= 1.5 {
+            0.0
+        } else {
+            (dist_before_entry / v_speed.max(5.5)).min(1.4)
+        };
+
+        for occ in &self.rb_occupants {
+            if occ.node_id != node_id || occ.veh_idx == v_idx {
+                continue;
+            }
+            if occ.dist_after_exit > 0.0 {
+                continue;
+            }
+
+            let same_entry = (v_entry_road.is_some() && occ.entry_road == v_entry_road)
+                || (v_entry_facility.is_some() && occ.entry_facility == v_entry_facility);
+            if same_entry {
+                if !occ.inside_curve {
+                    if occ.dist_before_entry < dist_before_entry && dist_to_stop <= ROUNDABOUT_CLAIM_DIST
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let s_occ = occ.u * occ.path_len;
+                let needed_entry_clear = 0.5 * (v_length + occ.length) + self.idm.min_gap + 1.2;
+                if dist_to_stop <= ROUNDABOUT_CLAIM_DIST && s_occ < needed_entry_clear {
+                    return false;
+                }
+                continue;
+            }
+
+            let lanes_conflict = if params.start_lane_count > 1 {
+                if params.start_lane_index == 0 {
+                    true
+                } else {
+                    let thresh = 0.5 * (v_width + occ.width) + 0.5;
+                    (occ.r_curr - geom_v.r_start).abs() < thresh
+                        || (occ.geom.r_end - geom_v.r_start).abs() < thresh
+                }
+            } else {
+                true
+            };
+            if !lanes_conflict {
+                continue;
+            }
+
+            let rem_sweep_occ = Self::rem_sweep_from(
+                occ.u,
+                occ.dist_before_entry,
+                occ.dist_after_exit,
+                occ.theta,
+                occ.geom,
+            );
+            let ang_up = (occ.theta - geom_v.theta_in).rem_euclid(tau);
+            let ang_down = (geom_v.theta_in - occ.theta).rem_euclid(tau);
+
+            if ang_down <= 0.75 && rem_sweep_occ > 0.08 {
+                let projected_down = ang_down * r_ring_v + occ.speed_2d * t_v * 0.65;
+                let min_entry_clear = 0.5 * (v_length + occ.length) + self.idm.min_gap + 0.5;
+                if projected_down < min_entry_clear {
+                    return false;
+                }
+            }
+
+            if ang_up > 0.0 && rem_sweep_occ > ang_up - 0.04 {
+                let dist_up_now = occ.dist_before_entry + ang_up * r_ring_v;
+                let dist_up_at_entry = dist_up_now - occ.speed_2d * t_v;
+                let min_body_sep = 0.5 * (v_length + occ.length) + self.idm.min_gap;
+                if dist_up_at_entry > -(min_body_sep + 0.5) {
+                    let v_enter = if dist_to_stop <= 1.5 {
+                        v_speed.max(0.0)
+                    } else {
+                        v_speed.max(4.5)
+                    };
+                    let dv = (occ.speed_2d - v_enter).max(0.0);
+                    let accel_catchup = 0.5 * dv * dv / 5.2;
+                    let reaction_margin = occ.speed_2d * 0.55;
+                    let needed_upstream = min_body_sep + accel_catchup + reaction_margin;
+                    if dist_up_at_entry < needed_upstream {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    fn should_courtesy_yield_at_roundabout(
+        &self,
+        v_idx: usize,
+        v_wait: f32,
+        v_geom: RoundaboutArcGeometry,
+        node_id: NodeId,
+    ) -> bool {
+        let tau = std::f32::consts::TAU;
+        for w in &self.rb_waiters {
+            if w.node_id != node_id || w.veh_idx == v_idx {
+                continue;
+            }
+            if !w.downstream_has_room || w.dist_to_stop > 3.5 {
+                continue;
+            }
+            if w.stop_wait_time < ROUNDABOUT_COURTESY_WAIT_SECONDS {
+                continue;
+            }
+            if w.stop_wait_time <= v_wait + 1.0 {
+                continue;
+            }
+            if self
+                .rb_occupants
+                .iter()
+                .any(|o| o.node_id == node_id && o.veh_idx == w.veh_idx)
+            {
+                continue;
+            }
+            let ang_to_w = (v_geom.theta_in - w.theta_in).rem_euclid(tau);
+            if ang_to_w > 0.08 && v_geom.pt_sweep > ang_to_w - 0.04 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn roundabout_ring_obstacle(
+        &self,
+        v_idx: usize,
+        node_id: NodeId,
+        geom_v: RoundaboutArcGeometry,
+        u_v: f32,
+        path_len_v: f32,
+        dist_before_entry_v: f32,
+        inside_curve_v: bool,
+        theta_v: f32,
+        r_curr_v: f32,
+        length_v: f32,
+        width_v: f32,
+        entry_road_v: Option<(RoadId, LaneIndex)>,
+        entry_facility_v: Option<FacilityId>,
+        exit_road_v: Option<(RoadId, LaneIndex)>,
+        exit_facility_v: Option<FacilityId>,
+    ) -> Option<(f32, f32)> {
+        let tau = std::f32::consts::TAU;
+        let rem_sweep_v = Self::rem_sweep_from(u_v, dist_before_entry_v, 0.0, theta_v, geom_v);
+        let mut best: Option<(f32, f32)> = None;
+
+        for occ in &self.rb_occupants {
+            if occ.node_id != node_id || occ.veh_idx == v_idx || occ.dist_after_exit > 0.0 {
+                continue;
+            }
+
+            let same_entry = (entry_road_v.is_some() && occ.entry_road == entry_road_v)
+                || (entry_facility_v.is_some() && occ.entry_facility == entry_facility_v);
+            let same_exit = (exit_road_v.is_some() && occ.exit_road == exit_road_v)
+                || (exit_facility_v.is_some() && occ.exit_facility == exit_facility_v);
+
+            let arc_dist = if same_entry {
+                if !inside_curve_v && !occ.inside_curve {
+                    if occ.dist_before_entry < dist_before_entry_v {
+                        dist_before_entry_v - occ.dist_before_entry
+                    } else {
+                        continue;
+                    }
+                } else if !inside_curve_v && occ.inside_curve {
+                    dist_before_entry_v + occ.u * occ.path_len
+                } else if inside_curve_v && !occ.inside_curve {
+                    continue;
+                } else if same_exit {
+                    if occ.u > u_v {
+                        (occ.u - u_v) * path_len_v
+                    } else {
+                        continue;
+                    }
+                } else if u_v <= 0.35 && occ.u <= 0.45 {
+                    let s_diff = occ.u * occ.path_len - u_v * path_len_v;
+                    if s_diff > -0.25 {
+                        s_diff.max(0.0)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    if !Self::roundabout_lanes_overlap(
+                        r_curr_v,
+                        geom_v,
+                        width_v,
+                        occ.r_curr,
+                        occ.geom,
+                        occ.width,
+                    ) {
+                        continue;
+                    }
+                    let dtheta = (theta_v - occ.theta).rem_euclid(tau);
+                    if dtheta > 0.001 && dtheta <= rem_sweep_v + 0.05 && dtheta <= 2.4 {
+                        dtheta * 0.5 * (r_curr_v + occ.r_curr)
+                    } else {
+                        continue;
+                    }
+                }
+            } else {
+                if !occ.inside_curve && occ.dist_before_entry > 1.2 {
+                    continue;
+                }
+                if !Self::roundabout_lanes_overlap(
+                    r_curr_v,
+                    geom_v,
+                    width_v,
+                    occ.r_curr,
+                    occ.geom,
+                    occ.width,
+                ) {
+                    continue;
+                }
+                if same_exit && inside_curve_v && occ.inside_curve && u_v >= 0.5 && occ.u >= 0.5 {
+                    let rem_v = (1.0 - u_v) * path_len_v;
+                    let rem_occ = (1.0 - occ.u) * occ.path_len;
+                    if rem_occ < rem_v {
+                        rem_v - rem_occ
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let dtheta = (theta_v - occ.theta).rem_euclid(tau);
+                    if dtheta > 0.001 && dtheta <= rem_sweep_v + 0.05 && dtheta <= 2.4 {
+                        dist_before_entry_v + dtheta * 0.5 * (r_curr_v + occ.r_curr)
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let gap_2d = arc_dist - 0.5 * (length_v + occ.length);
+            if best.is_none_or(|(bg, _)| gap_2d < bg) {
+                best = Some((gap_2d, occ.speed_2d));
+            }
+        }
+
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn downstream_road_has_room(
+        &self,
+        graph: &RoadGraph,
+        out_road: RoadId,
+        out_lane: LaneIndex,
+        is_roundabout_node: bool,
+        node_r: f32,
+        veh_len: f32,
+        skip_idx: usize,
+    ) -> bool {
+        let next_bucket = &self.lane_buckets[self.bucket_index(out_road, out_lane)];
+        let next_start_r = graph.nodes[graph.edges[out_road].start_node].radius;
+        if !is_roundabout_node {
+            return match next_bucket.first() {
+                Some(&(_, rear_idx)) if rear_idx != skip_idx => {
+                    let rear = &self.vehicles[rear_idx];
+                    let rear_bumper = rear.distance_along_road - rear.length * 0.5;
+                    rear_bumper > next_start_r + veh_len * 0.5 + 1.2
+                }
+                _ => true,
+            };
+        }
+
+        let mut count_inside_exit = 0usize;
+        for &(_, rear_idx) in next_bucket {
+            if rear_idx == skip_idx {
+                continue;
+            }
+            let rear = &self.vehicles[rear_idx];
+            if rear.distance_along_road < next_start_r {
+                if rear.current_speed < 1.2 {
+                    return false;
+                }
+                count_inside_exit += 1;
+                continue;
+            }
+            let rear_bumper = rear.distance_along_road - rear.length * 0.5;
+            let extra_space = count_inside_exit as f32 * (veh_len + self.idm.min_gap);
+            return rear_bumper > node_r + veh_len * 0.5 + 1.2 + extra_space;
+        }
+        true
+    }
+
+    fn downstream_facility_has_room(
+        &self,
+        facility_id: FacilityId,
+        is_roundabout_node: bool,
+        host_r: f32,
+        veh_len: f32,
+    ) -> bool {
+        if !is_roundabout_node {
+            return self
+                .earliest_entering_rear(facility_id)
+                .is_none_or(|(rear_d, _)| rear_d > host_r + veh_len * 0.5 + 1.4);
+        }
+
+        let mut count_inside = 0usize;
+        let mut earliest_past_r: Option<f32> = None;
+        for v in &self.vehicles {
+            if let Some(FacilityDrive::Entering {
+                facility_id: fid,
+                dist,
+                ..
+            }) = v.facility_drive
+            {
+                if fid != facility_id {
+                    continue;
+                }
+                if dist < host_r {
+                    if v.current_speed < 1.2 {
+                        return false;
+                    }
+                    count_inside += 1;
+                } else {
+                    let rear = dist - v.length * 0.5;
+                    if earliest_past_r.is_none_or(|best| rear < best) {
+                        earliest_past_r = Some(rear);
+                    }
+                }
+            }
+        }
+        match earliest_past_r {
+            Some(rear_d) => {
+                let extra_space = count_inside as f32 * (veh_len + self.idm.min_gap);
+                rear_d > host_r + veh_len * 0.5 + 1.4 + extra_space
+            }
+            None => true,
+        }
     }
 
     fn roundabout_params_for_transition(
@@ -3011,17 +4582,27 @@ mod tests {
         let left_road = graph
             .edges
             .iter()
-            .find(|e| e.start_node == 5 && e.end_node == 6)
+            .find(|e| e.start_node == 5 && e.end_node == 1)
             .unwrap()
             .id;
         let straight_road = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 5 && e.end_node == 6)
+            .unwrap()
+            .id;
+        let right_road = graph
             .edges
             .iter()
             .find(|e| e.start_node == 5 && e.end_node == 9)
             .unwrap()
             .id;
 
-        for (label, out_road) in [("LeftTurn", left_road), ("Straight", straight_road)] {
+        for (label, out_road) in [
+            ("LeftTurn", left_road),
+            ("Straight", straight_road),
+            ("RightTurn", right_road),
+        ] {
             graph.nodes[5].occupancy = crate::road_graph::IntersectionOccupancy::default();
             let mut sim = TrafficSimulation::new(99);
             let mut veh = make_test_vehicle(0, in_road, 45.0, 14.0, VehicleRole::Ambient);
@@ -3036,7 +4617,7 @@ mod tests {
             let mut max_frame_step = 0.0f32;
             let mut max_heading_step_deg = 0.0f32;
 
-            for _ in 0..360 {
+            for _ in 0..720 {
                 sim.update(&mut graph, &mut logistics, dt);
                 let v = &sim.vehicles[0];
                 let pose = sim.vehicle_pose(&graph, &logistics, v);
@@ -3415,6 +4996,662 @@ mod tests {
             sim.truck_summary_for_commodity(CommodityKind::Square)
                 .total_round_trips
                 >= 1
+        );
+    }
+
+    #[test]
+    fn roundabout_allows_simultaneous_multi_car_occupancy_and_safe_platoon_following() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        graph.cycle_intersection_rule(5);
+        let rule = graph.cycle_intersection_rule(5).unwrap();
+        let inner_r = match rule {
+            TrafficRule::Roundabout { inner_radius } => inner_radius,
+            other => panic!("Expected Roundabout on node 5, got {other:?}"),
+        };
+        for &perimeter in &[1usize, 4, 6, 9] {
+            graph.nodes[perimeter].rule = TrafficRule::Yield;
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let node5_pos = graph.nodes[5].position;
+        let node5_r = graph.nodes[5].radius;
+
+        let (arms, in_45, out_51) = {
+            let find_road = |a: usize, b: usize| {
+                graph
+                    .edges
+                    .iter()
+                    .find(|e| e.start_node == a && e.end_node == b)
+                    .unwrap()
+                    .id
+            };
+            (
+                [
+                    (find_road(4, 5), find_road(5, 9)),
+                    (find_road(9, 5), find_road(5, 6)),
+                    (find_road(6, 5), find_road(5, 1)),
+                    (find_road(1, 5), find_road(5, 4)),
+                ],
+                find_road(4, 5),
+                find_road(5, 1),
+            )
+        };
+
+        let mut sim = TrafficSimulation::new(101);
+        for (id, &(in_r, out_r)) in arms.iter().enumerate() {
+            let mut v = make_test_vehicle(id, in_r, 76.0, 10.0, VehicleRole::Ambient);
+            v.next_route = Some((out_r, 0));
+            sim.vehicles.push(v);
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut max_concurrent_claimed = 0usize;
+        let mut max_concurrent_inside = 0usize;
+        let mut min_pair_sep = f32::INFINITY;
+        let mut exited = [false; 4];
+
+        for _ in 0..900 {
+            sim.update(&mut graph, &mut logistics, dt);
+            let claimed = sim
+                .vehicles
+                .iter()
+                .filter(|v| v.claimed_node == Some(5))
+                .count();
+            max_concurrent_claimed = max_concurrent_claimed.max(claimed);
+
+            let mut inside = 0usize;
+            for (idx, v) in sim.vehicles.iter().enumerate() {
+                let pose = sim.vehicle_pose(&graph, &logistics, v);
+                let dist_c = pose.position.distance(node5_pos);
+                if dist_c <= node5_r - 0.1 {
+                    inside += 1;
+                    assert!(
+                        dist_c > inner_r + 0.8 + 0.3,
+                        "Vehicle {idx} clipped island during multi-car occupancy: dist={dist_c}"
+                    );
+                }
+                if v.road_id == arms[idx].1 && v.distance_along_road > node5_r + 1.0 {
+                    exited[idx] = true;
+                }
+            }
+            max_concurrent_inside = max_concurrent_inside.max(inside);
+
+            for i in 0..sim.vehicles.len() {
+                let pi = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[i]).position;
+                for j in (i + 1)..sim.vehicles.len() {
+                    let pj = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[j]).position;
+                    min_pair_sep = min_pair_sep.min(pi.distance(pj));
+                }
+            }
+            if exited.iter().all(|&done| done) {
+                break;
+            }
+        }
+
+        assert!(
+            max_concurrent_claimed >= 2,
+            "Expected multiple cars to hold node 5 roundabout claim concurrently, got {max_concurrent_claimed}"
+        );
+        assert!(
+            max_concurrent_inside >= 2,
+            "Expected multiple cars physically inside node 5 roundabout concurrently, got {max_concurrent_inside}"
+        );
+        assert!(
+            min_pair_sep >= 4.8,
+            "Vehicles overlapped during concurrent roundabout occupancy: min_sep={min_pair_sep}"
+        );
+        assert!(
+            exited.iter().all(|&done| done),
+            "All 4 vehicles should exit roundabout: {exited:?}"
+        );
+
+        // Scenario B: 3 same-lane vehicles making the long LeftTurn (4->5 -> 5->1) platoon safely.
+        graph.nodes[5].occupancy = crate::road_graph::IntersectionOccupancy::default();
+        let mut platoon_sim = TrafficSimulation::new(102);
+        for (id, dist) in [73.0f32, 63.0, 53.0].into_iter().enumerate() {
+            let mut v = make_test_vehicle(id, in_45, dist, 11.0, VehicleRole::Ambient);
+            v.next_route = Some((out_51, 0));
+            platoon_sim.vehicles.push(v);
+        }
+
+        let mut platoon_max_inside = 0usize;
+        let mut platoon_min_sep = f32::INFINITY;
+        let mut platoon_exited = [false; 3];
+        for _ in 0..1500 {
+            platoon_sim.update(&mut graph, &mut logistics, dt);
+            let mut inside = 0usize;
+            for (idx, v) in platoon_sim.vehicles.iter().enumerate() {
+                let pose = platoon_sim.vehicle_pose(&graph, &logistics, v);
+                if pose.position.distance(node5_pos) <= node5_r - 0.1 {
+                    inside += 1;
+                }
+                if v.road_id == out_51 && v.distance_along_road > node5_r + 1.0 {
+                    platoon_exited[idx] = true;
+                }
+            }
+            platoon_max_inside = platoon_max_inside.max(inside);
+            for i in 0..3 {
+                let pi = platoon_sim
+                    .vehicle_pose(&graph, &logistics, &platoon_sim.vehicles[i])
+                    .position;
+                for j in (i + 1)..3 {
+                    let pj = platoon_sim
+                        .vehicle_pose(&graph, &logistics, &platoon_sim.vehicles[j])
+                        .position;
+                    platoon_min_sep = platoon_min_sep.min(pi.distance(pj));
+                }
+            }
+            if platoon_exited.iter().all(|&done| done) {
+                break;
+            }
+        }
+
+        assert!(
+            platoon_max_inside >= 2,
+            "Expected >= 2 same-lane vehicles inside roundabout platoon simultaneously, got {platoon_max_inside}"
+        );
+        assert!(
+            platoon_min_sep >= 4.8,
+            "Platoon overlapped inside roundabout: min_sep={platoon_min_sep}"
+        );
+        assert!(
+            platoon_exited.iter().all(|&done| done),
+            "All 3 platoon vehicles should exit onto 5->1: {platoon_exited:?}"
+        );
+    }
+
+    #[test]
+    fn roundabout_circulating_vehicle_has_priority_over_entering_vehicle() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        graph.cycle_intersection_rule(5);
+        graph.cycle_intersection_rule(5).unwrap();
+        for &perimeter in &[1usize, 4, 6, 9] {
+            graph.nodes[perimeter].rule = TrafficRule::Yield;
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let node5_r = graph.nodes[5].radius;
+
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+
+        let road_45 = find_road(4, 5);
+        let road_95 = find_road(9, 5);
+        let road_51 = find_road(5, 1);
+
+        let mut sim = TrafficSimulation::new(202);
+        // Vehicle 0: already entering/circulating from West (4->5) LeftTurn to North (5->1),
+        // sweeping right across South (9->5).
+        let mut circ = make_test_vehicle(0, road_45, 82.5, 9.0, VehicleRole::Ambient);
+        circ.claimed_node = Some(5);
+        circ.next_route = Some((road_51, 0));
+
+        // Vehicle 1: approaching South (9->5) StopLine (~81.6m), heading Straight to North (5->1).
+        let mut enter = make_test_vehicle(1, road_95, 76.0, 11.0, VehicleRole::Ambient);
+        enter.next_route = Some((road_51, 0));
+
+        sim.vehicles.push(circ);
+        sim.vehicles.push(enter);
+
+        let dt = 1.0 / 60.0;
+        let mut circ_entered_out = false;
+        let mut enter_claimed_tick: Option<usize> = None;
+        let mut circ_past_south_tick: Option<usize> = None;
+        let mut enter_saw_yield_wait = false;
+        let mut enter_exited = false;
+        let mut min_sep = f32::INFINITY;
+
+        for tick in 0..1200 {
+            sim.update(&mut graph, &mut logistics, dt);
+            let p0 = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[0]).position;
+            let p1 = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[1]).position;
+            min_sep = min_sep.min(p0.distance(p1));
+
+            let v0 = &sim.vehicles[0];
+            let v1 = &sim.vehicles[1];
+            if v0.road_id == road_51 {
+                circ_entered_out = true;
+                if circ_past_south_tick.is_none() && v0.distance_along_road > node5_r * 0.45 {
+                    circ_past_south_tick = Some(tick);
+                }
+            }
+            if enter_claimed_tick.is_none() && v1.claimed_node == Some(5) {
+                enter_claimed_tick = Some(tick);
+            }
+            if v1.claimed_node.is_none() && v1.stop_wait_time > 0.05 {
+                enter_saw_yield_wait = true;
+            }
+            if v1.road_id == road_51 && v1.distance_along_road > node5_r + 1.0 {
+                enter_exited = true;
+            }
+            if circ_entered_out && enter_exited {
+                break;
+            }
+        }
+
+        assert!(
+            enter_saw_yield_wait,
+            "Entering South vehicle should yield while circulating West->North vehicle crosses South"
+        );
+        let claimed_t = enter_claimed_tick.expect("Entering vehicle should eventually claim node 5");
+        let passed_t =
+            circ_past_south_tick.expect("Circulating vehicle should pass South quadrant onto 5->1");
+        assert!(
+            claimed_t > 0 && circ_entered_out && enter_exited,
+            "Both vehicles should complete maneuver cleanly: claimed_t={claimed_t}, passed_t={passed_t}"
+        );
+        assert!(
+            min_sep >= 4.8,
+            "Circulating and entering vehicles overlapped: min_sep={min_sep}"
+        );
+    }
+
+    #[test]
+    fn roundabout_courtesy_anti_starvation_prevents_upstream_line_draining() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        graph.cycle_intersection_rule(5);
+        graph.cycle_intersection_rule(5).unwrap();
+        for &perimeter in &[1usize, 4, 6, 9] {
+            graph.nodes[perimeter].rule = TrafficRule::Yield;
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let node5_r = graph.nodes[5].radius;
+
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+
+        let road_15 = find_road(1, 5);
+        let road_45 = find_road(4, 5);
+        let road_56 = find_road(5, 6);
+
+        let mut sim = TrafficSimulation::new(303);
+        // 8 lower-ID upstream vehicles queued on North (1->5) turning Left to East (5->6),
+        // which sweeps across the West (4->5) entry.
+        for id in 0..8usize {
+            let dist = 77.5 - (id as f32) * 8.5;
+            let mut v = make_test_vehicle(id, road_15, dist, 9.0, VehicleRole::Ambient);
+            v.next_route = Some((road_56, 0));
+            sim.vehicles.push(v);
+        }
+
+        // 3 higher-ID downstream vehicles waiting at West (4->5) going Straight to East (5->6).
+        for offset in 0..3usize {
+            let dist = 77.0 - (offset as f32) * 8.5;
+            let mut v = make_test_vehicle(10 + offset, road_45, dist, 3.0, VehicleRole::Ambient);
+            v.next_route = Some((road_56, 0));
+            sim.vehicles.push(v);
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut first_claim_order: Vec<usize> = Vec::new();
+        let mut min_pair_sep = f32::INFINITY;
+        let mut min_pair_info = String::new();
+        let mut exited = vec![false; sim.vehicles.len()];
+
+        for tick in 0..(40 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            for (idx, v) in sim.vehicles.iter().enumerate() {
+                if (v.claimed_node == Some(5) || v.road_id == road_56)
+                    && !first_claim_order.contains(&v.id)
+                {
+                    first_claim_order.push(v.id);
+                }
+                if v.road_id == road_56 && v.distance_along_road > node5_r + 1.0 {
+                    exited[idx] = true;
+                }
+            }
+
+            for i in 0..sim.vehicles.len() {
+                let vi = &sim.vehicles[i];
+                let pi = sim.vehicle_pose(&graph, &logistics, vi);
+                for j in (i + 1)..sim.vehicles.len() {
+                    let vj = &sim.vehicles[j];
+                    let pj = sim.vehicle_pose(&graph, &logistics, vj);
+                    assert!(
+                        !vehicles_overlap_2d(pi, vi.length, vi.width, pj, vj.length, vj.width, 0.1),
+                        "2D bounding box overlap at tick {tick}: v{} vs v{}",
+                        vi.id,
+                        vj.id
+                    );
+                    let d = pi.position.distance(pj.position);
+                    if d < min_pair_sep {
+                        min_pair_sep = d;
+                        min_pair_info = format!(
+                            "tick={tick} v{}(road={},d={:.2},spd={:.2},claimed={:?},clr={},prev={:?},next={:?}) vs v{}(road={},d={:.2},spd={:.2},claimed={:?},clr={},prev={:?},next={:?}) pos=({:.2},{:.2}) vs ({:.2},{:.2})",
+                            vi.id, vi.road_id, vi.distance_along_road, vi.current_speed, vi.claimed_node, vi.intersection_cleared, vi.prev_route, vi.next_route,
+                            vj.id, vj.road_id, vj.distance_along_road, vj.current_speed, vj.claimed_node, vj.intersection_cleared, vj.prev_route, vj.next_route,
+                            pi.position.x, pi.position.y, pj.position.x, pj.position.y
+                        );
+                    }
+                }
+            }
+            if exited.iter().all(|&done| done) {
+                break;
+            }
+        }
+
+        let first_west_pos = first_claim_order
+            .iter()
+            .position(|&id| id == 10)
+            .expect("First West vehicle should claim node 5");
+        assert!(
+            first_west_pos < 8,
+            "Courtesy anti-starvation should let waiting West vehicle enter before all 8 North vehicles drain: order={first_claim_order:?}"
+        );
+        assert!(
+            min_pair_sep >= 4.7,
+            "Vehicles overlapped during courtesy alternation: min_pair_sep={min_pair_sep} ({min_pair_info})"
+        );
+        assert!(
+            exited.iter().all(|&done| done),
+            "All 11 vehicles should clear node 5 onto 5->6: exited={exited:?}"
+        );
+    }
+
+    fn vehicles_overlap_2d(
+        p0: crate::vehicle::VehiclePose,
+        len0: f32,
+        w0: f32,
+        p1: crate::vehicle::VehiclePose,
+        len1: f32,
+        w1: f32,
+        pad: f32,
+    ) -> bool {
+        let d = p1.position - p0.position;
+        let f0 = p0.heading.normalize_or_zero();
+        let r0 = glam_perp(f0);
+        let f1 = p1.heading.normalize_or_zero();
+        let r1 = glam_perp(f1);
+        let hl0 = len0 * 0.5 + pad;
+        let hw0 = w0 * 0.5 + pad;
+        let hl1 = len1 * 0.5 + pad;
+        let hw1 = w1 * 0.5 + pad;
+
+        for axis in [f0, r0, f1, r1] {
+            let dist = d.dot(axis).abs();
+            let proj0 = hl0 * f0.dot(axis).abs() + hw0 * r0.dot(axis).abs();
+            let proj1 = hl1 * f1.dot(axis).abs() + hw1 * r1.dot(axis).abs();
+            if dist >= proj0 + proj1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn glam_perp(v: macroquad::prelude::Vec2) -> macroquad::prelude::Vec2 {
+        macroquad::prelude::vec2(-v.y, v.x)
+    }
+
+    #[test]
+    fn roundabout_four_way_heavy_queue_clears_without_deadlock_or_overlap() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        graph.cycle_intersection_rule(5);
+        let rule = graph.cycle_intersection_rule(5).unwrap();
+        let inner_r = match rule {
+            TrafficRule::Roundabout { inner_radius } => inner_radius,
+            other => panic!("Expected Roundabout on node 5, got {other:?}"),
+        };
+        for &perimeter in &[1usize, 4, 6, 9] {
+            graph.nodes[perimeter].rule = TrafficRule::Yield;
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let node5_pos = graph.nodes[5].position;
+        let node5_r = graph.nodes[5].radius;
+
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+
+        let r_15 = find_road(1, 5);
+        let r_45 = find_road(4, 5);
+        let r_65 = find_road(6, 5);
+        let r_95 = find_road(9, 5);
+        let r_51 = find_road(5, 1);
+        let r_54 = find_road(5, 4);
+        let r_56 = find_road(5, 6);
+        let r_59 = find_road(5, 9);
+
+        let configs = [
+            (r_15, [r_56, r_59, r_54]),
+            (r_45, [r_51, r_56, r_59]),
+            (r_65, [r_59, r_54, r_51]),
+            (r_95, [r_54, r_51, r_56]),
+        ];
+
+        let mut sim = TrafficSimulation::new(404);
+        let mut target_exits = Vec::new();
+        let mut next_id = 0usize;
+        for (in_r, outs) in configs {
+            for (q_idx, &out_r) in outs.iter().enumerate() {
+                let dist = 77.5 - (q_idx as f32) * 9.0;
+                let mut v = make_test_vehicle(next_id, in_r, dist, 5.0, VehicleRole::Ambient);
+                v.next_route = Some((out_r, 0));
+                sim.vehicles.push(v);
+                target_exits.push(out_r);
+                next_id += 1;
+            }
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut max_concurrent_inside = 0usize;
+        let mut min_inside_sep = f32::INFINITY;
+        let mut min_inside_info = String::new();
+        let mut exited = vec![false; sim.vehicles.len()];
+
+        for tick in 0..(60 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            let mut inside = 0usize;
+            for (idx, v) in sim.vehicles.iter().enumerate() {
+                let pose = sim.vehicle_pose(&graph, &logistics, v);
+                let dist_c = pose.position.distance(node5_pos);
+                if dist_c <= node5_r - 0.1 {
+                    inside += 1;
+                    assert!(
+                        dist_c > inner_r + 0.8 + 0.3,
+                        "Vehicle {} clipped center island in 4-way saturation: dist={dist_c}",
+                        v.id
+                    );
+                }
+                if v.road_id == target_exits[idx] && v.distance_along_road > node5_r + 1.0 {
+                    exited[idx] = true;
+                }
+            }
+            max_concurrent_inside = max_concurrent_inside.max(inside);
+
+            for i in 0..sim.vehicles.len() {
+                let vi = &sim.vehicles[i];
+                let pi = sim.vehicle_pose(&graph, &logistics, vi);
+                let in_i = pi.position.distance(node5_pos) <= node5_r;
+                for j in (i + 1)..sim.vehicles.len() {
+                    let vj = &sim.vehicles[j];
+                    let pj = sim.vehicle_pose(&graph, &logistics, vj);
+                    assert!(
+                        !vehicles_overlap_2d(pi, vi.length, vi.width, pj, vj.length, vj.width, 0.1),
+                        "2D bounding box overlap at tick {tick}: v{}(road={},d={:.2},spd={:.2},claimed={:?},clr={},prev={:?},next={:?},pos=({:.2},{:.2}),hdg=({:.2},{:.2})) vs v{}(road={},d={:.2},spd={:.2},claimed={:?},clr={},prev={:?},next={:?},pos=({:.2},{:.2}),hdg=({:.2},{:.2})) d={:.2}",
+                        vi.id, vi.road_id, vi.distance_along_road, vi.current_speed, vi.claimed_node, vi.intersection_cleared, vi.prev_route, vi.next_route, pi.position.x, pi.position.y, pi.heading.x, pi.heading.y,
+                        vj.id, vj.road_id, vj.distance_along_road, vj.current_speed, vj.claimed_node, vj.intersection_cleared, vj.prev_route, vj.next_route, pj.position.x, pj.position.y, pj.heading.x, pj.heading.y,
+                        pi.position.distance(pj.position)
+                    );
+                    let in_j = pj.position.distance(node5_pos) <= node5_r;
+                    if in_i && in_j {
+                        let d = pi.position.distance(pj.position);
+                        if d < min_inside_sep {
+                            min_inside_sep = d;
+                            min_inside_info = format!(
+                                "tick={tick} v{}(d={:.2},claimed={:?}) vs v{}(d={:.2},claimed={:?})",
+                                vi.id, vi.distance_along_road, vi.claimed_node,
+                                vj.id, vj.distance_along_road, vj.claimed_node,
+                            );
+                        }
+                    }
+                }
+            }
+            if exited.iter().all(|&done| done) {
+                break;
+            }
+        }
+
+        assert!(
+            max_concurrent_inside >= 2,
+            "Expected multiple vehicles inside 4-way roundabout simultaneously, got {max_concurrent_inside}"
+        );
+        assert!(
+            min_inside_sep >= 4.6,
+            "Vehicles crowded too close inside roundabout: min_inside_sep={min_inside_sep} ({min_inside_info})"
+        );
+        assert!(
+            exited.iter().all(|&done| done),
+            "All 12 vehicles should clear 4-way roundabout without deadlock: exited={exited:?}"
+        );
+    }
+
+    #[test]
+    fn two_lane_roundabout_handles_continuous_paths_without_island_clip() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 2);
+        graph.cycle_intersection_rule(5);
+        let rule = graph.cycle_intersection_rule(5).unwrap();
+        let inner_r = match rule {
+            TrafficRule::Roundabout { inner_radius } => inner_radius,
+            other => panic!("Expected Roundabout on 2-lane node 5, got {other:?}"),
+        };
+        let node5_pos = graph.nodes[5].position;
+        let node5_r = graph.nodes[5].radius;
+        assert!((node5_r - 16.0).abs() < 1e-4, "2-lane radius={node5_r}");
+        assert!((inner_r - 6.8).abs() < 1e-4, "2-lane inner={inner_r}");
+
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+        let in_road = find_road(4, 5);
+        let left_road = find_road(5, 1);
+        let straight_road = find_road(5, 6);
+        let right_road = find_road(5, 9);
+
+        for lane in 0..2usize {
+            for (label, out_road) in [
+                ("LeftTurn", left_road),
+                ("Straight", straight_road),
+                ("RightTurn", right_road),
+            ] {
+                graph.nodes[5].occupancy = crate::road_graph::IntersectionOccupancy::default();
+                let mut sim = TrafficSimulation::new(505 + lane as u64);
+                let mut veh = make_test_vehicle(0, in_road, 52.0, 14.0, VehicleRole::Ambient);
+                veh.lane_index = lane;
+                veh.next_route = Some((out_road, lane));
+                sim.vehicles.push(veh);
+
+                let dt = 1.0 / 60.0;
+                let mut prev_pose = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[0]);
+                let mut entered = false;
+                let mut exited = false;
+                let mut max_step = 0.0f32;
+
+                for _ in 0..900 {
+                    sim.update(&mut graph, &mut logistics, dt);
+                    let v = &sim.vehicles[0];
+                    let pose = sim.vehicle_pose(&graph, &logistics, v);
+                    let dist_c = pose.position.distance(node5_pos);
+                    if dist_c <= node5_r + 0.5 {
+                        entered = true;
+                        assert!(
+                            dist_c > inner_r + 0.8 + 0.4,
+                            "lane {lane} {label}: clipped 2-lane center island dist={dist_c}"
+                        );
+                    } else if entered && v.road_id == out_road && v.distance_along_road > node5_r + 2.0 {
+                        exited = true;
+                    }
+                    max_step = max_step.max(pose.position.distance(prev_pose.position));
+                    prev_pose = pose;
+                    if exited {
+                        break;
+                    }
+                }
+
+                assert!(entered && exited, "lane {lane} {label}: did not complete 2-lane roundabout");
+                assert!(
+                    max_step < 0.35,
+                    "lane {lane} {label}: discontinuous jump max_step={max_step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intersection_claim_prioritizes_longest_waiting_vehicle_over_lower_id() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        assert!(matches!(graph.nodes[5].rule, TrafficRule::StopSign { .. }));
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+        let r_15 = find_road(1, 5);
+        let r_45 = find_road(4, 5);
+        let r_56 = find_road(5, 6);
+        let r_59 = find_road(5, 9);
+
+        let mut sim = TrafficSimulation::new(606);
+        // Index 0 (lower ID) is within claim range at StopSign with zero prior wait time.
+        let stop_line = graph.edges[r_15].length() - graph.nodes[5].radius - 1.2;
+        let mut v_recent =
+            make_test_vehicle(0, r_15, stop_line - 2.75, 0.0, VehicleRole::Ambient);
+        v_recent.stop_wait_time = 0.0;
+        v_recent.next_route = Some((r_59, 0));
+
+        // Index 1 (higher ID) has already been waiting at StopSign for 2.0 seconds.
+        let mut v_waited =
+            make_test_vehicle(1, r_45, stop_line - 2.75, 0.0, VehicleRole::Ambient);
+        v_waited.stop_wait_time = 2.0;
+        v_waited.next_route = Some((r_56, 0));
+
+        sim.vehicles.push(v_recent);
+        sim.vehicles.push(v_waited);
+
+        let dt = 1.0 / 60.0;
+        let mut first_claim_id = None;
+        for _ in 0..180 {
+            sim.update(&mut graph, &mut logistics, dt);
+            for v in &sim.vehicles {
+                if v.claimed_node == Some(5) {
+                    first_claim_id = Some(v.id);
+                    break;
+                }
+            }
+            if first_claim_id.is_some() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            first_claim_id,
+            Some(1),
+            "Vehicle 1 with longer stop_wait_time should claim StopSign before lower-ID vehicle 0"
         );
     }
 }

@@ -1522,7 +1522,10 @@ fn find_clear_facility_center(
             for gy in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
                 let pt = center + dir * (gx * half) + right * (gy * half);
                 for node in &graph.nodes {
-                    let min_r = node.radius + 8.0;
+                    let potential_r = node
+                        .radius
+                        .max(crate::road_graph::roundabout_outer_radius(node.base_radius));
+                    let min_r = (node.radius + 8.0).max(potential_r + 3.0);
                     if pt.distance_squared(node.position) < min_r * min_r {
                         return false;
                     }
@@ -1548,7 +1551,10 @@ fn find_clear_facility_center(
                 if nid == host_node {
                     continue;
                 }
-                let min_r = node.radius + 9.0;
+                let potential_r = node
+                    .radius
+                    .max(crate::road_graph::roundabout_outer_radius(node.base_radius));
+                let min_r = (node.radius + 9.0).max(potential_r + 3.5);
                 if point_segment_dist_sq(node.position, dw_start, gate_pos) < min_r * min_r {
                     return false;
                 }
