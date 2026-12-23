@@ -4,7 +4,7 @@
 
 use macroquad::math::Vec2;
 
-use crate::road_graph::{NodeId, RoadGraph};
+use crate::road_graph::{point_segment_dist_sq, NodeId, RoadGraph};
 
 /// Unique index of a [`LogisticsFacility`] inside [`LogisticsWorld::facilities`].
 pub type FacilityId = usize;
@@ -386,19 +386,41 @@ pub struct LogisticsWorld {
 }
 
 impl LogisticsWorld {
-    /// Creates the default Farm (Source) and Market (Destination) on the 4x4 grid:
-    /// - **Circle Farm** in top-left city block `(0, 0)`, connected to Node `#00`, producing Circles.
-    /// - **Circle Market** in bottom-right city block `(cols-2, rows-2)`, connected to Node `#15`,
-    ///   immediately accepting Circles without local storage.
+    /// Creates the Farm (Source) and Market (Destination) on either a fixed grid or
+    /// a procedural organic [`RoadGraph`], placing pads clear of roads and intersections
+    /// (with no local storage at the Market).
     pub fn new_farm_and_market(graph: &RoadGraph) -> Self {
-        let spacing = graph.block_spacing;
-        let origin_x = -0.5 * (graph.grid_cols - 1) as f32 * spacing;
-        let origin_y = -0.5 * (graph.grid_rows - 1) as f32 * spacing;
-        let block_size = spacing - 22.0;
+        let (farm_host, farm_center, market_host, market_center, block_size) =
+            if !graph.is_procedural {
+                let spacing = graph.block_spacing;
+                let origin_x = -0.5 * (graph.grid_cols - 1) as f32 * spacing;
+                let origin_y = -0.5 * (graph.grid_rows - 1) as f32 * spacing;
+                let block_size = spacing - 22.0;
+                let farm_host: NodeId = 0;
+                let farm_center = Vec2::new(origin_x + 0.5 * spacing, origin_y + 0.5 * spacing);
+                let market_host: NodeId = graph.nodes.len() - 1;
+                let market_c = (graph.grid_cols - 2) as f32;
+                let market_r = (graph.grid_rows - 2) as f32;
+                let market_center = Vec2::new(
+                    origin_x + (market_c + 0.5) * spacing,
+                    origin_y + (market_r + 0.5) * spacing,
+                );
+                (farm_host, farm_center, market_host, market_center, block_size)
+            } else {
+                let (farm_host, market_host) = pick_far_node_pair(graph);
+                let block_size = 70.0f32;
+                let farm_center =
+                    find_clear_facility_center(graph, farm_host, block_size, true, None);
+                let market_center = find_clear_facility_center(
+                    graph,
+                    market_host,
+                    block_size,
+                    false,
+                    Some((farm_center, block_size)),
+                );
+                (farm_host, farm_center, market_host, market_center, block_size)
+            };
 
-        // Top-left city block (0, 0) adjacent to intersection Node #00.
-        let farm_host: NodeId = 0;
-        let farm_center = Vec2::new(origin_x + 0.5 * spacing, origin_y + 0.5 * spacing);
         let mut farm = LogisticsFacility {
             id: 0,
             name: "Circle Farm",
@@ -423,15 +445,7 @@ impl LogisticsWorld {
         };
         farm.relayout_bays();
 
-        // Bottom-right city block (cols-2, rows-2) adjacent to intersection Node #(cols*rows - 1).
         // Final destinations accept items immediately and hold no local storage inventory.
-        let market_host: NodeId = graph.nodes.len() - 1;
-        let market_c = (graph.grid_cols - 2) as f32;
-        let market_r = (graph.grid_rows - 2) as f32;
-        let market_center = Vec2::new(
-            origin_x + (market_c + 0.5) * spacing,
-            origin_y + (market_r + 0.5) * spacing,
-        );
         let mut market = LogisticsFacility {
             id: 1,
             name: "Circle Market",
@@ -519,6 +533,9 @@ impl LogisticsWorld {
 
     /// Returns whether a grid city block `(c, r)` is occupied by a logistics facility.
     pub fn is_facility_block(&self, graph: &RoadGraph, c: isize, r: isize) -> bool {
+        if graph.is_procedural {
+            return false;
+        }
         if c == 0 && r == 0 {
             return true;
         }
@@ -732,6 +749,26 @@ impl LogisticsWorld {
         route.trucks_purchased = route.trucks_purchased.saturating_add(1);
         Some((route.source_id, route.dest_id, route.commodity))
     }
+
+    /// Returns true if a circle centered at `pt` with radius `pad_radius` overlaps any facility pad.
+    pub fn overlaps_pad(&self, pt: Vec2, pad_radius: f32) -> bool {
+        self.facilities.iter().any(|f| {
+            let half = f.block_size * 0.5 + pad_radius + 4.0;
+            (pt.x - f.block_center.x).abs() < half && (pt.y - f.block_center.y).abs() < half
+        })
+    }
+
+    /// World-space bounding box `(min, max)` covering all facilities plus margin.
+    pub fn world_bounds(&self) -> (Vec2, Vec2) {
+        let mut bmin = Vec2::splat(f32::INFINITY);
+        let mut bmax = Vec2::splat(f32::NEG_INFINITY);
+        for f in &self.facilities {
+            let pad = Vec2::splat(f.block_size * 0.5 + 22.0);
+            bmin = bmin.min(f.block_center - pad);
+            bmax = bmax.max(f.block_center + pad);
+        }
+        (bmin, bmax)
+    }
 }
 
 #[inline]
@@ -741,9 +778,142 @@ fn scaled_cost(base: u64, purchases: u32, multiplier: f32) -> u64 {
     ((raw / 5.0).round() as u64 * 5).max(base)
 }
 
+/// Selects a well-separated `(source_node, dest_node)` pair across `graph`.
+fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
+    let n = graph.nodes.len();
+    if n < 2 {
+        return (0, 0);
+    }
+
+    let mut best_pair = (0usize, n - 1);
+    let mut best_score = f32::NEG_INFINITY;
+
+    for target in 0..n {
+        let dists = graph.distances_to(target);
+        for start in (target + 1)..n {
+            let hops = dists[start];
+            if hops == u32::MAX {
+                continue;
+            }
+            let euclid = graph.nodes[start]
+                .position
+                .distance(graph.nodes[target].position);
+            let score = hops as f32 * 1000.0 + euclid;
+            if score > best_score {
+                best_score = score;
+                best_pair = (start, target);
+            }
+        }
+    }
+
+    let p0 = graph.nodes[best_pair.0].position;
+    let p1 = graph.nodes[best_pair.1].position;
+    if p0.x + p0.y <= p1.x + p1.y {
+        best_pair
+    } else {
+        (best_pair.1, best_pair.0)
+    }
+}
+
+/// Searches around `host_node` for a square facility pad center clear of all roads and nodes.
+fn find_clear_facility_center(
+    graph: &RoadGraph,
+    host_node: NodeId,
+    block_size: f32,
+    prefer_host_above: bool,
+    other_pad: Option<(Vec2, f32)>,
+) -> Vec2 {
+    let host_pos = graph.nodes[host_node].position;
+
+    let mut centroid = Vec2::ZERO;
+    for node in &graph.nodes {
+        centroid += node.position;
+    }
+    centroid /= graph.nodes.len().max(1) as f32;
+
+    let mut outward = (host_pos - centroid).normalize_or_zero();
+    if outward.length_squared() < 0.25 {
+        outward = if prefer_host_above {
+            Vec2::new(-0.7, -0.7)
+        } else {
+            Vec2::new(0.7, 0.7)
+        };
+    }
+    let prefer_dir = if prefer_host_above {
+        Vec2::Y
+    } else {
+        Vec2::NEG_Y
+    };
+
+    // Pre-sample undirected road polylines for fast clearance checks.
+    let mut road_polylines: Vec<(Vec<Vec2>, f32)> = Vec::new();
+    for edge in &graph.edges {
+        if edge.start_node < edge.end_node {
+            let pts: Vec<Vec2> = (0..=12)
+                .map(|i| edge.spline.sample_at_t(i as f32 / 12.0).position)
+                .collect();
+            road_polylines.push((pts, edge.total_width()));
+        }
+    }
+
+    let half = block_size * 0.5;
+    let is_pad_clear = |center: Vec2| -> bool {
+        if let Some((oc, osize)) = other_pad {
+            let min_sep = half + osize * 0.5 + 12.0;
+            if (center.x - oc.x).abs() < min_sep && (center.y - oc.y).abs() < min_sep {
+                return false;
+            }
+        }
+
+        for gx in [-1.0f32, 0.0, 1.0] {
+            for gy in [-1.0f32, 0.0, 1.0] {
+                let pt = center + Vec2::new(gx * half, gy * half);
+                for node in &graph.nodes {
+                    let min_r = node.radius + 7.5;
+                    if pt.distance_squared(node.position) < min_r * min_r {
+                        return false;
+                    }
+                }
+                for (pts, road_w) in &road_polylines {
+                    let min_r = *road_w + 5.5;
+                    let min_r_sq = min_r * min_r;
+                    if pts
+                        .windows(2)
+                        .any(|seg| point_segment_dist_sq(pt, seg[0], seg[1]) < min_r_sq)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    for &dist in &[54.0f32, 62.0, 72.0, 84.0, 98.0, 114.0, 132.0] {
+        let mut best_candidate: Option<(Vec2, f32)> = None;
+        for step in 0..24 {
+            let angle = (step as f32 / 24.0) * std::f32::consts::TAU;
+            let dir = Vec2::new(angle.cos(), angle.sin());
+            let candidate = host_pos + dir * dist;
+            if is_pad_clear(candidate) {
+                let score = dir.dot(outward) * 40.0 + dir.dot(prefer_dir) * 14.0 - dist * 0.25;
+                if best_candidate.is_none_or(|(_, bs)| score > bs) {
+                    best_candidate = Some((candidate, score));
+                }
+            }
+        }
+        if let Some((pos, _)) = best_candidate {
+            return pos;
+        }
+    }
+
+    host_pos + outward * 90.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::road_graph::hash_seed;
 
     #[test]
     fn farm_produces_circles_at_configured_rate_up_to_cap() {
@@ -855,5 +1025,23 @@ mod tests {
         assert_eq!(world.destination().distances_to_host[15], 0);
         assert_eq!(world.source().distances_to_host[15], 6);
         assert_eq!(world.source().distances_to_host[0], 0);
+    }
+
+    #[test]
+    fn procedural_farm_and_market_place_cleanly_without_overlap() {
+        for seed_name in ["harbor-7", "tokyo-99", "river-42", "delta-1"] {
+            let graph = RoadGraph::new_organic(hash_seed(seed_name), 1);
+            let world = LogisticsWorld::new_farm_and_market(&graph);
+            let farm = world.source();
+            let market = world.destination();
+
+            assert_ne!(farm.host_node, market.host_node);
+            assert_ne!(farm.distances_to_host[market.host_node], u32::MAX);
+            assert_ne!(market.distances_to_host[farm.host_node], u32::MAX);
+            assert!(
+                farm.block_center.distance(market.block_center) > farm.block_size + 10.0,
+                "Farm and Market pads overlap on seed {seed_name}"
+            );
+        }
     }
 }

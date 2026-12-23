@@ -15,7 +15,63 @@ pub type RoadId = usize;
 pub type LaneIndex = usize;
 
 /// Number of arc-length table samples per [`Spline1D`].
-const ARC_LENGTH_SAMPLES: usize = 32;
+const ARC_LENGTH_SAMPLES: usize = 48;
+
+/// Zero-dependency deterministic SplitMix64 PRNG so map generation and traffic
+/// simulations reproduce identically on native builds and WebAssembly.
+#[derive(Clone, Debug)]
+pub struct DeterministicRng {
+    state: u64,
+}
+
+impl DeterministicRng {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn next_usize(&mut self, upper_exclusive: usize) -> usize {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        (self.next_u64() % upper_exclusive as u64) as usize
+    }
+
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        // 24 bits of mantissa precision in [0.0, 1.0).
+        let bits = (self.next_u64() >> 40) as u32;
+        bits as f32 / (1u32 << 24) as f32
+    }
+
+    #[inline]
+    pub fn range_f32(&mut self, min: f32, max: f32) -> f32 {
+        min + (max - min) * self.next_f32()
+    }
+}
+
+/// Deterministically hashes an arbitrary seed string (text or numeric) into a 64-bit seed
+/// using FNV-1a followed by SplitMix64 avalanche mixing.
+pub fn hash_seed(seed_text: &str) -> u64 {
+    let trimmed = seed_text.trim();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in trimmed.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut rng = DeterministicRng::new(hash ^ (trimmed.len() as u64).wrapping_mul(0x9E37_79B9));
+    let _ = rng.next_u64();
+    rng.next_u64()
+}
 
 /// Axis orientation for two-phase traffic lights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +225,8 @@ pub struct IntersectionOccupancy {
     pub active_vehicle: Option<usize>,
     /// Axis currently traversing a signalized intersection to avoid cross-axis clipping during phase change.
     pub active_axis: Option<SignalAxis>,
+    /// Unit approach vector of the occupant to avoid angled Y-junction collisions on shared signal axes.
+    pub active_approach_dir: Option<Vec2>,
     /// Number of vehicles currently inside the intersection box.
     pub occupants: u32,
     /// Fail-safe release timer so a paused or deleted vehicle can never deadlock a node.
@@ -182,6 +240,8 @@ pub struct IntersectionNode {
     pub position: Vec2,
     pub radius: f32,
     pub rule: TrafficRule,
+    /// Unit vector defining the node's local "East-West" signal axis for angled/organic intersections.
+    pub signal_basis: Vec2,
     pub occupancy: IntersectionOccupancy,
     pub incoming_roads: Vec<RoadId>,
     pub outgoing_roads: Vec<RoadId>,
@@ -194,10 +254,25 @@ impl IntersectionNode {
             position,
             radius,
             rule,
+            signal_basis: Vec2::X,
             occupancy: IntersectionOccupancy::default(),
             incoming_roads: Vec::new(),
             outgoing_roads: Vec::new(),
         }
+    }
+
+    /// Maps a world-space `approach_dir` onto this intersection's local [`SignalAxis`].
+    #[inline]
+    pub fn axis_for_approach(&self, approach_dir: Vec2) -> SignalAxis {
+        let bx = self.signal_basis.normalize_or_zero();
+        let bx = if bx.length_squared() > 0.5 {
+            bx
+        } else {
+            Vec2::X
+        };
+        let by = Vec2::new(-bx.y, bx.x);
+        let local = Vec2::new(approach_dir.dot(bx), approach_dir.dot(by));
+        SignalAxis::from_direction(local)
     }
 
     /// Advances signal state and occupancy safety timers.
@@ -223,18 +298,26 @@ impl IntersectionNode {
         stop_wait_time: f32,
         dist_to_stop: f32,
     ) -> ApproachClearance {
-        let axis = SignalAxis::from_direction(approach_dir);
+        let axis = self.axis_for_approach(approach_dir);
+        let dir_norm = approach_dir.normalize_or_zero();
 
         match self.rule {
             TrafficRule::TrafficLight(light) => {
                 if light.signal_for_axis(axis) != LightPhase::Green {
                     return ApproachClearance::HoldAtStopLine;
                 }
-                // Wait until any cross-axis traffic from the previous phase finishes clearing the box.
-                if self.occupancy.occupants > 0
-                    && self.occupancy.active_axis.is_some_and(|a| a != axis)
-                {
-                    return ApproachClearance::HoldAtStopLine;
+                // Wait until any cross-axis or non-collinear traffic finishes clearing the box.
+                if self.occupancy.occupants > 0 {
+                    if self.occupancy.active_axis.is_some_and(|a| a != axis) {
+                        return ApproachClearance::HoldAtStopLine;
+                    }
+                    if self
+                        .occupancy
+                        .active_approach_dir
+                        .is_some_and(|active_dir| active_dir.dot(dir_norm).abs() < 0.45)
+                    {
+                        return ApproachClearance::HoldAtStopLine;
+                    }
                 }
                 ApproachClearance::Proceed
             }
@@ -251,13 +334,18 @@ impl IntersectionNode {
             }
             TrafficRule::Yield | TrafficRule::Roundabout { .. } => {
                 // Only allow entry if no other vehicle currently occupies the box,
-                // or if traffic is moving along the exact same axis at a Yield node.
+                // or if traffic is moving along the same/opposite corridor at a Yield node.
                 match self.occupancy.active_vehicle {
                     None => ApproachClearance::Proceed,
                     Some(holder) if holder == vehicle_id => ApproachClearance::Proceed,
                     Some(_) => {
+                        let same_corridor = self
+                            .occupancy
+                            .active_approach_dir
+                            .is_none_or(|active_dir| active_dir.dot(dir_norm).abs() >= 0.45);
                         if matches!(self.rule, TrafficRule::Yield)
                             && self.occupancy.active_axis == Some(axis)
+                            && same_corridor
                         {
                             ApproachClearance::Proceed
                         } else {
@@ -271,11 +359,12 @@ impl IntersectionNode {
 
     /// Claims traversal occupancy when a vehicle commits to entering the intersection box.
     pub fn claim(&mut self, vehicle_id: usize, approach_dir: Vec2) {
-        let axis = SignalAxis::from_direction(approach_dir);
+        let axis = self.axis_for_approach(approach_dir);
         if self.occupancy.active_vehicle.is_none() {
             self.occupancy.active_vehicle = Some(vehicle_id);
         }
         self.occupancy.active_axis = Some(axis);
+        self.occupancy.active_approach_dir = Some(approach_dir.normalize_or_zero());
         self.occupancy.occupants = self.occupancy.occupants.saturating_add(1);
         self.occupancy.hold_timer = 0.0;
     }
@@ -288,6 +377,7 @@ impl IntersectionNode {
         }
         if self.occupancy.occupants == 0 {
             self.occupancy.active_axis = None;
+            self.occupancy.active_approach_dir = None;
             self.occupancy.hold_timer = 0.0;
         }
     }
@@ -316,6 +406,7 @@ pub struct Spline1D {
 
 impl Spline1D {
     /// Creates a straight 1D spline connecting `start` to `end`.
+    #[allow(dead_code)]
     pub fn straight(start: Vec2, end: Vec2) -> Self {
         let p1 = start.lerp(end, 1.0 / 3.0);
         let p2 = start.lerp(end, 2.0 / 3.0);
@@ -462,7 +553,7 @@ pub struct Lane {
     pub speed_limit: f32,
 }
 
-/// A directed road segment (one or more lanes) between two [`IntersectionNode`]s.
+/// A directed multi-lane road segment between two [`IntersectionNode`]s.
 #[derive(Clone, Debug)]
 pub struct RoadEdge {
     pub id: RoadId,
@@ -511,7 +602,7 @@ impl RoadEdge {
     }
 }
 
-/// Complete directional road network graph plus grid metadata for rendering.
+/// Complete directional road network graph plus layout metadata for rendering.
 #[derive(Clone, Debug)]
 pub struct RoadGraph {
     pub nodes: Vec<IntersectionNode>,
@@ -520,12 +611,17 @@ pub struct RoadGraph {
     pub grid_rows: usize,
     pub block_spacing: f32,
     pub lane_width: f32,
+    pub seed: u64,
+    pub is_procedural: bool,
+    pub bounds_min: Vec2,
+    pub bounds_max: Vec2,
     /// Incremented whenever the graph topology or geometry changes so GPU static buffers rebuild.
     pub geometry_revision: u64,
 }
 
 impl RoadGraph {
-    /// Builds a clean `cols x rows` intersection grid with bidirectional road corridors.
+    /// Builds a clean `cols x rows` intersection grid with bidirectional multi-lane road corridors.
+    #[allow(dead_code)]
     pub fn new_grid(
         cols: usize,
         rows: usize,
@@ -538,6 +634,8 @@ impl RoadGraph {
         let lane_width = 3.8f32;
         let half_corridor_width = lane_width * lanes_per_direction as f32;
         let intersection_radius = half_corridor_width + 2.4;
+        let half_w = 0.5 * cols as f32 * block_spacing;
+        let half_h = 0.5 * rows as f32 * block_spacing;
 
         let mut graph = Self {
             nodes: Vec::with_capacity(cols * rows),
@@ -546,6 +644,10 @@ impl RoadGraph {
             grid_rows: rows,
             block_spacing,
             lane_width,
+            seed: 0,
+            is_procedural: false,
+            bounds_min: Vec2::new(-half_w, -half_h),
+            bounds_max: Vec2::new(half_w, half_h),
             geometry_revision: 1,
         };
 
@@ -574,17 +676,16 @@ impl RoadGraph {
         }
 
         // Connect adjacent intersections with paired opposing directed RoadEdges.
-        let edge_lane_width = graph.lane_width;
         for r in 0..rows {
             for c in 0..cols {
                 let a = r * cols + c;
                 if c + 1 < cols {
                     let b = r * cols + (c + 1);
-                    graph.add_bidirectional_road(a, b, lanes_per_direction, edge_lane_width);
+                    graph.add_bidirectional_road(a, b, lanes_per_direction, lane_width);
                 }
                 if r + 1 < rows {
                     let b = (r + 1) * cols + c;
-                    graph.add_bidirectional_road(a, b, lanes_per_direction, edge_lane_width);
+                    graph.add_bidirectional_road(a, b, lanes_per_direction, lane_width);
                 }
             }
         }
@@ -592,7 +693,630 @@ impl RoadGraph {
         graph
     }
 
-    /// Adds two opposite directed [`RoadEdge`]s connecting `node_a` and `node_b`.
+    /// Deterministically generates a compact, organic, curvy, non-grid road network from `seed`.
+    pub fn new_organic(seed: u64, lanes_per_direction: usize) -> Self {
+        assert!(lanes_per_direction >= 1, "Roads need at least 1 lane");
+
+        let mut rng = DeterministicRng::new(seed ^ 0xA076_1D64_78BD_642F);
+        let lane_width = 3.8f32;
+        let half_corridor_width = lane_width * lanes_per_direction as f32;
+        let base_radius = half_corridor_width + 2.4;
+
+        // 1. Place a compact set of 9..13 intersections inside an irregular, tilted footprint.
+        let target_nodes = 9 + rng.next_usize(5);
+        let half_w = rng.range_f32(142.0, 174.0);
+        let half_h = rng.range_f32(102.0, 130.0);
+        let tilt = rng.range_f32(-0.52, 0.52);
+        let cos_t = tilt.cos();
+        let sin_t = tilt.sin();
+        let lobe_phase_a = rng.range_f32(0.0, std::f32::consts::TAU);
+        let lobe_phase_b = rng.range_f32(0.0, std::f32::consts::TAU);
+        let lobe_amp_a = rng.range_f32(0.06, 0.14);
+        let lobe_amp_b = rng.range_f32(0.05, 0.12);
+
+        let mut positions: Vec<Vec2> = Vec::with_capacity(target_nodes);
+        // Seed one slightly off-center hub node so interior loops form naturally.
+        positions.push(Vec2::new(
+            rng.range_f32(-26.0, 26.0),
+            rng.range_f32(-20.0, 20.0),
+        ));
+
+        let mut min_node_dist = 78.0f32;
+        let mut attempts = 0usize;
+        while positions.len() < target_nodes && attempts < 700 {
+            attempts += 1;
+            if attempts == 350 && positions.len() < 8 {
+                min_node_dist = 70.0;
+            }
+            let angle = rng.range_f32(0.0, std::f32::consts::TAU);
+            let radial_mod =
+                1.0 + lobe_amp_a * (2.0 * angle + lobe_phase_a).sin()
+                    + lobe_amp_b * (3.0 * angle + lobe_phase_b).cos();
+            let r = rng.next_f32().sqrt() * radial_mod.clamp(0.76, 1.16);
+            let lx = angle.cos() * r * half_w;
+            let ly = angle.sin() * r * half_h;
+            let candidate = Vec2::new(lx * cos_t - ly * sin_t, lx * sin_t + ly * cos_t);
+
+            if positions
+                .iter()
+                .all(|p| p.distance_squared(candidate) >= min_node_dist * min_node_dist)
+            {
+                positions.push(candidate);
+            }
+        }
+
+        // Light relaxation pass to smooth overly tight clusters without making a grid.
+        let n = positions.len();
+        for _ in 0..4 {
+            let mut forces = vec![Vec2::ZERO; n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let delta = positions[j] - positions[i];
+                    let dist = delta.length().max(0.01);
+                    if dist < 88.0 {
+                        let push = (delta / dist) * (88.0 - dist) * 0.28;
+                        forces[i] -= push;
+                        forces[j] += push;
+                    }
+                }
+            }
+            for i in 0..n {
+                positions[i] += forces[i];
+            }
+        }
+
+        // Center node cloud around world origin.
+        let (mut min_p, mut max_p) = (positions[0], positions[0]);
+        for &p in &positions {
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+        }
+        let center_offset = (min_p + max_p) * 0.5;
+        for p in &mut positions {
+            *p -= center_offset;
+        }
+
+        // 2. Build a connected planar undirected edge list (EMST + loop closing + cross links).
+        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                pairs.push((i, j, positions[i].distance(positions[j])));
+            }
+        }
+        pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+        let mut undirected_edges: Vec<(usize, usize)> = Vec::new();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut uf: Vec<usize> = (0..n).collect();
+
+        fn uf_find(uf: &mut [usize], mut x: usize) -> usize {
+            while uf[x] != x {
+                uf[x] = uf[uf[x]];
+                x = uf[x];
+            }
+            x
+        }
+
+        // 2a. Euclidean Minimum Spanning Tree guarantees full connectivity and >= 60 deg angles.
+        for &(u, v, _) in &pairs {
+            let ru = uf_find(&mut uf, u);
+            let rv = uf_find(&mut uf, v);
+            if ru != rv {
+                uf[ru] = rv;
+                undirected_edges.push((u, v));
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+        }
+
+        let can_add_chord = |u: usize,
+                             v: usize,
+                             edges: &[(usize, usize)],
+                             adj_list: &[Vec<usize>],
+                             min_angle_rad: f32,
+                             node_clearance: f32,
+                             seg_clearance: f32,
+                             max_degree: usize|
+         -> bool {
+            if u == v || adj_list[u].contains(&v) {
+                return false;
+            }
+            if adj_list[u].len() >= max_degree || adj_list[v].len() >= max_degree {
+                return false;
+            }
+            let pa = positions[u];
+            let pb = positions[v];
+            let dir_uv = (pb - pa).normalize_or_zero();
+            let min_cos = min_angle_rad.cos();
+
+            // Check exit angle separation at both endpoints.
+            for &nbr in &adj_list[u] {
+                let d = (positions[nbr] - pa).normalize_or_zero();
+                if d.dot(dir_uv) > min_cos {
+                    return false;
+                }
+            }
+            for &nbr in &adj_list[v] {
+                let d = (positions[nbr] - pb).normalize_or_zero();
+                if d.dot(-dir_uv) > min_cos {
+                    return false;
+                }
+            }
+
+            // Ensure chord stays clear of every third intersection node.
+            let node_clear_sq = node_clearance * node_clearance;
+            for (w, &pw) in positions.iter().enumerate() {
+                if w != u && w != v && point_segment_dist_sq(pw, pa, pb) < node_clear_sq {
+                    return false;
+                }
+            }
+
+            // Ensure chord never crosses or runs tightly parallel to non-adjacent edges.
+            for &(ea, eb) in edges {
+                if ea == u || ea == v || eb == u || eb == v {
+                    continue;
+                }
+                let pc = positions[ea];
+                let pd = positions[eb];
+                if segments_intersect(pa, pb, pc, pd)
+                    || segment_segment_dist_sq(pa, pb, pc, pd) < seg_clearance * seg_clearance
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // 2b. Eliminate degree-1 dead ends so traffic can circulate cleanly everywhere.
+        let mut node_order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = rng.next_usize(i + 1);
+            node_order.swap(i, j);
+        }
+        for &u in &node_order {
+            if adj[u].len() >= 2 {
+                continue;
+            }
+            let mut candidates: Vec<(usize, f32)> = (0..n)
+                .filter(|&v| v != u)
+                .map(|v| (v, positions[u].distance(positions[v]) * rng.range_f32(0.92, 1.08)))
+                .collect();
+            candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+            let mut added = false;
+            for &(v, _) in &candidates {
+                if can_add_chord(
+                    u,
+                    v,
+                    &undirected_edges,
+                    &adj,
+                    50.0f32.to_radians(),
+                    33.0,
+                    28.0,
+                    4,
+                ) {
+                    undirected_edges.push((u, v));
+                    adj[u].push(v);
+                    adj[v].push(u);
+                    added = true;
+                    break;
+                }
+            }
+            if !added {
+                for &(v, _) in &candidates {
+                    if can_add_chord(
+                        u,
+                        v,
+                        &undirected_edges,
+                        &adj,
+                        36.0f32.to_radians(),
+                        28.0,
+                        24.0,
+                        5,
+                    ) {
+                        undirected_edges.push((u, v));
+                        adj[u].push(v);
+                        adj[v].push(u);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2c. Add extra organic cross-connections & loops up to a compact target edge count.
+        let target_edges = (n + (n + 1) / 2 + rng.next_usize(3)).min(n * 2);
+        let mut weighted_pairs: Vec<(usize, usize, f32)> = pairs
+            .iter()
+            .filter(|&&(u, v, dist)| dist <= 185.0 && !adj[u].contains(&v))
+            .map(|&(u, v, dist)| (u, v, dist * rng.range_f32(0.80, 1.24)))
+            .collect();
+        weighted_pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+        for (u, v, _) in weighted_pairs {
+            if undirected_edges.len() >= target_edges {
+                break;
+            }
+            if can_add_chord(
+                u,
+                v,
+                &undirected_edges,
+                &adj,
+                58.0f32.to_radians(),
+                36.0,
+                30.0,
+                4,
+            ) {
+                undirected_edges.push((u, v));
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+        }
+
+        // 3. Assign curvy cubic Bézier control points (S-curves & sweeping C-curves) with clearance checks.
+        let edge_count = undirected_edges.len();
+        let mut curve_controls: Vec<Option<(Vec2, Vec2)>> = vec![None; edge_count];
+        let mut edge_samples: Vec<Vec<Vec2>> = vec![Vec::new(); edge_count];
+
+        let mut edge_order: Vec<usize> = (0..edge_count).collect();
+        for i in (1..edge_count).rev() {
+            let j = rng.next_usize(i + 1);
+            edge_order.swap(i, j);
+        }
+
+        for &e_idx in &edge_order {
+            let (u, v) = undirected_edges[e_idx];
+            let pa = positions[u];
+            let pb = positions[v];
+            let chord = pb - pa;
+            let len = chord.length().max(1.0);
+            let dir = chord / len;
+            let perp = Vec2::new(-dir.y, dir.x);
+
+            // Pick a primary curve style (S-curve, sweeping C-curve, or asymmetric bend).
+            let roll = rng.next_f32();
+            let sign = if rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
+            let mag1 = rng.range_f32(0.17, 0.29);
+            let mag2 = rng.range_f32(0.17, 0.29);
+            let (base_o1, base_o2) = if roll < 0.48 {
+                (sign * mag1, -sign * mag2) // S-curve
+            } else if roll < 0.90 {
+                (sign * mag1, sign * mag2) // Sweeping C-curve
+            } else {
+                (sign * mag1, sign * rng.range_f32(0.06, 0.14)) // Asymmetric curve
+            };
+            let t1 = rng.range_f32(0.30, 0.40);
+            let t2 = rng.range_f32(0.30, 0.40);
+
+            let candidates = [
+                (base_o1, base_o2, t1, t2),
+                (-base_o1, -base_o2, t1, t2),
+                (base_o1, -base_o2, t1, t2),
+                (-base_o1, base_o2, t1, t2),
+                (base_o1 * 0.72, base_o2 * 0.72, t1, t2),
+                (-base_o1 * 0.72, -base_o2 * 0.72, t1, t2),
+                (base_o1 * 0.48, base_o2 * 0.48, t1, t2),
+                (-base_o1 * 0.48, -base_o2 * 0.48, t1, t2),
+                (base_o1 * 0.25, base_o2 * 0.25, 0.34, 0.34),
+                (0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0),
+            ];
+
+            let mut chosen: Option<(Vec2, Vec2, Vec<Vec2>)> = None;
+            for &(o1, o2, ct1, ct2) in &candidates {
+                let p1 = pa + dir * (ct1 * len) + perp * (o1 * len);
+                let p2 = pb - dir * (ct2 * len) + perp * (o2 * len);
+                let exit_u = (p1 - pa).normalize_or_zero();
+                let exit_v = (p2 - pb).normalize_or_zero();
+
+                // Verify tangent separation at both endpoints against all incident edges.
+                let mut angle_ok = true;
+                for (other_idx, &(ou, ov)) in undirected_edges.iter().enumerate() {
+                    if other_idx == e_idx {
+                        continue;
+                    }
+                    if ou == u || ov == u {
+                        let other_dir = if let Some((op1, op2)) = curve_controls[other_idx] {
+                            let target = if ou == u { op1 } else { op2 };
+                            (target - pa).normalize_or_zero()
+                        } else {
+                            let other_node = if ou == u { ov } else { ou };
+                            (positions[other_node] - pa).normalize_or_zero()
+                        };
+                        let min_deg = if curve_controls[other_idx].is_some() {
+                            48.0f32
+                        } else {
+                            42.0f32
+                        };
+                        if exit_u.dot(other_dir) > min_deg.to_radians().cos() {
+                            angle_ok = false;
+                            break;
+                        }
+                    }
+                    if ou == v || ov == v {
+                        let other_dir = if let Some((op1, op2)) = curve_controls[other_idx] {
+                            let target = if ou == v { op1 } else { op2 };
+                            (target - pb).normalize_or_zero()
+                        } else {
+                            let other_node = if ou == v { ov } else { ou };
+                            (positions[other_node] - pb).normalize_or_zero()
+                        };
+                        let min_deg = if curve_controls[other_idx].is_some() {
+                            48.0f32
+                        } else {
+                            42.0f32
+                        };
+                        if exit_v.dot(other_dir) > min_deg.to_radians().cos() {
+                            angle_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !angle_ok {
+                    continue;
+                }
+
+                // Sample curve and verify smooth turning + node/edge clearances.
+                let mut pts = Vec::with_capacity(13);
+                let mut prev_tan: Option<Vec2> = None;
+                let mut smooth_ok = true;
+                for s in 0..=12 {
+                    let t = s as f32 / 12.0;
+                    pts.push(eval_cubic_position(pa, p1, p2, pb, t));
+                    let deriv = eval_cubic_derivative(pa, p1, p2, pb, t);
+                    if deriv.length_squared() < 1e-4 {
+                        smooth_ok = false;
+                        break;
+                    }
+                    let tan = deriv.normalize();
+                    if let Some(pt) = prev_tan {
+                        if pt.dot(tan) < 0.72 {
+                            smooth_ok = false;
+                            break;
+                        }
+                    }
+                    prev_tan = Some(tan);
+                }
+                if !smooth_ok {
+                    continue;
+                }
+
+                // Clearance against all third nodes.
+                let mut clear_ok = true;
+                for (w, &pw) in positions.iter().enumerate() {
+                    if w == u || w == v {
+                        continue;
+                    }
+                    if pts
+                        .windows(2)
+                        .any(|seg| point_segment_dist_sq(pw, seg[0], seg[1]) < 28.0 * 28.0)
+                    {
+                        clear_ok = false;
+                        break;
+                    }
+                }
+                if !clear_ok {
+                    continue;
+                }
+
+                // Clearance against already-finalized curved roads.
+                for (other_idx, &(ou, ov)) in undirected_edges.iter().enumerate() {
+                    if curve_controls[other_idx].is_none() {
+                        continue;
+                    }
+                    let other_pts = &edge_samples[other_idx];
+                    let shares_u = ou == u || ov == u;
+                    let shares_v = ou == v || ov == v;
+
+                    for s1 in pts.windows(2) {
+                        let m1 = (s1[0] + s1[1]) * 0.5;
+                        if (shares_u && m1.distance(pa) < 22.0)
+                            || (shares_v && m1.distance(pb) < 22.0)
+                        {
+                            continue;
+                        }
+                        for s2 in other_pts.windows(2) {
+                            let m2 = (s2[0] + s2[1]) * 0.5;
+                            if (shares_u && m2.distance(pa) < 22.0)
+                                || (shares_v && m2.distance(pb) < 22.0)
+                            {
+                                continue;
+                            }
+                            if segments_intersect(s1[0], s1[1], s2[0], s2[1])
+                                || segment_segment_dist_sq(s1[0], s1[1], s2[0], s2[1])
+                                    < 25.0 * 25.0
+                            {
+                                clear_ok = false;
+                                break;
+                            }
+                        }
+                        if !clear_ok {
+                            break;
+                        }
+                    }
+                    if !clear_ok {
+                        break;
+                    }
+                }
+
+                if clear_ok {
+                    chosen = Some((p1, p2, pts));
+                    break;
+                }
+            }
+
+            let (p1, p2, pts) = chosen.unwrap_or_else(|| {
+                let p1 = pa.lerp(pb, 1.0 / 3.0);
+                let p2 = pa.lerp(pb, 2.0 / 3.0);
+                let pts = (0..=12)
+                    .map(|s| pa.lerp(pb, s as f32 / 12.0))
+                    .collect();
+                (p1, p2, pts)
+            });
+            curve_controls[e_idx] = Some((p1, p2));
+            edge_samples[e_idx] = pts;
+        }
+
+        // 4. Compute per-node intersection radii & signal basis from finalized curve tangents.
+        let mut node_radii = vec![base_radius; n];
+        let mut node_bases = vec![Vec2::X; n];
+        let mut has_opposite_pair = vec![false; n];
+
+        for u in 0..n {
+            let mut exit_dirs: Vec<Vec2> = Vec::new();
+            let mut min_len = f32::INFINITY;
+            for (e_idx, &(ea, eb)) in undirected_edges.iter().enumerate() {
+                if ea != u && eb != u {
+                    continue;
+                }
+                let (p1, p2) = curve_controls[e_idx].unwrap();
+                let dir = if ea == u {
+                    (p1 - positions[u]).normalize_or_zero()
+                } else {
+                    (p2 - positions[u]).normalize_or_zero()
+                };
+                if dir.length_squared() > 0.5 {
+                    exit_dirs.push(dir);
+                }
+                min_len = min_len.min(positions[ea].distance(positions[eb]));
+            }
+
+            if exit_dirs.len() >= 2 {
+                let mut angles: Vec<f32> =
+                    exit_dirs.iter().map(|d| d.y.atan2(d.x)).collect();
+                angles.sort_by(|a, b| a.total_cmp(b));
+                let mut min_sep = std::f32::consts::TAU;
+                for i in 0..angles.len() {
+                    let next = if i + 1 < angles.len() {
+                        angles[i + 1]
+                    } else {
+                        angles[0] + std::f32::consts::TAU
+                    };
+                    min_sep = min_sep.min(next - angles[i]);
+                }
+                let half_tan = (0.5 * min_sep.clamp(0.45, std::f32::consts::PI)).tan();
+                let needed = (half_corridor_width / half_tan.max(0.25)) + 1.2;
+                let max_allowed = (min_len * 0.24).max(base_radius);
+                node_radii[u] = base_radius
+                    .max(needed)
+                    .clamp(base_radius, max_allowed.min(base_radius + 4.0));
+
+                // Align traffic light axis with the most nearly collinear pair of arms.
+                let mut best_dot = 1.0f32;
+                let mut best_pair = (0usize, 1usize);
+                for i in 0..exit_dirs.len() {
+                    for j in (i + 1)..exit_dirs.len() {
+                        let d = exit_dirs[i].dot(exit_dirs[j]);
+                        if d < best_dot {
+                            best_dot = d;
+                            best_pair = (i, j);
+                        }
+                    }
+                }
+                if best_dot <= -0.45 {
+                    has_opposite_pair[u] = true;
+                    let basis =
+                        (exit_dirs[best_pair.0] - exit_dirs[best_pair.1]).normalize_or_zero();
+                    if basis.length_squared() > 0.5 {
+                        node_bases[u] = basis;
+                    }
+                } else {
+                    node_bases[u] = exit_dirs[0];
+                }
+            }
+        }
+
+        // 5. Assign varied intersection traffic rules tailored to each junction's geometry.
+        let mut graph = Self {
+            nodes: Vec::with_capacity(n),
+            edges: Vec::with_capacity(edge_count * 2),
+            grid_cols: 0,
+            grid_rows: 0,
+            block_spacing: 95.0,
+            lane_width,
+            seed,
+            is_procedural: true,
+            bounds_min: Vec2::ZERO,
+            bounds_max: Vec2::ZERO,
+            geometry_revision: (seed & 0xFFFF_FFFF).wrapping_shl(16) | 1,
+        };
+
+        let mut signal_count = 0usize;
+        for u in 0..n {
+            let deg = adj[u].len();
+            let rb_inner = (node_radii[u] * 0.45).clamp(2.0, 4.5);
+            let rule = if deg <= 2 {
+                TrafficRule::Yield
+            } else if deg == 3 && !has_opposite_pair[u] {
+                let roll = rng.next_f32();
+                if roll < 0.42 {
+                    TrafficRule::Roundabout {
+                        inner_radius: rb_inner,
+                    }
+                } else if roll < 0.74 {
+                    TrafficRule::StopSign {
+                        min_stop_time: 0.45,
+                    }
+                } else {
+                    TrafficRule::Yield
+                }
+            } else {
+                let roll = rng.next_f32();
+                if roll < 0.46 || (signal_count < 2 && u + 2 >= n) {
+                    signal_count += 1;
+                    let init_axis = if rng.next_f32() < 0.5 {
+                        SignalAxis::NorthSouth
+                    } else {
+                        SignalAxis::EastWest
+                    };
+                    let offset = rng.range_f32(0.0, 9.5);
+                    TrafficRule::TrafficLight(TrafficLightState::new(init_axis, offset))
+                } else if roll < 0.72 {
+                    TrafficRule::StopSign {
+                        min_stop_time: 0.45,
+                    }
+                } else if roll < 0.87 {
+                    TrafficRule::Roundabout {
+                        inner_radius: rb_inner,
+                    }
+                } else {
+                    TrafficRule::Yield
+                }
+            };
+
+            let mut node = IntersectionNode::new(u, positions[u], node_radii[u], rule);
+            node.signal_basis = node_bases[u];
+            graph.nodes.push(node);
+        }
+
+        // 6. Create paired opposing curved RoadEdges.
+        for (e_idx, &(u, v)) in undirected_edges.iter().enumerate() {
+            let (p1, p2) = curve_controls[e_idx].unwrap();
+            graph.add_curved_bidirectional_road(u, v, p1, p2, lanes_per_direction, lane_width);
+        }
+
+        // 7. Compute exact world bounds from nodes and curved spline samples.
+        let mut bmin = Vec2::splat(f32::INFINITY);
+        let mut bmax = Vec2::splat(f32::NEG_INFINITY);
+        for node in &graph.nodes {
+            let pad = Vec2::splat(node.radius + 8.0);
+            bmin = bmin.min(node.position - pad);
+            bmax = bmax.max(node.position + pad);
+        }
+        for edge in &graph.edges {
+            for s in 1..8 {
+                let pt = edge.spline.sample_at_t(s as f32 / 8.0).position;
+                bmin = bmin.min(pt);
+                bmax = bmax.max(pt);
+            }
+        }
+        let margin = Vec2::splat(46.0);
+        graph.bounds_min = bmin - margin;
+        graph.bounds_max = bmax + margin;
+
+        graph
+    }
+
+    /// Adds two opposite directed [`RoadEdge`]s connecting `node_a` and `node_b` along a straight line.
+    #[allow(dead_code)]
     pub fn add_bidirectional_road(
         &mut self,
         node_a: NodeId,
@@ -604,7 +1328,36 @@ impl RoadGraph {
         self.add_directed_road(node_b, node_a, lanes_per_direction, lane_width);
     }
 
-    /// Adds a single directed [`RoadEdge`] from `start_node` to `end_node`.
+    /// Adds two opposite directed [`RoadEdge`]s sharing the same cubic Bézier centerline (`p1`, `p2`).
+    pub fn add_curved_bidirectional_road(
+        &mut self,
+        node_a: NodeId,
+        node_b: NodeId,
+        p1: Vec2,
+        p2: Vec2,
+        lanes_per_direction: usize,
+        lane_width: f32,
+    ) {
+        let pos_a = self.nodes[node_a].position;
+        let pos_b = self.nodes[node_b].position;
+        self.add_directed_road_with_spline(
+            node_a,
+            node_b,
+            lanes_per_direction,
+            lane_width,
+            Spline1D::cubic(pos_a, p1, p2, pos_b),
+        );
+        self.add_directed_road_with_spline(
+            node_b,
+            node_a,
+            lanes_per_direction,
+            lane_width,
+            Spline1D::cubic(pos_b, p2, p1, pos_a),
+        );
+    }
+
+    /// Adds a single straight directed [`RoadEdge`] from `start_node` to `end_node`.
+    #[allow(dead_code)]
     pub fn add_directed_road(
         &mut self,
         start_node: NodeId,
@@ -612,9 +1365,27 @@ impl RoadGraph {
         lane_count: usize,
         lane_width: f32,
     ) -> RoadId {
-        assert!(lane_count >= 1, "Roads need at least 1 lane");
         let start_pos = self.nodes[start_node].position;
         let end_pos = self.nodes[end_node].position;
+        self.add_directed_road_with_spline(
+            start_node,
+            end_node,
+            lane_count,
+            lane_width,
+            Spline1D::straight(start_pos, end_pos),
+        )
+    }
+
+    /// Adds a single directed [`RoadEdge`] from `start_node` to `end_node` along a custom [`Spline1D`].
+    pub fn add_directed_road_with_spline(
+        &mut self,
+        start_node: NodeId,
+        end_node: NodeId,
+        lane_count: usize,
+        lane_width: f32,
+        spline: Spline1D,
+    ) -> RoadId {
+        assert!(lane_count >= 1, "Roads need at least 1 lane");
         let id = self.edges.len();
 
         let lanes = (0..lane_count)
@@ -641,7 +1412,7 @@ impl RoadGraph {
             start_node,
             end_node,
             lanes,
-            spline: Spline1D::straight(start_pos, end_pos),
+            spline,
         };
 
         self.edges.push(edge);
@@ -681,11 +1452,9 @@ impl RoadGraph {
         Some(node.rule)
     }
 
-    /// World-space bounding box `(min, max)` covering the grid plus one parcel margin.
+    /// World-space bounding box `(min, max)` covering the map plus outer margin.
     pub fn world_bounds(&self) -> (Vec2, Vec2) {
-        let half_w = 0.5 * self.grid_cols as f32 * self.block_spacing;
-        let half_h = 0.5 * self.grid_rows as f32 * self.block_spacing;
-        (Vec2::new(-half_w, -half_h), Vec2::new(half_w, half_h))
+        (self.bounds_min, self.bounds_max)
     }
 
     /// Computes hop-count shortest-path distances from every node to `target` using reverse BFS.
@@ -717,6 +1486,64 @@ impl RoadGraph {
 
         dist
     }
+}
+
+/// Squared Euclidean distance from point `p` to closed line segment `ab`.
+#[inline]
+pub(crate) fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-6 {
+        return p.distance_squared(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance_squared(a + ab * t)
+}
+
+#[inline]
+fn cross2d(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+/// Returns true if closed 2D line segments `ab` and `cd` intersect.
+fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let ab = b - a;
+    let cd = d - c;
+    let d1 = cross2d(ab, c - a);
+    let d2 = cross2d(ab, d - a);
+    let d3 = cross2d(cd, a - c);
+    let d4 = cross2d(cd, b - c);
+
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+
+    let eps = 1e-4;
+    (d1.abs() <= eps && on_segment(a, b, c))
+        || (d2.abs() <= eps && on_segment(a, b, d))
+        || (d3.abs() <= eps && on_segment(c, d, a))
+        || (d4.abs() <= eps && on_segment(c, d, b))
+}
+
+#[inline]
+fn on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    p.x >= a.x.min(b.x) - 1e-4
+        && p.x <= a.x.max(b.x) + 1e-4
+        && p.y >= a.y.min(b.y) - 1e-4
+        && p.y <= a.y.max(b.y) + 1e-4
+}
+
+/// Squared minimum distance between closed segments `ab` and `cd`.
+pub(crate) fn segment_segment_dist_sq(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f32 {
+    if segments_intersect(a, b, c, d) {
+        return 0.0;
+    }
+    point_segment_dist_sq(a, c, d)
+        .min(point_segment_dist_sq(b, c, d))
+        .min(point_segment_dist_sq(c, a, b))
+        .min(point_segment_dist_sq(d, a, b))
 }
 
 #[cfg(test)]
@@ -758,12 +1585,10 @@ mod tests {
     fn grid_4x4_single_lane_topology_and_mixed_edge_upgrade_ready() {
         let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         assert_eq!(graph.nodes.len(), 16);
-        // 4x4 grid has 24 undirected edges -> 48 directed RoadEdges.
         assert_eq!(graph.edges.len(), 48);
         assert!(graph.edges.iter().all(|e| e.lanes.len() == 1));
         assert!((graph.nodes[0].radius - (graph.lane_width + 2.4)).abs() < 1e-4);
 
-        // Verify right-hand lane offsets oppose each other on bidirectional pairs.
         let east = graph
             .edges
             .iter()
@@ -776,15 +1601,12 @@ mod tests {
             .unwrap();
         let p_east = east.sample_lane(east.length() * 0.5, 0).position;
         let p_west = west.sample_lane(west.length() * 0.5, 0).position;
-        // Eastbound lane sits south (+Y) of centerline; westbound lane sits north (-Y).
         assert!(p_east.y > p_west.y);
 
-        // Adding a multi-lane directed edge expands connecting node radii cleanly.
         let extra_id = graph.add_directed_road(0, 4, 2, graph.lane_width);
         assert_eq!(graph.edges[extra_id].lanes.len(), 2);
         assert!((graph.nodes[0].radius - (2.0 * graph.lane_width + 2.4)).abs() < 1e-4);
         assert!((graph.nodes[4].radius - (2.0 * graph.lane_width + 2.4)).abs() < 1e-4);
-        // Unrelated nodes keep the single-lane intersection radius.
         assert!((graph.nodes[15].radius - (graph.lane_width + 2.4)).abs() < 1e-4);
     }
 
@@ -868,5 +1690,100 @@ mod tests {
             graph.cycle_intersection_rule(0),
             Some(TrafficRule::StopSign { .. })
         ));
+    }
+
+    #[test]
+    fn organic_map_is_deterministic_curvy_connected_and_varies_by_seed() {
+        let seed_a = hash_seed("harbor-7");
+        let seed_b = hash_seed("canyon-99");
+        assert_ne!(seed_a, seed_b);
+
+        let g1 = RoadGraph::new_organic(seed_a, 2);
+        let g1_repeat = RoadGraph::new_organic(seed_a, 2);
+        let g2 = RoadGraph::new_organic(seed_b, 2);
+
+        // Identical seeds produce identical node positions, curves, and rules.
+        assert_eq!(g1.nodes.len(), g1_repeat.nodes.len());
+        assert_eq!(g1.edges.len(), g1_repeat.edges.len());
+        for (na, nb) in g1.nodes.iter().zip(g1_repeat.nodes.iter()) {
+            assert_eq!(na.position.x.to_bits(), nb.position.x.to_bits());
+            assert_eq!(na.position.y.to_bits(), nb.position.y.to_bits());
+            assert_eq!(na.radius.to_bits(), nb.radius.to_bits());
+            assert_eq!(na.rule.label(), nb.rule.label());
+        }
+        for (ea, eb) in g1.edges.iter().zip(g1_repeat.edges.iter()) {
+            assert_eq!(ea.start_node, eb.start_node);
+            assert_eq!(ea.end_node, eb.end_node);
+            assert_eq!(ea.spline.p1.x.to_bits(), eb.spline.p1.x.to_bits());
+            assert_eq!(ea.spline.p2.y.to_bits(), eb.spline.p2.y.to_bits());
+        }
+
+        // Different seeds produce distinct layouts.
+        let differs = g1.nodes.len() != g2.nodes.len()
+            || g1
+                .nodes
+                .iter()
+                .zip(g2.nodes.iter())
+                .any(|(a, b)| a.position.distance(b.position) > 1.0);
+        assert!(differs, "Expected distinct seeds to yield distinct maps");
+
+        // Validate compactness, connectivity, curvature, and absence of dead-ends across 40 seeds.
+        for i in 0..40u64 {
+            let s = hash_seed(&format!("test-seed-{i}"));
+            let g = RoadGraph::new_organic(s, 2);
+            assert!(
+                g.nodes.len() >= 8 && g.nodes.len() <= 13,
+                "Unexpected node count {} for seed {i}",
+                g.nodes.len()
+            );
+            assert!(g.edges.len() >= g.nodes.len() * 2);
+
+            // Every node has at least 2 incoming and 2 outgoing roads (no dead ends).
+            for node in &g.nodes {
+                assert!(
+                    node.incoming_roads.len() >= 2 && node.outgoing_roads.len() >= 2,
+                    "Dead-end node {} on seed {i}",
+                    node.id
+                );
+            }
+
+            // Reachability from node 0 via directed edges.
+            let mut visited = vec![false; g.nodes.len()];
+            let mut stack = vec![0usize];
+            visited[0] = true;
+            while let Some(cur) = stack.pop() {
+                for &eid in &g.nodes[cur].outgoing_roads {
+                    let nxt = g.edges[eid].end_node;
+                    if !visited[nxt] {
+                        visited[nxt] = true;
+                        stack.push(nxt);
+                    }
+                }
+            }
+            assert!(visited.iter().all(|&v| v), "Disconnected graph on seed {i}");
+
+            // Majority of roads have meaningful curvature (midpoint offset from chord).
+            let curvy_count = g
+                .edges
+                .iter()
+                .filter(|e| {
+                    let mid = e.spline.sample_at_t(0.5).position;
+                    let q1 = e.spline.sample_at_t(0.25).position;
+                    let q3 = e.spline.sample_at_t(0.75).position;
+                    let a = e.spline.p0;
+                    let b = e.spline.p3;
+                    let max_dev = point_segment_dist_sq(mid, a, b)
+                        .max(point_segment_dist_sq(q1, a, b))
+                        .max(point_segment_dist_sq(q3, a, b))
+                        .sqrt();
+                    max_dev > 3.5
+                })
+                .count();
+            assert!(
+                curvy_count * 2 >= g.edges.len(),
+                "Expected curvy roads on seed {i}, got {curvy_count}/{}",
+                g.edges.len()
+            );
+        }
     }
 }

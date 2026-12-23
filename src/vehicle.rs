@@ -10,50 +10,10 @@ use macroquad::math::Vec2;
 use crate::logistics::{
     BayActivity, CommodityKind, FacilityId, LogisticsWorld, RouteId, BAY_TIMEOUT_SECONDS,
 };
+pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
     sample_hermite_turn, ApproachClearance, LaneIndex, NodeId, RoadGraph, RoadId,
 };
-
-/// Zero-dependency deterministic SplitMix64 PRNG so simulations reproduce identically
-/// on native builds and WebAssembly without extra crates.
-#[derive(Clone, Debug)]
-pub struct DeterministicRng {
-    state: u64,
-}
-
-impl DeterministicRng {
-    pub fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    pub fn next_usize(&mut self, upper_exclusive: usize) -> usize {
-        if upper_exclusive <= 1 {
-            return 0;
-        }
-        (self.next_u64() % upper_exclusive as u64) as usize
-    }
-
-    #[inline]
-    pub fn next_f32(&mut self) -> f32 {
-        let bits = (self.next_u64() >> 40) as u32;
-        bits as f32 / (1u32 << 24) as f32
-    }
-
-    #[inline]
-    pub fn range_f32(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.next_f32()
-    }
-}
 
 /// Parameters governing the Intelligent Driver Model (IDM) car-following behavior.
 #[derive(Clone, Copy, Debug)]
@@ -411,10 +371,22 @@ impl TrafficSimulation {
         let road_trucks_remaining = truck_count.saturating_sub(docked_start_trucks);
         let total_road_vehicles = road_trucks_remaining + ambient_count;
 
-        let mut slots: Vec<(RoadId, LaneIndex)> = Vec::new();
+        let mut slots: Vec<(RoadId, LaneIndex, usize)> = Vec::new();
         for edge in &graph.edges {
-            for lane in &edge.lanes {
-                slots.push((edge.id, lane.index));
+            let start_r = graph.nodes[edge.start_node].radius;
+            let end_r = graph.nodes[edge.end_node].radius;
+            let usable_start = edge.entry_clearance_distance(start_r) + 4.5;
+            let usable_end = edge.stop_line_distance(end_r) - 4.5;
+            let usable_span = (usable_end - usable_start).max(0.0);
+            let cap = if usable_span >= 10.0 {
+                (usable_span / 12.5).floor().max(1.0) as usize
+            } else {
+                0
+            };
+            if cap > 0 {
+                for lane in &edge.lanes {
+                    slots.push((edge.id, lane.index, cap));
+                }
             }
         }
         if slots.is_empty() || total_road_vehicles == 0 {
@@ -428,13 +400,25 @@ impl TrafficSimulation {
         }
 
         let mut per_slot_counts = vec![0usize; slots.len()];
-        for i in 0..total_road_vehicles {
-            per_slot_counts[i % slots.len()] += 1;
+        let mut remaining = total_road_vehicles;
+        let mut made_progress = true;
+        while remaining > 0 && made_progress {
+            made_progress = false;
+            for (slot_idx, &(_, _, cap)) in slots.iter().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                if per_slot_counts[slot_idx] < cap {
+                    per_slot_counts[slot_idx] += 1;
+                    remaining -= 1;
+                    made_progress = true;
+                }
+            }
         }
 
         let mut trucks_spawned_on_road = 0usize;
 
-        for (slot_idx, &(road_id, lane_index)) in slots.iter().enumerate() {
+        for (slot_idx, &(road_id, lane_index, _)) in slots.iter().enumerate() {
             let slot_count = per_slot_counts[slot_idx];
             if slot_count == 0 {
                 continue;
@@ -2097,5 +2081,45 @@ mod tests {
             sim.vehicles[4].as_truck().unwrap().phase,
             TruckPhase::HeadingToSource
         );
+    }
+
+    #[test]
+    fn organic_map_with_truck_and_ambient_delivers_deterministically() {
+        let seed = crate::road_graph::hash_seed("harbor-7");
+        let mut graph_a = RoadGraph::new_organic(seed, 1);
+        let mut logistics_a = LogisticsWorld::new_farm_and_market(&graph_a);
+        let mut sim_a = TrafficSimulation::new(seed ^ 0x9E37_79B9_7F4A_7C15);
+        sim_a.spawn_mixed_fleet(&graph_a, &mut logistics_a, 1, 18);
+
+        let mut graph_b = RoadGraph::new_organic(seed, 1);
+        let mut logistics_b = LogisticsWorld::new_farm_and_market(&graph_b);
+        let mut sim_b = TrafficSimulation::new(seed ^ 0x9E37_79B9_7F4A_7C15);
+        sim_b.spawn_mixed_fleet(&graph_b, &mut logistics_b, 1, 18);
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..(120 * 60) {
+            sim_a.update(&mut graph_a, &mut logistics_a, dt);
+            sim_b.update(&mut graph_b, &mut logistics_b, dt);
+        }
+
+        assert_eq!(sim_a.total_trips_completed, sim_b.total_trips_completed);
+        assert_eq!(
+            logistics_a.destination().total_delivered,
+            logistics_b.destination().total_delivered
+        );
+        assert!(
+            logistics_a.destination().total_delivered >= 5,
+            "Expected deliveries on procedural curvy map, got {}",
+            logistics_a.destination().total_delivered
+        );
+        for (va, vb) in sim_a.vehicles.iter().zip(sim_b.vehicles.iter()) {
+            assert_eq!(va.road_id, vb.road_id);
+            assert_eq!(
+                va.distance_along_road.to_bits(),
+                vb.distance_along_road.to_bits()
+            );
+            let pose = sim_a.vehicle_pose(&graph_a, &logistics_a, va);
+            assert!(pose.position.x.is_finite() && pose.position.y.is_finite());
+        }
     }
 }
