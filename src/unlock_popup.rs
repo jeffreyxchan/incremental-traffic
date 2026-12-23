@@ -475,34 +475,50 @@ impl LevelUnlockPopup {
         if let Some(new_comm) = summary.new_commodity {
             let comm_col = commodity_color(new_comm);
             draw_commodity_glyph(new_comm, rc.x + 16.0, ry - 4.0, 5.0);
+            let banner = if let Some(rec) = summary.new_recipe {
+                format!(
+                    "New Chain Unlocked: {} ({})!",
+                    new_comm.label(),
+                    rec.summary()
+                )
+            } else {
+                format!("New Commodity Unlocked: {}s!", new_comm.label())
+            };
             draw_text(
-                &format!("New Commodity Unlocked: {}s!", new_comm.label()),
+                &banner,
                 rc.x + 28.0,
                 ry,
-                if compact { 13.0 } else { 14.0 },
+                if compact { 12.5 } else { 13.5 },
                 comm_col,
             );
-            ry += if compact { 18.0 } else { 21.0 };
+            ry += if compact { 17.5 } else { 20.5 };
         }
 
         for (name, kind, comm) in &summary.added_facilities {
             draw_commodity_glyph(*comm, rc.x + 16.0, ry - 4.0, 4.2);
-            let kind_tag = match kind {
-                FacilityKind::Source => "Source",
-                FacilityKind::Destination => "Destination",
-            };
             let detail = match kind {
-                FacilityKind::Source => format!("{name} ({kind_tag} - click node to add trucks)"),
-                FacilityKind::Destination => format!("{name} ({kind_tag} - accepts {}s)", comm.label()),
+                FacilityKind::Source => {
+                    format!("{name} (Source - produces {}s)", comm.label())
+                }
+                FacilityKind::Processor => {
+                    if let Some(rec) = comm.recipe() {
+                        format!("{name} (Processor - {})", rec.summary())
+                    } else {
+                        format!("{name} (Processor)")
+                    }
+                }
+                FacilityKind::Destination => {
+                    format!("{name} (Destination - accepts {}s)", comm.label())
+                }
             };
             draw_text(
                 &detail,
                 rc.x + 27.0,
                 ry,
-                if compact { 12.5 } else { 13.5 },
+                if compact { 12.0 } else { 13.0 },
                 title_color,
             );
-            ry += if compact { 16.5 } else { 19.5 };
+            ry += if compact { 15.5 } else { 18.0 };
         }
 
         for route_label in &summary.added_routes {
@@ -510,10 +526,10 @@ impl LevelUnlockPopup {
                 &format!("Route: {route_label}"),
                 rc.x + 14.0,
                 ry,
-                if compact { 12.0 } else { 13.0 },
+                if compact { 11.5 } else { 12.5 },
                 muted_color,
             );
-            ry += if compact { 15.5 } else { 18.0 };
+            ry += if compact { 14.5 } else { 16.5 };
         }
 
         // Delivery Goals Updated card
@@ -533,9 +549,9 @@ impl LevelUnlockPopup {
         let prev_text = format!(
             "Previous (Goal {}):  {}",
             summary.previous_level,
-            format_goal_targets(summary.previous_goal)
+            format_goal_targets(summary.previous_goal, &summary.active_chains)
         );
-        draw_text(&prev_text, gc.x + 12.0, gy, if compact { 12.5 } else { 13.5 }, muted_color);
+        draw_text(&prev_text, gc.x + 12.0, gy, if compact { 12.0 } else { 13.0 }, muted_color);
         let met_w = measure_text("MET", None, 12, 1.0).width;
         draw_text(
             "MET",
@@ -565,25 +581,37 @@ impl LevelUnlockPopup {
         let next_text = format!(
             "New Target (Goal {}):  {}",
             summary.new_level,
-            format_goal_targets(summary.new_goal)
+            format_goal_targets(summary.new_goal, &summary.active_chains)
         );
+        let next_font = if next_text.len() > 54 {
+            if compact { 11.0 } else { 12.0 }
+        } else if compact {
+            12.5
+        } else {
+            13.5
+        };
         draw_text(
             &next_text,
             next_box.x + 8.0,
             next_box.y + next_box.h * 0.5 + 4.5,
-            if compact { 13.0 } else { 14.0 },
+            next_font,
             title_color,
         );
         gy = next_box.y + next_box.h + if compact { 15.0 } else { 18.0 };
 
-        let delta_text = format_goal_delta(summary.previous_goal, summary.new_goal);
-        draw_text(
-            &delta_text,
-            gc.x + 12.0,
-            gy,
-            if compact { 12.0 } else { 12.5 },
-            amber_color,
+        let delta_text = format_goal_delta(
+            summary.previous_goal,
+            summary.new_goal,
+            &summary.active_chains,
         );
+        let delta_font = if delta_text.len() > 54 {
+            if compact { 11.0 } else { 11.5 }
+        } else if compact {
+            12.0
+        } else {
+            12.5
+        };
+        draw_text(&delta_text, gc.x + 12.0, gy, delta_font, amber_color);
 
         // Footer bar + Continue button
         let ft = layout.footer;
@@ -641,10 +669,8 @@ impl LevelUnlockPopup {
 }
 
 fn commodity_color(kind: CommodityKind) -> Color {
-    match kind {
-        CommodityKind::Circle => Color::new(0.98, 0.72, 0.24, 1.0),
-        CommodityKind::Square => Color::new(0.72, 0.50, 0.98, 1.0),
-    }
+    let ac = kind.accent_rgb();
+    Color::new(ac[0], ac[1], ac[2], 1.0)
 }
 
 fn draw_commodity_glyph(kind: CommodityKind, cx: f32, cy: f32, radius: f32) {
@@ -654,35 +680,84 @@ fn draw_commodity_glyph(kind: CommodityKind, cx: f32, cy: f32, radius: f32) {
         CommodityKind::Square => {
             draw_rectangle(cx - radius, cy - radius, radius * 2.0, radius * 2.0, col);
         }
+        CommodityKind::Triangle => {
+            let h = radius * 1.1;
+            draw_triangle(
+                Vec2::new(cx, cy - h),
+                Vec2::new(cx - h, cy + h * 0.78),
+                Vec2::new(cx + h, cy + h * 0.78),
+                col,
+            );
+        }
+        CommodityKind::Ring => {
+            draw_circle_lines(cx, cy, radius * 0.92, (radius * 0.42).max(1.5), col);
+        }
+        CommodityKind::Block | CommodityKind::Engine => {
+            draw_rectangle(cx - radius, cy - radius, radius * 2.0, radius * 2.0, col);
+            let inner = radius * 0.45;
+            draw_rectangle(
+                cx - inner,
+                cy - inner,
+                inner * 2.0,
+                inner * 2.0,
+                Color::new(0.08, 0.11, 0.16, 0.95),
+            );
+        }
+        CommodityKind::Prism | CommodityKind::Alloy => {
+            draw_poly(cx, cy, 4, radius * 1.12, 0.0, col);
+        }
+        CommodityKind::Module | CommodityKind::Core => {
+            draw_poly(cx, cy, 6, radius * 1.05, 0.0, col);
+        }
+        CommodityKind::Beacon | CommodityKind::Optics => {
+            draw_poly(cx, cy, 4, radius * 1.18, 0.0, col);
+            draw_poly(cx, cy, 4, radius * 0.86, 45.0, col);
+        }
+        CommodityKind::Gear | CommodityKind::Turbine | CommodityKind::Dynamo => {
+            draw_poly(cx, cy, 8, radius * 1.05, 0.0, col);
+            draw_circle(cx, cy, radius * 0.38, Color::new(0.08, 0.11, 0.16, 0.95));
+        }
     }
 }
 
-fn format_goal_targets(goal: ProgressionGoal) -> String {
-    match (
-        goal.circles_per_minute > 0.0,
-        goal.squares_per_minute > 0.0,
-    ) {
-        (true, true) => format!(
-            "{:.0} Circles/min  +  {:.0} Squares/min",
-            goal.circles_per_minute, goal.squares_per_minute
-        ),
-        (true, false) => format!("{:.0} Circles/min", goal.circles_per_minute),
-        (false, true) => format!("{:.0} Squares/min", goal.squares_per_minute),
-        (false, false) => "None (Freeplay)".to_owned(),
-    }
+fn chain_label_at(chains: &[CommodityKind], slot: usize) -> String {
+    chains
+        .get(slot)
+        .map(|c| c.short_tag().to_owned())
+        .unwrap_or_else(|| format!("C{}", slot + 1))
 }
 
-fn format_goal_delta(prev: ProgressionGoal, next: ProgressionGoal) -> String {
-    let dc = next.circles_per_minute - prev.circles_per_minute;
-    let ds = next.squares_per_minute - prev.squares_per_minute;
+fn format_goal_targets(goal: ProgressionGoal, chains: &[CommodityKind]) -> String {
     let mut parts = Vec::new();
-    if dc.abs() >= 0.05 {
-        let sign = if dc >= 0.0 { "+" } else { "" };
-        parts.push(format!("{sign}{dc:.0} Circles/min"));
+    for (i, &req) in goal.targets_per_minute.iter().enumerate() {
+        if req > 0.0 {
+            let tag = chains
+                .get(i)
+                .map(|c| c.label().to_owned())
+                .unwrap_or_else(|| format!("Chain {}", i + 1));
+            parts.push(format!("{req:.1} {tag}/m"));
+        }
     }
-    if ds.abs() >= 0.05 {
-        let sign = if ds >= 0.0 { "+" } else { "" };
-        parts.push(format!("{sign}{ds:.0} Squares/min"));
+    if parts.is_empty() {
+        "None (Freeplay)".to_owned()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+fn format_goal_delta(
+    prev: ProgressionGoal,
+    next: ProgressionGoal,
+    chains: &[CommodityKind],
+) -> String {
+    let mut parts = Vec::new();
+    for i in 0..next.targets_per_minute.len() {
+        let diff = next.targets_per_minute[i] - prev.targets_per_minute[i];
+        if diff.abs() >= 0.05 {
+            let sign = if diff >= 0.0 { "+" } else { "" };
+            let tag = chain_label_at(chains, i);
+            parts.push(format!("{sign}{diff:.1} {tag}/m"));
+        }
     }
     if parts.is_empty() {
         "Rate targets unchanged".to_owned()
@@ -711,38 +786,12 @@ mod tests {
             LevelUnlockSummary {
                 previous_level: 1,
                 new_level: 2,
-                previous_goal: ProgressionGoal {
-                    circles_per_minute: 3.0,
-                    squares_per_minute: 0.0,
-                },
-                new_goal: ProgressionGoal {
-                    circles_per_minute: 6.0,
-                    squares_per_minute: 0.0,
-                },
+                previous_goal: ProgressionGoal::from_targets([3.0, 0.0, 0.0, 0.0]),
+                new_goal: ProgressionGoal::from_targets([6.0, 3.0, 0.0, 0.0]),
+                active_chains: vec![CommodityKind::Circle, CommodityKind::Block],
                 unlocked_intersections: true,
-                new_commodity: None,
-                added_facilities: vec![(
-                    "Circle Farm 3".to_owned(),
-                    FacilityKind::Source,
-                    CommodityKind::Circle,
-                )],
-                added_routes: vec!["Circle Farm 3 -> Market".to_owned()],
-                new_nodes_count: 5,
-                new_roads_count: 7,
-            },
-            LevelUnlockSummary {
-                previous_level: 2,
-                new_level: 3,
-                previous_goal: ProgressionGoal {
-                    circles_per_minute: 6.0,
-                    squares_per_minute: 0.0,
-                },
-                new_goal: ProgressionGoal {
-                    circles_per_minute: 9.0,
-                    squares_per_minute: 3.0,
-                },
-                unlocked_intersections: false,
-                new_commodity: Some(CommodityKind::Square),
+                new_commodity: Some(CommodityKind::Block),
+                new_recipe: CommodityKind::Block.recipe(),
                 added_facilities: vec![
                     (
                         "Square Farm 1".to_owned(),
@@ -750,34 +799,97 @@ mod tests {
                         CommodityKind::Square,
                     ),
                     (
+                        "Block Press".to_owned(),
+                        FacilityKind::Processor,
+                        CommodityKind::Block,
+                    ),
+                    (
                         "Train Station".to_owned(),
                         FacilityKind::Destination,
-                        CommodityKind::Square,
+                        CommodityKind::Block,
                     ),
                 ],
-                added_routes: vec!["Square Farm 1 -> Train Station".to_owned()],
+                added_routes: vec![
+                    "Square Farm 1 -> Block Press".to_owned(),
+                    "Block Press -> Train Station".to_owned(),
+                ],
+                new_nodes_count: 5,
+                new_roads_count: 7,
+            },
+            LevelUnlockSummary {
+                previous_level: 2,
+                new_level: 3,
+                previous_goal: ProgressionGoal::from_targets([6.0, 3.0, 0.0, 0.0]),
+                new_goal: ProgressionGoal::from_targets([8.5, 4.0, 2.5, 0.0]),
+                active_chains: vec![
+                    CommodityKind::Circle,
+                    CommodityKind::Block,
+                    CommodityKind::Core,
+                ],
+                unlocked_intersections: false,
+                new_commodity: Some(CommodityKind::Core),
+                new_recipe: CommodityKind::Core.recipe(),
+                added_facilities: vec![
+                    (
+                        "Circle Farm 3".to_owned(),
+                        FacilityKind::Source,
+                        CommodityKind::Circle,
+                    ),
+                    (
+                        "Core Plant".to_owned(),
+                        FacilityKind::Processor,
+                        CommodityKind::Core,
+                    ),
+                    (
+                        "Spaceport".to_owned(),
+                        FacilityKind::Destination,
+                        CommodityKind::Core,
+                    ),
+                ],
+                added_routes: vec![
+                    "Block Press -> Core Plant".to_owned(),
+                    "Circle Farm 3 -> Core Plant".to_owned(),
+                    "Core Plant -> Spaceport".to_owned(),
+                ],
                 new_nodes_count: 6,
                 new_roads_count: 8,
             },
             LevelUnlockSummary {
                 previous_level: 3,
                 new_level: 4,
-                previous_goal: ProgressionGoal {
-                    circles_per_minute: 9.0,
-                    squares_per_minute: 3.0,
-                },
-                new_goal: ProgressionGoal {
-                    circles_per_minute: 12.0,
-                    squares_per_minute: 6.0,
-                },
+                previous_goal: ProgressionGoal::from_targets([8.5, 4.0, 2.5, 0.0]),
+                new_goal: ProgressionGoal::from_targets([11.0, 5.5, 3.5, 2.5]),
+                active_chains: vec![
+                    CommodityKind::Circle,
+                    CommodityKind::Block,
+                    CommodityKind::Core,
+                    CommodityKind::Beacon,
+                ],
                 unlocked_intersections: false,
-                new_commodity: None,
-                added_facilities: vec![(
-                    "Square Farm 2".to_owned(),
-                    FacilityKind::Source,
-                    CommodityKind::Square,
-                )],
-                added_routes: vec!["Square Farm 2 -> Train Station".to_owned()],
+                new_commodity: Some(CommodityKind::Beacon),
+                new_recipe: CommodityKind::Beacon.recipe(),
+                added_facilities: vec![
+                    (
+                        "Triangle Farm 1".to_owned(),
+                        FacilityKind::Source,
+                        CommodityKind::Triangle,
+                    ),
+                    (
+                        "Beacon Lab".to_owned(),
+                        FacilityKind::Processor,
+                        CommodityKind::Beacon,
+                    ),
+                    (
+                        "Harbor Port".to_owned(),
+                        FacilityKind::Destination,
+                        CommodityKind::Beacon,
+                    ),
+                ],
+                added_routes: vec![
+                    "Circle Farm 2 -> Beacon Lab".to_owned(),
+                    "Triangle Farm 1 -> Beacon Lab".to_owned(),
+                    "Beacon Lab -> Harbor Port".to_owned(),
+                ],
                 new_nodes_count: 4,
                 new_roads_count: 6,
             },

@@ -30,8 +30,8 @@ use intersection_dialog::{
 };
 use intersection_menu::{is_rule_unlocked, IntersectionMenu};
 use logistics::{
-    CommodityKind, ExpansionStepKind, FacilityId, FacilityKind, LevelUnlockSummary, LogisticsWorld,
-    ProgressionGoal, TruckType, BAY_TIMEOUT_SECONDS,
+    CommodityKind, FacilityId, FacilityKind, LevelUnlockSummary, LogisticsWorld, ProgressionGoal,
+    TruckType, BAY_TIMEOUT_SECONDS,
 };
 use menu::{
     draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
@@ -420,26 +420,47 @@ fn top_left_hud_rect(has_hover_hint: bool) -> Rect {
     Rect::new(14.0, 14.0, 344.0, panel_h)
 }
 
+fn commodity_hud_color(commodity: CommodityKind) -> Color {
+    let [r, g, b] = commodity.accent_rgb();
+    Color::new(r, g, b, 1.0)
+}
+
 fn ordered_active_commodities(logistics: &LogisticsWorld) -> Vec<CommodityKind> {
-    let mut kinds = Vec::with_capacity(2);
-    if logistics.has_commodity(logistics.starting_commodity) {
-        kinds.push(logistics.starting_commodity);
-    }
-    for candidate in [CommodityKind::Circle, CommodityKind::Square] {
-        if candidate != logistics.starting_commodity && logistics.has_commodity(candidate) {
-            kinds.push(candidate);
-        }
-    }
-    kinds
+    logistics.active_destination_commodities()
 }
 
 fn supply_chains_hud_height(logistics: &LogisticsWorld) -> f32 {
-    let mut h = 34.0 + 96.0 + 12.0;
-    for kind in ordered_active_commodities(logistics) {
-        let src_count = logistics.sources_for(kind).len();
-        h += 20.0 + src_count as f32 * 18.0 + 18.0 + 12.0;
+    let active_kinds = ordered_active_commodities(logistics);
+    let compact = active_kinds.len() >= 3;
+    let line_step = if compact { 15.5 } else { 18.0 };
+    let div_step = if compact { 22.0 } else { 28.0 };
+    let mut y = 148.0;
+    for &kind in &active_kinds {
+        if logistics.destination_for(kind).is_none() {
+            continue;
+        }
+        y += line_step;
+        if let Some(proc_fac) = logistics.processor_for(kind) {
+            y += line_step;
+            if compact {
+                y += line_step;
+            } else {
+                let feed_routes = logistics
+                    .routes
+                    .iter()
+                    .filter(|r| r.dest_id == proc_fac.id)
+                    .count();
+                y += feed_routes as f32 * line_step + line_step;
+            }
+        } else if compact {
+            y += 2.0 * line_step;
+        } else {
+            let src_count = logistics.sources_for(kind).len();
+            y += src_count as f32 * line_step + line_step;
+        }
+        y += div_step - line_step;
     }
-    h + 88.0
+    y + 76.0
 }
 
 fn top_right_hud_rect_for_width(
@@ -497,7 +518,7 @@ fn expand_button_rect() -> Rect {
     expand_button_rect_for_size(screen_width(), screen_height())
 }
 
-/// Draws crisp screen-space facility badges anchored cleanly beside the Source & Destination pads.
+/// Draws crisp screen-space facility badges anchored cleanly beside the Source, Processor & Destination pads.
 fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
     for facility in &logistics.facilities {
         let anchor_world = facility.to_world(Vec2::new(facility.block_size * 0.5 - 2.5, 0.0));
@@ -512,12 +533,7 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
             continue;
         }
 
-        let accent = match (facility.kind, facility.commodity) {
-            (FacilityKind::Source, CommodityKind::Circle) => Color::new(0.30, 0.96, 0.58, 1.0),
-            (FacilityKind::Source, CommodityKind::Square) => Color::new(0.36, 0.78, 1.0, 1.0),
-            (FacilityKind::Destination, CommodityKind::Circle) => Color::new(0.98, 0.76, 0.24, 1.0),
-            (FacilityKind::Destination, CommodityKind::Square) => Color::new(0.78, 0.56, 1.0, 1.0),
-        };
+        let accent = commodity_hud_color(facility.commodity);
         let tag = match facility.kind {
             FacilityKind::Source => format!(
                 "{} {}/{}",
@@ -525,6 +541,35 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
                 facility.inventory,
                 facility.max_inventory
             ),
+            FacilityKind::Processor => {
+                if let Some(recipe) = facility.recipe {
+                    if recipe.inputs[1].is_some() {
+                        format!(
+                            "{} {}+{} -> {}/{}",
+                            facility.name.to_uppercase(),
+                            facility.input_inventories[0],
+                            facility.input_inventories[1],
+                            facility.inventory,
+                            facility.max_inventory
+                        )
+                    } else {
+                        format!(
+                            "{} IN:{} OUT:{}/{}",
+                            facility.name.to_uppercase(),
+                            facility.input_inventories[0],
+                            facility.inventory,
+                            facility.max_inventory
+                        )
+                    }
+                } else {
+                    format!(
+                        "{} {}/{}",
+                        facility.name.to_uppercase(),
+                        facility.inventory,
+                        facility.max_inventory
+                    )
+                }
+            }
             FacilityKind::Destination => {
                 format!("{} {}", facility.name.to_uppercase(), facility.total_delivered)
             }
@@ -695,17 +740,9 @@ fn draw_hud(
     };
     draw_text(&seed_label, panel_x + 12.0, panel_y + 136.0, 15.0, accent_color);
 
-    let square_farm_color = Color::new(0.36, 0.78, 1.0, 1.0);
-    let station_color = Color::new(0.78, 0.56, 1.0, 1.0);
-
     if let Some(fid) = hovered_facility {
         let fac = &logistics.facilities[fid];
-        let col = match (fac.kind, fac.commodity) {
-            (FacilityKind::Source, CommodityKind::Circle) => farm_color,
-            (FacilityKind::Source, CommodityKind::Square) => square_farm_color,
-            (FacilityKind::Destination, CommodityKind::Circle) => market_color,
-            (FacilityKind::Destination, CommodityKind::Square) => station_color,
-        };
+        let col = commodity_hud_color(fac.commodity);
         draw_text(
             &format!("{}  (Click to open menu)", fac.name),
             panel_x + 12.0,
@@ -755,8 +792,6 @@ fn draw_hud(
 
     // --- Top-Right Delivery Rate & Dynamic Supply Chains Card ---
     let trucks = sim.truck_summary();
-    let circle_rate = logistics.delivery_rate_for(CommodityKind::Circle);
-    let square_rate = logistics.delivery_rate_for(CommodityKind::Square);
     let active_kinds = ordered_active_commodities(logistics);
 
     let top_right = top_right_hud_rect(top_left, logistics);
@@ -826,10 +861,8 @@ fn draw_hud(
 
         // Highlighted Smoothed Delivery Rate & Active Goal box (dynamic for unlocked commodities)
         let primary_kind = active_kinds.first().copied().unwrap_or(CommodityKind::Circle);
-        let rate_border = match primary_kind {
-            CommodityKind::Circle => Color::new(0.98, 0.76, 0.24, 0.55),
-            CommodityKind::Square => Color::new(0.78, 0.56, 1.0, 0.55),
-        };
+        let [br, bg, bb] = primary_kind.accent_rgb();
+        let rate_border = Color::new(br, bg, bb, 0.55);
         let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 96.0);
         draw_rectangle(
             rate_box.x,
@@ -846,20 +879,14 @@ fn draw_hud(
             1.0,
             rate_border,
         );
-        let c_rate = circle_rate.circles_per_minute;
-        let s_rate = square_rate.circles_per_minute;
         if active_kinds.len() <= 1 {
             let primary_rate = logistics.delivery_rate_for(primary_kind).circles_per_minute;
-            let rate_col = match primary_kind {
-                CommodityKind::Circle => market_color,
-                CommodityKind::Square => station_color,
-            };
             draw_text(
                 &format!("{}s: {:.1}/min", primary_kind.label(), primary_rate),
                 rate_box.x + 10.0,
                 rate_box.y + 20.0,
                 15.5,
-                rate_col,
+                commodity_hud_color(primary_kind),
             );
             draw_text(
                 "(smoothed)",
@@ -868,21 +895,43 @@ fn draw_hud(
                 13.0,
                 muted_color,
             );
-        } else {
+        } else if active_kinds.len() == 2 {
+            let k0 = active_kinds[0];
+            let k1 = active_kinds[1];
             draw_text(
-                &format!("Circles: {:.1}/min", c_rate),
+                &format!(
+                    "{}s: {:.1}/min",
+                    k0.label(),
+                    logistics.delivery_rate_for(k0).circles_per_minute
+                ),
                 rate_box.x + 10.0,
                 rate_box.y + 20.0,
-                15.5,
-                market_color,
+                15.0,
+                commodity_hud_color(k0),
             );
             draw_text(
-                &format!("Squares: {:.1}/min", s_rate),
-                rate_box.x + 178.0,
+                &format!(
+                    "{}s: {:.1}/min",
+                    k1.label(),
+                    logistics.delivery_rate_for(k1).circles_per_minute
+                ),
+                rate_box.x + 182.0,
                 rate_box.y + 20.0,
-                15.5,
-                station_color,
+                15.0,
+                commodity_hud_color(k1),
             );
+        } else {
+            let col_w = (rate_box.w - 16.0) / active_kinds.len() as f32;
+            for (slot, &k) in active_kinds.iter().enumerate() {
+                let r = logistics.delivery_rate_for(k).circles_per_minute;
+                draw_text(
+                    &format!("{} {:.1}/m", k.short_tag(), r),
+                    rate_box.x + 8.0 + slot as f32 * col_w,
+                    rate_box.y + 19.5,
+                    12.5,
+                    commodity_hud_color(k),
+                );
+            }
         }
 
         draw_line(
@@ -947,34 +996,35 @@ fn draw_hud(
                         farm_color,
                     )
                 } else {
-                    let pct = goal.progress(c_rate, s_rate);
-                    let title = format!("GOAL {}/4: {}", idx + 1, format_goal_summary(goal));
-                    let detail = if goal.circles_per_minute > 0.0 && goal.squares_per_minute > 0.0
-                    {
+                    let rates = logistics.goal_rates_array();
+                    let active_slots = active_kinds.len().max(1);
+                    let pct = goal.progress_for_rates(rates, active_slots);
+                    let title = format!(
+                        "GOAL {}/4: {}",
+                        idx + 1,
+                        format_goal_summary(goal, &active_kinds)
+                    );
+                    let rows = logistics.active_goal_rows(goal);
+                    let detail = if rows.is_empty() {
+                        "Goal target is 0 (ready!)".to_owned()
+                    } else if rows.len() == 1 {
+                        let (k, cur, tgt) = rows[0];
                         format!(
-                            "C {:.1}/{}   S {:.1}/{}   ({:.0}%)",
-                            c_rate,
-                            format_goal_num(goal.circles_per_minute),
-                            s_rate,
-                            format_goal_num(goal.squares_per_minute),
-                            pct * 100.0
-                        )
-                    } else if goal.circles_per_minute > 0.0 {
-                        format!(
-                            "Progress: {:.1} / {} circles/min  ({:.0}%)",
-                            c_rate,
-                            format_goal_num(goal.circles_per_minute),
-                            pct * 100.0
-                        )
-                    } else if goal.squares_per_minute > 0.0 {
-                        format!(
-                            "Progress: {:.1} / {} squares/min  ({:.0}%)",
-                            s_rate,
-                            format_goal_num(goal.squares_per_minute),
+                            "Progress: {:.1} / {} {}/min  ({:.0}%)",
+                            cur,
+                            format_goal_num(tgt),
+                            k.plural_lower(),
                             pct * 100.0
                         )
                     } else {
-                        "Goal target is 0 (ready!)".to_owned()
+                        let joined = rows
+                            .into_iter()
+                            .map(|(k, cur, tgt)| {
+                                format!("{} {:.1}/{}", k.short_tag(), cur, format_goal_num(tgt))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("{joined} ({:.0}%)", pct * 100.0)
                     };
                     let col = if pct >= 0.999 {
                         farm_color
@@ -1026,7 +1076,6 @@ fn draw_hud(
         }
 
         let describe_single_truck = |commodity: CommodityKind,
-                                     dest_short: &str,
                                      src_col: Color,
                                      dst_col: Color|
          -> Option<(String, Color)> {
@@ -1035,9 +1084,16 @@ fn draw_hud(
                 .iter()
                 .filter_map(|v| v.as_truck())
                 .find(|t| t.commodity == commodity)?;
+            let src_label = logistics.facilities[truck.source_id].commodity.short_tag();
+            let dst_label = if logistics.facilities[truck.dest_id].kind == FacilityKind::Processor
+            {
+                logistics.facilities[truck.dest_id].commodity.short_tag()
+            } else {
+                "Dest"
+            };
             let (label, col) = match truck.phase {
                 TruckPhase::HeadingToSource => (
-                    format!("Truck: -> Farm ({}/{})", truck.cargo, truck.max_load),
+                    format!("Truck: -> {src_label} ({}/{})", truck.cargo, truck.max_load),
                     muted_color,
                 ),
                 TruckPhase::LoadingAtSource {
@@ -1055,10 +1111,7 @@ fn draw_hud(
                     src_col,
                 ),
                 TruckPhase::HeadingToDestination => (
-                    format!(
-                        "Truck: -> {} ({}/{})",
-                        dest_short, truck.cargo, truck.max_load
-                    ),
+                    format!("Truck: -> {dst_label} ({}/{})", truck.cargo, truck.max_load),
                     dst_col,
                 ),
                 TruckPhase::UnloadingAtDestination {
@@ -1093,7 +1146,7 @@ fn draw_hud(
                 } => (
                     format!(
                         "Truck: Dispatch -> {} ({}/{})",
-                        if next_phase_to_dest { dest_short } else { "Farm" },
+                        if next_phase_to_dest { dst_label } else { src_label },
                         truck.cargo,
                         truck.max_load
                     ),
@@ -1103,15 +1156,16 @@ fn draw_hud(
             Some((label, col))
         };
 
-        let mut cursor_y = log_y + 149.0;
+        let compact = active_kinds.len() >= 3;
+        let line_step = if compact { 15.5 } else { 18.0 };
+        let div_step = if compact { 22.0 } else { 28.0 };
+        let mut cursor_y = log_y + 148.0;
         for kind in &active_kinds {
             let Some(dest_fac) = logistics.destination_for(*kind) else {
                 continue;
             };
-            let (src_col, dst_col, dest_short, dest_letter) = match kind {
-                CommodityKind::Circle => (farm_color, market_color, "Market", "M"),
-                CommodityKind::Square => (square_farm_color, station_color, "Station", "S"),
-            };
+            let dst_col = commodity_hud_color(*kind);
+            let proc_opt = logistics.processor_for(*kind);
 
             draw_text(
                 &format!(
@@ -1123,97 +1177,269 @@ fn draw_hud(
                 ),
                 log_x + 12.0,
                 cursor_y,
-                15.0,
+                if compact { 14.0 } else { 15.0 },
                 dst_col,
             );
-            cursor_y += 18.0;
+            cursor_y += line_step;
 
-            for src_fac in logistics.sources_for(*kind) {
-                let route_trucks = sim.trucks_on_route(src_fac.id, dest_fac.id);
-                let route_queued = logistics.queued_spawns_for_route(src_fac.id, dest_fac.id);
-                let truck_label = if route_queued > 0 {
-                    format!("{route_trucks} (+{route_queued}Q)")
+            if let Some(proc_fac) = proc_opt {
+                let mut feed_trucks = 0usize;
+                let mut feed_queued = 0usize;
+                let mut feed_routes = 0usize;
+                let in_label = if let Some(recipe) = proc_fac.recipe {
+                    match (recipe.inputs[0], recipe.inputs[1]) {
+                        (Some(a), Some(b)) => format!(
+                            "In:{}+{}({}+{})",
+                            a.commodity.short_tag(),
+                            b.commodity.short_tag(),
+                            proc_fac.input_inventories[0],
+                            proc_fac.input_inventories[1]
+                        ),
+                        (Some(a), None) => format!(
+                            "In:{}({}/{})",
+                            a.commodity.short_tag(),
+                            proc_fac.input_inventories[0],
+                            proc_fac.max_input_inventory
+                        ),
+                        _ => format!(
+                            "In:{}",
+                            proc_fac.input_inventories[0] + proc_fac.input_inventories[1]
+                        ),
+                    }
                 } else {
-                    route_trucks.to_string()
+                    format!(
+                        "In:{}",
+                        proc_fac.input_inventories[0] + proc_fac.input_inventories[1]
+                    )
                 };
-                draw_text(
-                    &format!(
-                        "{} (#{:02})  {:>2}/{} ({:.2}/s)  Trucks: {}",
-                        src_fac.name,
-                        src_fac.host_node,
-                        src_fac.inventory,
-                        src_fac.max_inventory,
-                        src_fac.production_rate,
-                        truck_label
-                    ),
-                    log_x + 12.0,
-                    cursor_y,
-                    14.0,
-                    src_col,
-                );
-                cursor_y += 18.0;
-            }
-
-            let chain_trucks = sim.truck_summary_for_commodity(*kind);
-            let chain_queued = logistics.queued_spawns_for_commodity(*kind);
-            if chain_trucks.total_trucks == 0 && chain_queued == 0 {
-                draw_text(
-                    "Trucks: None assigned (Click hub to add)",
-                    log_x + 12.0,
-                    cursor_y,
-                    13.5,
-                    muted_color,
-                );
-            } else if chain_trucks.total_trucks == 0 {
-                draw_text(
-                    &format!("Trucks: {} queued (waiting for open bay)", chain_queued),
-                    log_x + 12.0,
-                    cursor_y,
-                    13.5,
-                    wait_color,
-                );
-            } else if chain_trucks.total_trucks == 1 && chain_queued == 0 {
-                if let Some((status, col)) =
-                    describe_single_truck(*kind, dest_short, src_col, dst_col)
-                {
-                    draw_text(&status, log_x + 12.0, cursor_y, 14.0, col);
+                for route in &logistics.routes {
+                    if route.dest_id == proc_fac.id {
+                        feed_routes += 1;
+                        feed_trucks += sim.trucks_on_route(route.source_id, route.dest_id);
+                        feed_queued +=
+                            logistics.queued_spawns_for_route(route.source_id, route.dest_id);
+                    }
                 }
-            } else if chain_queued > 0 {
+                let out_trucks = sim.trucks_on_route(proc_fac.id, dest_fac.id);
+                let out_queued = logistics.queued_spawns_for_route(proc_fac.id, dest_fac.id);
+                let proc_col = commodity_hud_color(proc_fac.commodity);
+
                 draw_text(
                     &format!(
-                        "Active ->F:{} L:{} ->{}:{} U:{}  Q:{}  Cargo: {}",
-                        chain_trucks.to_source,
-                        chain_trucks.loading,
-                        dest_letter,
-                        chain_trucks.to_dest,
-                        chain_trucks.unloading,
-                        chain_queued,
-                        chain_trucks.cargo_in_transit
+                        "{} (#{:02}) {}  Out:{}/{} ({:.2}/s)",
+                        proc_fac.name,
+                        proc_fac.host_node,
+                        in_label,
+                        proc_fac.inventory,
+                        proc_fac.max_inventory,
+                        proc_fac.production_rate,
                     ),
                     log_x + 12.0,
                     cursor_y,
-                    14.0,
-                    muted_color,
+                    if compact { 12.5 } else { 13.5 },
+                    proc_col,
                 );
+                cursor_y += line_step;
+
+                if compact {
+                    let feed_label = if feed_queued > 0 {
+                        format!("{feed_trucks}+{feed_queued}Q T")
+                    } else {
+                        format!("{feed_trucks} T")
+                    };
+                    let out_label = if out_queued > 0 {
+                        format!("{out_trucks} (+{out_queued}Q)")
+                    } else {
+                        out_trucks.to_string()
+                    };
+                    draw_text(
+                        &format!(
+                            "Feed routes: {} ({}) | Out Trucks: {}",
+                            feed_routes, feed_label, out_label
+                        ),
+                        log_x + 12.0,
+                        cursor_y,
+                        12.5,
+                        muted_color,
+                    );
+                    cursor_y += line_step;
+                } else {
+                    for route in &logistics.routes {
+                        if route.dest_id == proc_fac.id {
+                            let src_fac = &logistics.facilities[route.source_id];
+                            let rt = sim.trucks_on_route(route.source_id, route.dest_id);
+                            let rq =
+                                logistics.queued_spawns_for_route(route.source_id, route.dest_id);
+                            let t_str = if rq > 0 {
+                                format!("{rt}+{rq}Q")
+                            } else {
+                                rt.to_string()
+                            };
+                            let src_col = commodity_hud_color(src_fac.commodity);
+                            draw_text(
+                                &format!(
+                                    "<- {} (#{:02})  {:>2}/{} ({:.2}/s)  T:{}",
+                                    src_fac.name,
+                                    src_fac.host_node,
+                                    src_fac.inventory,
+                                    src_fac.max_inventory,
+                                    src_fac.production_rate,
+                                    t_str
+                                ),
+                                log_x + 12.0,
+                                cursor_y,
+                                13.5,
+                                src_col,
+                            );
+                            cursor_y += line_step;
+                        }
+                    }
+                    let rate = logistics.delivery_rate_for(*kind).circles_per_minute;
+                    let out_label = if out_queued > 0 {
+                        format!("{out_trucks} (+{out_queued}Q)")
+                    } else {
+                        out_trucks.to_string()
+                    };
+                    draw_text(
+                        &format!("Out Trucks: {}  |  Rate: {:.1}/min", out_label, rate),
+                        log_x + 12.0,
+                        cursor_y,
+                        13.5,
+                        muted_color,
+                    );
+                    cursor_y += line_step;
+                }
             } else {
-                draw_text(
-                    &format!(
-                        "Active ->F:{} L:{} ->{}:{} U:{}  Cargo: {}",
-                        chain_trucks.to_source,
-                        chain_trucks.loading,
-                        dest_letter,
-                        chain_trucks.to_dest,
-                        chain_trucks.unloading,
-                        chain_trucks.cargo_in_transit
-                    ),
-                    log_x + 12.0,
-                    cursor_y,
-                    14.0,
-                    muted_color,
-                );
+                let srcs = logistics.sources_for(*kind);
+                let chain_trucks = sim.truck_summary_for_commodity(*kind);
+                let chain_queued = logistics.queued_spawns_for_commodity(*kind);
+                let farm_color = dst_col;
+                if compact {
+                    let tot_inv: u32 = srcs.iter().map(|s| s.inventory).sum();
+                    let tot_cap: u32 = srcs.iter().map(|s| s.max_inventory).sum();
+                    let tot_rate: f32 = srcs.iter().map(|s| s.production_rate).sum();
+                    draw_text(
+                        &format!(
+                            "{} Farms ({}): {}/{} ({:.2}/s)",
+                            kind.label(),
+                            srcs.len(),
+                            tot_inv,
+                            tot_cap,
+                            tot_rate
+                        ),
+                        log_x + 12.0,
+                        cursor_y,
+                        13.0,
+                        dst_col,
+                    );
+                    cursor_y += line_step;
+
+                    let rate = logistics.delivery_rate_for(*kind).circles_per_minute;
+                    let truck_line = if chain_queued > 0 {
+                        format!(
+                            "Trucks: {} (+{}Q, Cargo: {})  Rate: {:.1}/min",
+                            chain_trucks.total_trucks,
+                            chain_queued,
+                            chain_trucks.cargo_in_transit,
+                            rate
+                        )
+                    } else {
+                        format!(
+                            "Trucks: {} (Cargo: {})  Rate: {:.1}/min",
+                            chain_trucks.total_trucks, chain_trucks.cargo_in_transit, rate
+                        )
+                    };
+                    draw_text(&truck_line, log_x + 12.0, cursor_y, 12.5, muted_color);
+                    cursor_y += line_step;
+                } else {
+                    for src_fac in &srcs {
+                        let route_trucks = sim.trucks_on_route(src_fac.id, dest_fac.id);
+                        let route_queued =
+                            logistics.queued_spawns_for_route(src_fac.id, dest_fac.id);
+                        let truck_label = if route_queued > 0 {
+                            format!("{route_trucks} (+{route_queued}Q)")
+                        } else {
+                            route_trucks.to_string()
+                        };
+                        draw_text(
+                            &format!(
+                                "{} (#{:02})  {:>2}/{} ({:.2}/s)  Trucks: {}",
+                                src_fac.name,
+                                src_fac.host_node,
+                                src_fac.inventory,
+                                src_fac.max_inventory,
+                                src_fac.production_rate,
+                                truck_label
+                            ),
+                            log_x + 12.0,
+                            cursor_y,
+                            14.0,
+                            farm_color,
+                        );
+                        cursor_y += line_step;
+                    }
+
+                    if chain_trucks.total_trucks == 0 && chain_queued == 0 {
+                        draw_text(
+                            "Trucks: None assigned (Click hub to add)",
+                            log_x + 12.0,
+                            cursor_y,
+                            13.5,
+                            muted_color,
+                        );
+                    } else if chain_trucks.total_trucks == 0 {
+                        draw_text(
+                            &format!("Trucks: {} queued (waiting for open bay)", chain_queued),
+                            log_x + 12.0,
+                            cursor_y,
+                            13.5,
+                            wait_color,
+                        );
+                    } else if chain_trucks.total_trucks == 1 && chain_queued == 0 {
+                        if let Some((status, col)) =
+                            describe_single_truck(*kind, farm_color, dst_col)
+                        {
+                            draw_text(&status, log_x + 12.0, cursor_y, 14.0, col);
+                        }
+                    } else if chain_queued > 0 {
+                        draw_text(
+                            &format!(
+                                "Active ->F:{} L:{} ->{}:{} U:{}  Q:{}  Cargo: {}",
+                                chain_trucks.to_source,
+                                chain_trucks.loading,
+                                kind.short_tag(),
+                                chain_trucks.to_dest,
+                                chain_trucks.unloading,
+                                chain_queued,
+                                chain_trucks.cargo_in_transit
+                            ),
+                            log_x + 12.0,
+                            cursor_y,
+                            13.5,
+                            muted_color,
+                        );
+                    } else {
+                        draw_text(
+                            &format!(
+                                "Active ->F:{} L:{} ->{}:{} U:{}  Cargo: {}",
+                                chain_trucks.to_source,
+                                chain_trucks.loading,
+                                kind.short_tag(),
+                                chain_trucks.to_dest,
+                                chain_trucks.unloading,
+                                chain_trucks.cargo_in_transit
+                            ),
+                            log_x + 12.0,
+                            cursor_y,
+                            13.5,
+                            muted_color,
+                        );
+                    }
+                    cursor_y += line_step;
+                }
             }
 
-            let div_y = cursor_y + 11.0;
+            let div_y = cursor_y - 7.0;
             draw_line(
                 log_x + 12.0,
                 div_y,
@@ -1222,7 +1448,7 @@ fn draw_hud(
                 1.0,
                 Color::new(0.20, 0.28, 0.38, 0.70),
             );
-            cursor_y += 30.0;
+            cursor_y += div_step - line_step;
         }
 
         // Combined Fleet Telemetry
@@ -1322,31 +1548,21 @@ fn draw_hud(
     if let Some(step) = logistics.next_expansion_step() {
         let unlocked = logistics.can_expand();
         let next_lvl = logistics.world_level() + 1;
-        let step_kind = match step {
-            ExpansionStepKind::PrimaryThirdSource(k)
-            | ExpansionStepKind::SecondaryChain(k)
-            | ExpansionStepKind::SecondarySecondSource(k) => k,
-        };
-        let accent = match step_kind {
-            CommodityKind::Circle => farm_color,
-            CommodityKind::Square => square_farm_color,
-        };
+        let [ar, ag, ab] = step.new_destination.accent_rgb();
+        let accent = Color::new(ar, ag, ab, 1.0);
         if unlocked {
             let hovered = expand_btn.contains(mouse);
             let title_str = format!("EXPAND MAP -> LV {next_lvl}");
-            let subtitle = match step {
-                ExpansionStepKind::PrimaryThirdSource(k) => {
-                    format!("+ {} Farm 3 & Rules", k.label())
-                }
-                ExpansionStepKind::SecondaryChain(CommodityKind::Circle) => {
-                    "+ Circle Farm & Market".to_owned()
-                }
-                ExpansionStepKind::SecondaryChain(CommodityKind::Square) => {
-                    "+ Square Farm & Station".to_owned()
-                }
-                ExpansionStepKind::SecondarySecondSource(k) => {
-                    format!("+ {} Farm 2 & Region", k.label())
-                }
+            let subtitle = if let Some(proc_out) = step.new_processor {
+                format!(
+                    "+ {} -> {}",
+                    proc_out.short_tag(),
+                    step.new_destination.destination_name()
+                )
+            } else if let Some(raw) = step.new_sources.first().copied() {
+                format!("+ {} Farm & Region", raw.label())
+            } else {
+                format!("+ {}", step.new_destination.destination_name())
             };
             draw_rectangle(
                 expand_btn.x,
@@ -1477,16 +1693,33 @@ fn format_goal_num(value: f32) -> String {
     }
 }
 
-fn format_goal_summary(goal: ProgressionGoal) -> String {
-    match (goal.circles_per_minute > 0.0, goal.squares_per_minute > 0.0) {
-        (true, true) => format!(
-            "{} C/m + {} S/m",
-            format_goal_num(goal.circles_per_minute),
-            format_goal_num(goal.squares_per_minute)
-        ),
-        (true, false) => format!("{} Circles/min", format_goal_num(goal.circles_per_minute)),
-        (false, true) => format!("{} Squares/min", format_goal_num(goal.squares_per_minute)),
-        (false, false) => "0/min".to_owned(),
+fn format_goal_summary(goal: ProgressionGoal, chains: &[CommodityKind]) -> String {
+    let active: Vec<(CommodityKind, f32)> = chains
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &kind)| {
+            let t = goal.targets_per_minute[idx];
+            if t > 0.0 {
+                Some((kind, t))
+            } else {
+                None
+            }
+        })
+        .collect();
+    match active.len() {
+        0 => "0/min".to_owned(),
+        1 => {
+            let (kind, t) = active[0];
+            format!("{} {}/min", format_goal_num(t), kind.plural_lower())
+        }
+        _ => {
+            let joined = active
+                .into_iter()
+                .map(|(k, t)| format!("{} {}", format_goal_num(t), k.short_tag()))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            format!("{joined} /m")
+        }
     }
 }
 
@@ -1574,7 +1807,10 @@ fn perform_region_expansion(
     let summary = logistics.expand_for_region_with_summary(graph)?;
     if !paused_farm_rates.is_empty() {
         for idx in before_count..logistics.facilities.len() {
-            if logistics.facilities[idx].kind == FacilityKind::Source {
+            if matches!(
+                logistics.facilities[idx].kind,
+                FacilityKind::Source | FacilityKind::Processor
+            ) {
                 paused_farm_rates.push((idx, logistics.facilities[idx].production_rate));
                 logistics.facilities[idx].production_rate = 0.0;
             }
@@ -1596,10 +1832,10 @@ fn apply_settings_to_logistics(
     );
     logistics.apply_goal_settings(settings.goals);
     for (fac_id, saved_rate) in paused_farm_rates {
-        if let Some(farm) = logistics.facilities.get_mut(*fac_id) {
-            if farm.kind == FacilityKind::Source {
-                *saved_rate = farm.production_rate;
-                farm.production_rate = 0.0;
+        if let Some(fac) = logistics.facilities.get_mut(*fac_id) {
+            if matches!(fac.kind, FacilityKind::Source | FacilityKind::Processor) {
+                *saved_rate = fac.production_rate;
+                fac.production_rate = 0.0;
             }
         }
     }
@@ -2195,8 +2431,10 @@ async fn main() {
                     .iter()
                     .zip(prev_settings.goals.iter())
                     .any(|(a, b)| {
-                        (a.circles_per_minute - b.circles_per_minute).abs() > 1e-5
-                            || (a.squares_per_minute - b.squares_per_minute).abs() > 1e-5
+                        a.targets_per_minute
+                            .iter()
+                            .zip(b.targets_per_minute.iter())
+                            .any(|(x, y)| (x - y).abs() > 1e-5)
                     });
                 if settings.storage_capacities != prev_settings.storage_capacities
                     || production_speeds_changed
@@ -2348,28 +2586,30 @@ async fn main() {
                     }
                     if is_key_pressed(KeyCode::P) {
                         if paused_farm_rates.is_empty() {
-                            for (idx, farm) in logistics.facilities.iter_mut().enumerate() {
-                                if farm.kind == FacilityKind::Source {
-                                    paused_farm_rates.push((idx, farm.production_rate));
-                                    farm.production_rate = 0.0;
+                            for (idx, fac) in logistics.facilities.iter_mut().enumerate() {
+                                if matches!(fac.kind, FacilityKind::Source | FacilityKind::Processor)
+                                {
+                                    paused_farm_rates.push((idx, fac.production_rate));
+                                    fac.production_rate = 0.0;
                                 }
                             }
                         } else {
-                            for (idx, _saved_rate) in paused_farm_rates.drain(..) {
-                                if let Some(farm) = logistics.facilities.get_mut(idx) {
-                                    if farm.kind == FacilityKind::Source {
-                                        let lvl = (farm.upgrades.production_level as usize).min(3);
-                                        farm.production_rate = logistics.production_speeds[lvl];
+                            for (idx, saved_rate) in paused_farm_rates.drain(..) {
+                                if let Some(fac) = logistics.facilities.get_mut(idx) {
+                                    if matches!(
+                                        fac.kind,
+                                        FacilityKind::Source | FacilityKind::Processor
+                                    ) {
+                                        fac.production_rate = saved_rate;
                                     }
                                 }
                             }
                         }
                     }
                     if is_key_pressed(KeyCode::X) {
-                        for farm in &mut logistics.facilities {
-                            if farm.kind == FacilityKind::Source {
-                                farm.inventory = 0;
-                                farm.production_accum = 0.0;
+                        for fac in &mut logistics.facilities {
+                            if matches!(fac.kind, FacilityKind::Source | FacilityKind::Processor) {
+                                fac.clear_buffers();
                             }
                         }
                     }
@@ -2699,22 +2939,23 @@ async fn main() {
                 node_menu.draw(&graph, &logistics, &sim);
                 path_editor.draw_ui(&graph, &logistics);
                 level_popup.draw();
+                let world_chains = logistics.world_plan.destination_commodities();
                 if settings_menu.is_open {
                     escape_menu.draw();
-                    settings_menu.draw_with_world_options(
+                    settings_menu.draw_with_world_chains(
                         &settings,
                         logistics.credits,
                         true,
                         true,
-                        logistics.starting_commodity,
+                        world_chains,
                     );
                 } else {
-                    settings_menu.draw_with_world_options(
+                    settings_menu.draw_with_world_chains(
                         &settings,
                         logistics.credits,
                         true,
                         true,
-                        logistics.starting_commodity,
+                        world_chains,
                     );
                     escape_menu.draw();
                 }
@@ -2793,31 +3034,23 @@ mod tests {
         let mut g2_exp = g2.clone();
         let mut l1_exp = l1.clone();
         let mut l2_exp = l2.clone();
-        assert!(l1_exp.expand_for_region(&mut g1_exp));
-        assert!(l2_exp.expand_for_region(&mut g2_exp));
-        assert_eq!(l1_exp.facilities.len(), 4);
-        assert_eq!(
-            l1_exp.facilities[3].host_node,
-            l2_exp.facilities[3].host_node
-        );
-        assert!(l1_exp.expand_for_region(&mut g1_exp));
-        assert!(l2_exp.expand_for_region(&mut g2_exp));
-        assert_eq!(l1_exp.facilities.len(), 6);
-        assert_eq!(
-            l1_exp.facilities[4].host_node,
-            l2_exp.facilities[4].host_node
-        );
-        assert_eq!(
-            l1_exp.facilities[5].host_node,
-            l2_exp.facilities[5].host_node
-        );
-        assert!(l1_exp.expand_for_region(&mut g1_exp));
-        assert!(l2_exp.expand_for_region(&mut g2_exp));
-        assert_eq!(l1_exp.facilities.len(), 7);
-        assert_eq!(
-            l1_exp.facilities[6].host_node,
-            l2_exp.facilities[6].host_node
-        );
+        for expected_lvl in 2..=4u32 {
+            assert!(l1_exp.expand_for_region(&mut g1_exp));
+            assert!(l2_exp.expand_for_region(&mut g2_exp));
+            assert_eq!(l1_exp.world_level(), expected_lvl);
+            assert_eq!(l2_exp.world_level(), expected_lvl);
+            assert_eq!(l1_exp.facilities.len(), l2_exp.facilities.len());
+            assert_eq!(l1_exp.routes.len(), l2_exp.routes.len());
+            assert_eq!(
+                l1_exp.active_destination_commodities(),
+                l2_exp.active_destination_commodities()
+            );
+            for (f1, f2) in l1_exp.facilities.iter().zip(l2_exp.facilities.iter()) {
+                assert_eq!(f1.host_node, f2.host_node);
+                assert_eq!(f1.kind, f2.kind);
+                assert_eq!(f1.commodity, f2.commodity);
+            }
+        }
         assert_eq!(l1.world_bounds(), l2.world_bounds());
         assert!(s1.vehicles.is_empty());
         assert!(s2.vehicles.is_empty());
@@ -3108,9 +3341,11 @@ mod tests {
             &mut paused
         )
         .is_some());
-        assert_eq!(paused.len(), 3);
-        let expanded_src_id = paused[2].0;
-        assert_eq!(logistics.facilities[expanded_src_id].production_rate, 0.0);
+        assert!(paused.len() >= 3);
+        let expanded_ids: Vec<usize> = paused[2..].iter().map(|&(fid, _)| fid).collect();
+        for &eid in &expanded_ids {
+            assert_eq!(logistics.facilities[eid].production_rate, 0.0);
+        }
 
         let mut settings = GameSettings::default();
         settings.set_production_speed(0, 0.90);
@@ -3120,10 +3355,14 @@ mod tests {
         apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
         assert_eq!(logistics.facilities[farm1_id].production_rate, 0.0);
         assert_eq!(logistics.facilities[farm2_id].production_rate, 0.0);
-        assert_eq!(logistics.facilities[expanded_src_id].production_rate, 0.0);
+        for &eid in &expanded_ids {
+            assert_eq!(logistics.facilities[eid].production_rate, 0.0);
+        }
         assert!((paused[0].1 - 2.80).abs() < 1e-5);
         assert!((paused[1].1 - 0.90).abs() < 1e-5);
-        assert!((paused[2].1 - 0.90).abs() < 1e-5);
+        for &(_, saved_rate) in &paused[2..] {
+            assert!((saved_rate - 0.90).abs() < 1e-5);
+        }
 
         save_current_game(
             &store,
@@ -3142,6 +3381,7 @@ mod tests {
         assert_eq!(restored.logistics.facilities[farm2_id].production_rate, 0.0);
         assert!((restored.paused_farm_rates[0].1 - 2.80).abs() < 1e-5);
         assert!((restored.paused_farm_rates[1].1 - 0.90).abs() < 1e-5);
+        assert_eq!(restored.paused_farm_rates.len(), paused.len());
         assert!((restored.sim.truck_speed - 21.0).abs() < 1e-5);
     }
 
@@ -3154,18 +3394,18 @@ mod tests {
 
         // Live cheat goal edits apply immediately to logistics progression.
         let mut settings = GameSettings::default();
-        settings.set_goal_circles(0, 5.0);
-        settings.set_goal_circles(1, 8.0);
+        settings.set_goal_target(0, 0, 5.0);
+        settings.set_goal_target(1, 0, 8.0);
         apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
-        assert!((logistics.progression.goals[0].circles_per_minute - 5.0).abs() < 1e-5);
-        assert!((logistics.progression.goals[1].circles_per_minute - 8.0).abs() < 1e-5);
+        assert!((logistics.progression.goals[0].targets_per_minute[0] - 5.0).abs() < 1e-5);
+        assert!((logistics.progression.goals[1].targets_per_minute[0] - 8.0).abs() < 1e-5);
 
-        // Restore default Goal 1 (3.0 circles/min): verify an initial trip at default 1.15/min
+        // Restore default Goal 1 (3.0/min): verify an initial trip at default 1.15/min
         // farm speed does not spike to 3.0/min prematurely, then boost production and intersection
         // flow so real simulated truck deliveries sustain >= 3.0/min and trigger Goal 1.
         settings.reset_cheats();
         apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
-        assert!((logistics.progression.goals[0].circles_per_minute - 3.0).abs() < 1e-5);
+        assert!((logistics.progression.goals[0].targets_per_minute[0] - 3.0).abs() < 1e-5);
         assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
 
         let mut goal_banner: Option<(String, f32)> = None;
@@ -3203,7 +3443,7 @@ mod tests {
         }
         assert!(
             saw_banner,
-            "expected simulated truck deliveries to complete Goal 1 (3.0 circles/min); rate={}, delivered={}, prod_rate={}, trucks={:?}",
+            "expected simulated truck deliveries to complete Goal 1 (3.0/min); rate={}, delivered={}, prod_rate={}, trucks={:?}",
             logistics.delivery_rate_for(logistics.facilities[logistics.source_id].commodity).circles_per_minute,
             logistics.destination().total_delivered,
             logistics.facilities[logistics.source_id].production_rate,
@@ -3247,18 +3487,14 @@ mod tests {
         );
         assert!(restored.logistics.can_expand());
         for i in 0..4 {
-            assert!(
-                (restored.logistics.progression.goals[i].circles_per_minute
-                    - logistics.progression.goals[i].circles_per_minute)
-                    .abs()
-                    < 1e-5
-            );
-            assert!(
-                (restored.logistics.progression.goals[i].squares_per_minute
-                    - logistics.progression.goals[i].squares_per_minute)
-                    .abs()
-                    < 1e-5
-            );
+            for slot in 0..logistics::MAX_GOAL_TARGETS {
+                assert!(
+                    (restored.logistics.progression.goals[i].targets_per_minute[slot]
+                        - logistics.progression.goals[i].targets_per_minute[slot])
+                        .abs()
+                        < 1e-5
+                );
+            }
         }
 
         // Expanding the map unlocks Level 2, advances current_goal_index to 1, and feeds LevelUnlockPopup.
@@ -3267,7 +3503,7 @@ mod tests {
         assert_eq!(summary.previous_level, 1);
         assert_eq!(summary.new_level, 2);
         assert!(summary.unlocked_intersections);
-        assert_eq!(summary.new_commodity, None);
+        assert!(summary.new_commodity.is_some());
         assert_eq!(logistics.world_level(), 2);
         assert_eq!(logistics.progression.current_goal_index, 1);
         assert!(!logistics.can_expand());
@@ -3290,12 +3526,11 @@ mod tests {
         let (mut graph, mut logistics, _) = generate_world(DEFAULT_SEED);
         let mut paused = Vec::new();
         let mut settings = GameSettings::default();
-        settings.set_goal_circles(0, 0.0);
-        settings.set_goal_circles(1, 0.0);
-        settings.set_goal_circles(2, 0.0);
-        settings.set_goal_squares(2, 0.0);
-        settings.set_goal_circles(3, 0.0);
-        settings.set_goal_squares(3, 0.0);
+        for goal_idx in 0..4 {
+            for slot_idx in 0..logistics::MAX_GOAL_TARGETS {
+                settings.set_goal_target(goal_idx, slot_idx, 0.0);
+            }
+        }
         apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
 
         // Level 1: only Yield is unlocked, starting map nodes default to StopSign.
@@ -3315,40 +3550,51 @@ mod tests {
 
         // Goal 1 (0/min cheat) becomes ready immediately, unlocks Expand Map, and waits on player.
         assert!(!logistics.progression.completed[0]);
-        logistics.progression.evaluate(0.0, 0.0);
+        logistics
+            .progression
+            .evaluate_for_slots([0.0; logistics::MAX_GOAL_TARGETS], 1);
         assert!(logistics.progression.completed[0]);
         assert_eq!(logistics.progression.current_goal_index, 0);
         assert!(logistics.can_expand());
 
-        // Level 1 -> Level 2 unlocks intersections & adds 3rd primary source.
+        // Level 1 -> Level 2 unlocks intersections & adds new chain at Lv 2.
         let s2 = perform_region_expansion(&mut graph, &mut logistics, &mut paused).unwrap();
         assert_eq!(s2.new_level, 2);
         assert!(s2.unlocked_intersections);
-        assert_eq!(s2.new_commodity, None);
+        assert!(s2.new_commodity.is_some());
         assert_eq!(logistics.world_level(), 2);
+        assert_eq!(logistics.active_destination_commodities().len(), 2);
         assert!(TrafficRuleKind::ALL
             .iter()
             .all(|&k| is_rule_unlocked(k, logistics.world_level())));
 
-        // Goal 2 -> Level 3 unlocks secondary commodity.
-        logistics.progression.evaluate(0.0, 0.0);
+        // Goal 2 -> Level 3 unlocks 3rd chain.
+        logistics
+            .progression
+            .evaluate_for_slots([0.0; logistics::MAX_GOAL_TARGETS], 2);
         assert!(logistics.can_expand());
         let s3 = perform_region_expansion(&mut graph, &mut logistics, &mut paused).unwrap();
         assert_eq!(s3.new_level, 3);
         assert!(!s3.unlocked_intersections);
-        assert_eq!(s3.new_commodity, Some(logistics.starting_commodity.opposite()));
+        assert!(s3.new_commodity.is_some());
+        assert_eq!(logistics.active_destination_commodities().len(), 3);
 
-        // Goal 3 -> Level 4 adds secondary second source.
-        logistics.progression.evaluate(0.0, 0.0);
+        // Goal 3 -> Level 4 unlocks 4th chain.
+        logistics
+            .progression
+            .evaluate_for_slots([0.0; logistics::MAX_GOAL_TARGETS], 3);
         assert!(logistics.can_expand());
         let s4 = perform_region_expansion(&mut graph, &mut logistics, &mut paused).unwrap();
         assert_eq!(s4.new_level, 4);
         assert!(!s4.unlocked_intersections);
-        assert_eq!(s4.new_commodity, None);
+        assert!(s4.new_commodity.is_some());
+        assert_eq!(logistics.active_destination_commodities().len(), 4);
         assert!(!logistics.has_remaining_expansion());
 
         // Goal 4 completes all tiers.
-        logistics.progression.evaluate(0.0, 0.0);
+        logistics
+            .progression
+            .evaluate_for_slots([0.0; logistics::MAX_GOAL_TARGETS], 4);
         assert!(logistics.progression.all_completed());
         assert!(!logistics.can_expand());
     }

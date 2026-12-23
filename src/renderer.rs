@@ -43,9 +43,25 @@ const SHAPE_RECT: f32 = 0.0;
 const SHAPE_TILE: f32 = 1.0;
 const SHAPE_DISC: f32 = 2.0;
 const SHAPE_VEHICLE: f32 = 3.0;
-const SHAPE_TRUCK_CAB: f32 = 4.0;
-const SHAPE_TRUCK_BED: f32 = 5.0;
-const SHAPE_YIELD_TRI: f32 = 6.0;
+const SHAPE_COMMODITY_GLYPH: f32 = 4.0;
+const SHAPE_TRUCK_CAB: f32 = 5.0;
+const SHAPE_TRUCK_BED: f32 = 6.0;
+const SHAPE_YIELD_TRI: f32 = 7.0;
+
+#[inline]
+pub fn commodity_glyph_id(commodity: CommodityKind) -> f32 {
+    match commodity {
+        CommodityKind::Circle => 0.0,
+        CommodityKind::Square => 1.0,
+        CommodityKind::Triangle => 2.0,
+        CommodityKind::Prism | CommodityKind::Alloy => 3.0,
+        CommodityKind::Ring => 4.0,
+        CommodityKind::Module | CommodityKind::Core => 5.0,
+        CommodityKind::Beacon | CommodityKind::Optics => 6.0,
+        CommodityKind::Gear | CommodityKind::Turbine | CommodityKind::Dynamo => 7.0,
+        CommodityKind::Block | CommodityKind::Engine => 8.0,
+    }
+}
 
 /// Per-vertex quad mesh layout (Buffer 0, `VertexStep::PerVertex`).
 #[repr(C)]
@@ -118,6 +134,27 @@ impl QuadInstance {
     #[inline]
     pub fn soft_disc(center: Vec2, diameter: f32, color: [f32; 4]) -> Self {
         Self::disc(center, diameter, color, -2.0)
+    }
+
+    #[inline]
+    pub fn commodity_glyph(
+        center: Vec2,
+        diameter: f32,
+        heading: Vec2,
+        color: [f32; 4],
+        commodity: CommodityKind,
+    ) -> Self {
+        let h = heading.normalize_or_zero();
+        let (hx, hy) = if h.length_squared() > 0.5 {
+            (h.x, h.y)
+        } else {
+            (1.0, 0.0)
+        };
+        Self {
+            pos_size: [center.x, center.y, diameter, diameter],
+            rot_shape: [hx, hy, SHAPE_COMMODITY_GLYPH, commodity_glyph_id(commodity)],
+            color,
+        }
     }
 
     #[inline]
@@ -594,45 +631,50 @@ impl InstancedWorldRenderer {
             }
         }
 
-        // Static oriented Farm/Market/Station compounds, perimeter walls, gate entries, rail sidings, and bays.
+        // Static oriented Farm, Processor, Market & Train Station compounds, walls, gates, and bays.
         for facility in &logistics.facilities {
             let center = facility.block_center;
             let size = facility.block_size;
             let half = size * 0.5;
             let fwd = facility.fwd();
             let right = facility.right();
+            let ac = facility.commodity.accent_rgb();
 
-            let (base_col, wall_col, gate_col, yard_col, stall_stripe) =
-                match (facility.kind, facility.commodity) {
-                    (FacilityKind::Source, CommodityKind::Circle) => (
-                        [0.082, 0.210, 0.160, 1.0],
-                        [0.145, 0.365, 0.265, 1.0],
-                        [0.28, 0.90, 0.56, 0.95],
-                        [0.114, 0.144, 0.180, 1.0],
-                        [0.22, 0.72, 0.48, 0.75],
-                    ),
-                    (FacilityKind::Source, CommodityKind::Square) => (
-                        [0.072, 0.152, 0.242, 1.0],
-                        [0.130, 0.280, 0.430, 1.0],
-                        [0.28, 0.80, 1.0, 0.95],
-                        [0.114, 0.144, 0.188, 1.0],
-                        [0.24, 0.76, 0.98, 0.78],
-                    ),
-                    (FacilityKind::Destination, CommodityKind::Circle) => (
-                        [0.215, 0.132, 0.156, 1.0],
-                        [0.440, 0.240, 0.265, 1.0],
-                        [0.96, 0.72, 0.24, 0.95],
-                        [0.124, 0.140, 0.180, 1.0],
-                        [0.92, 0.68, 0.24, 0.75],
-                    ),
-                    (FacilityKind::Destination, CommodityKind::Square) => (
-                        [0.165, 0.115, 0.232, 1.0],
-                        [0.320, 0.205, 0.440, 1.0],
-                        [0.78, 0.50, 1.0, 0.95],
-                        [0.124, 0.132, 0.180, 1.0],
-                        [0.74, 0.46, 0.98, 0.78],
-                    ),
-                };
+            let (base_col, wall_col, gate_col, yard_col, stall_stripe) = match facility.kind {
+                FacilityKind::Source => (
+                    [0.055 + ac[0] * 0.10, 0.080 + ac[1] * 0.13, 0.095 + ac[2] * 0.12, 1.0],
+                    [0.085 + ac[0] * 0.18, 0.125 + ac[1] * 0.22, 0.145 + ac[2] * 0.20, 1.0],
+                    [ac[0].max(0.22), ac[1].max(0.22), ac[2].max(0.22), 0.95],
+                    [0.114, 0.144, 0.184, 1.0],
+                    [ac[0], ac[1], ac[2], 0.75],
+                ),
+                FacilityKind::Processor => (
+                    [0.085 + ac[0] * 0.11, 0.078 + ac[1] * 0.10, 0.122 + ac[2] * 0.13, 1.0],
+                    [0.150 + ac[0] * 0.20, 0.138 + ac[1] * 0.18, 0.210 + ac[2] * 0.22, 1.0],
+                    [ac[0].max(0.25), ac[1].max(0.25), ac[2].max(0.25), 0.96],
+                    [0.110, 0.128, 0.172, 1.0],
+                    [ac[0] * 0.9, ac[1] * 0.9, ac[2] * 0.9, 0.76],
+                ),
+                FacilityKind::Destination => {
+                    if facility.commodity == CommodityKind::Block {
+                        (
+                            [0.165, 0.115, 0.232, 1.0],
+                            [0.320, 0.205, 0.440, 1.0],
+                            [0.78, 0.50, 1.0, 0.95],
+                            [0.124, 0.132, 0.180, 1.0],
+                            [0.74, 0.46, 0.98, 0.78],
+                        )
+                    } else {
+                        (
+                            [0.110 + ac[0] * 0.14, 0.088 + ac[1] * 0.10, 0.105 + ac[2] * 0.10, 1.0],
+                            [0.205 + ac[0] * 0.24, 0.155 + ac[1] * 0.18, 0.175 + ac[2] * 0.18, 1.0],
+                            [0.96, 0.72, 0.24, 0.95],
+                            [0.124, 0.140, 0.180, 1.0],
+                            [0.92, 0.68, 0.24, 0.75],
+                        )
+                    }
+                }
+            };
 
             // Ground ambient shadow anchoring the facility compound onto the city terrain.
             self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
@@ -687,37 +729,46 @@ impl InstancedWorldRenderer {
                 [stall_stripe[0], stall_stripe[1], stall_stripe[2], 0.40],
             ));
 
-            // Rear production/storage wing (Farms), pavilion (Market), or rail platform (Station).
+            // Rear production wing (Farms), factory bays (Processor), pavilion (Dest), or rail siding (Station).
             let wing_start_x = 12.8f32;
             let wing_end_x = half - 2.4;
             let wing_w = (wing_end_x - wing_start_x).max(8.0);
             let wing_cx = 0.5 * (wing_start_x + wing_end_x);
-            match (facility.kind, facility.commodity) {
-                (FacilityKind::Source, CommodityKind::Circle)
-                | (FacilityKind::Source, CommodityKind::Square) => {
-                    let is_sq = facility.commodity == CommodityKind::Square;
+            match facility.kind {
+                FacilityKind::Source => {
                     let zone_h = (half - 4.0).max(10.0);
                     let zone_cy = 1.2 + zone_h * 0.5;
-                    let (prod_pad, roof_base, roof_ridge, hvac_col, hopper_pad, hopper_rim) =
-                        if is_sq {
-                            (
-                                [0.092, 0.195, 0.305, 1.0],
-                                [0.135, 0.270, 0.420, 1.0],
-                                [0.24, 0.62, 0.88, 0.90],
-                                [0.48, 0.72, 0.90, 0.85],
-                                [0.062, 0.122, 0.196, 1.0],
-                                [0.12, 0.26, 0.40, 0.72],
-                            )
-                        } else {
-                            (
-                                [0.098, 0.258, 0.192, 1.0],
-                                [0.145, 0.355, 0.255, 1.0],
-                                [0.28, 0.78, 0.52, 0.88],
-                                [0.56, 0.78, 0.66, 0.85],
-                                [0.070, 0.140, 0.120, 1.0],
-                                [0.14, 0.32, 0.24, 0.72],
-                            )
-                        };
+                    let prod_pad = [
+                        0.065 + ac[0] * 0.15,
+                        0.095 + ac[1] * 0.18,
+                        0.115 + ac[2] * 0.18,
+                        1.0,
+                    ];
+                    let roof_base = [
+                        0.095 + ac[0] * 0.22,
+                        0.140 + ac[1] * 0.25,
+                        0.165 + ac[2] * 0.24,
+                        1.0,
+                    ];
+                    let roof_ridge = [ac[0].max(0.24), ac[1].max(0.24), ac[2].max(0.24), 0.88];
+                    let hvac_col = [
+                        0.32 + ac[0] * 0.36,
+                        0.42 + ac[1] * 0.34,
+                        0.48 + ac[2] * 0.32,
+                        0.85,
+                    ];
+                    let hopper_pad = [
+                        0.055 + ac[0] * 0.05,
+                        0.075 + ac[1] * 0.08,
+                        0.105 + ac[2] * 0.09,
+                        1.0,
+                    ];
+                    let hopper_rim = [
+                        0.095 + ac[0] * 0.10,
+                        0.130 + ac[1] * 0.16,
+                        0.165 + ac[2] * 0.16,
+                        0.72,
+                    ];
 
                     // +y Production warehouse building with layered gable roof, skylights & loading canopy.
                     self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
@@ -734,7 +785,7 @@ impl InstancedWorldRenderer {
                         roof_base,
                         0.45,
                     ));
-                    // Gable ridge crest + skylights
+                    // Gable ridge crest + rooftop skylights/HVAC fans
                     self.grid_layer.cpu_staging.push(QuadInstance::rect(
                         facility.to_world(Vec2::new(wing_cx + 0.6, zone_cy)),
                         Vec2::new(1.1, zone_h * 0.74),
@@ -772,144 +823,219 @@ impl InstancedWorldRenderer {
                         0.28,
                     ));
                 }
-                (FacilityKind::Destination, CommodityKind::Circle) => {
-                    // Market Hall pavilion + tiered roof skylights + colorful merchant awnings.
-                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                        facility.to_world(Vec2::new(wing_cx, 0.0)),
-                        Vec2::new(wing_w, size - 5.6),
-                        fwd,
-                        [0.255, 0.152, 0.172, 1.0],
-                        0.55,
-                    ));
-                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                        facility.to_world(Vec2::new(wing_cx + 0.7, 0.0)),
-                        Vec2::new(wing_w * 0.76, (size - 10.0).max(10.0)),
-                        fwd,
-                        [0.345, 0.195, 0.212, 1.0],
-                        0.40,
-                    ));
-                    // Central warm skylight atrium dome
-                    self.grid_layer.cpu_staging.push(QuadInstance::flat_disc(
-                        facility.to_world(Vec2::new(wing_cx + 0.8, 0.0)),
-                        (wing_w * 0.56).min(9.5),
-                        [0.54, 0.30, 0.24, 0.96],
-                    ));
-                    self.grid_layer.cpu_staging.push(QuadInstance::flat_disc(
-                        facility.to_world(Vec2::new(wing_cx + 0.8, 0.0)),
-                        (wing_w * 0.34).min(5.8),
-                        [0.94, 0.72, 0.32, 0.92],
-                    ));
-                    // Colorful market vendor awnings along the courtyard canopy
-                    let awning_cols = [
-                        [0.92, 0.42, 0.32, 0.92],
-                        [0.96, 0.72, 0.24, 0.92],
-                        [0.28, 0.86, 0.54, 0.92],
-                        [0.92, 0.42, 0.32, 0.92],
-                        [0.34, 0.78, 0.96, 0.92],
-                        [0.96, 0.72, 0.24, 0.92],
-                    ];
-                    let span_h = (size - 12.0).max(12.0);
-                    let stall_h = (span_h / awning_cols.len() as f32) * 0.82;
-                    for (idx_a, &col_a) in awning_cols.iter().enumerate() {
-                        let ay = -span_h * 0.5
-                            + (idx_a as f32 + 0.5) * (span_h / awning_cols.len() as f32);
-                        self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                            facility.to_world(Vec2::new(wing_start_x + 0.45, ay)),
-                            Vec2::new(2.1, stall_h),
-                            fwd,
-                            col_a,
-                        ));
-                    }
-                }
-                (FacilityKind::Destination, CommodityKind::Square) => {
-                    // Station receiving concourse platform + vaulted skylight roof + rail siding + train.
-                    let rail_band = 10.8f32;
-                    let platform_end_x = (wing_end_x - rail_band).max(wing_start_x + 4.5);
-                    let plat_w = (platform_end_x - wing_start_x).max(4.5);
-                    let plat_cx = 0.5 * (wing_start_x + platform_end_x);
-                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                        facility.to_world(Vec2::new(plat_cx, 0.0)),
-                        Vec2::new(plat_w, size - 5.6),
-                        fwd,
-                        [0.210, 0.142, 0.285, 1.0],
-                        0.55,
-                    ));
-                    // Yellow tactile safety line along the platform track edge & vaulted skylights
-                    self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                        facility.to_world(Vec2::new(platform_end_x - 0.55, 0.0)),
-                        Vec2::new(0.5, size - 8.5),
-                        fwd,
-                        [0.95, 0.78, 0.24, 0.90],
-                    ));
-                    for &sky_y in &[-(size - 16.0) * 0.26, 0.0, (size - 16.0) * 0.26] {
+                FacilityKind::Processor => {
+                    // +Y upper wing = input receiving deck(s); center = forge strip; -Y lower wing = output rack.
+                    let in_zone_h = (half - 8.0).max(10.0);
+                    let in_zone_cy = 5.2 + in_zone_h * 0.5;
+                    let inputs = facility.recipe.map(|r| r.inputs).unwrap_or([None, None]);
+                    if let (Some(i0), Some(i1)) = (inputs[0], inputs[1]) {
+                        let c0 = i0.commodity.accent_rgb();
+                        let c1 = i1.commodity.accent_rgb();
+                        let sub_w = (wing_w - 1.4) * 0.5;
                         self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                            facility.to_world(Vec2::new(plat_cx, sky_y)),
-                            Vec2::new(plat_w * 0.52, (size * 0.18).max(4.5)),
+                            facility.to_world(Vec2::new(wing_start_x + sub_w * 0.5, in_zone_cy)),
+                            Vec2::new(sub_w, in_zone_h),
                             fwd,
-                            [0.42, 0.62, 0.88, 0.68],
-                            0.30,
+                            [0.05 + c0[0] * 0.13, 0.07 + c0[1] * 0.14, 0.10 + c0[2] * 0.14, 1.0],
+                            0.50,
+                        ));
+                        self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                            facility.to_world(Vec2::new(wing_end_x - sub_w * 0.5, in_zone_cy)),
+                            Vec2::new(sub_w, in_zone_h),
+                            fwd,
+                            [0.05 + c1[0] * 0.13, 0.07 + c1[1] * 0.14, 0.10 + c1[2] * 0.14, 1.0],
+                            0.50,
+                        ));
+                    } else if let Some(i0) = inputs[0] {
+                        let c0 = i0.commodity.accent_rgb();
+                        self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                            facility.to_world(Vec2::new(wing_cx, in_zone_cy)),
+                            Vec2::new(wing_w, in_zone_h),
+                            fwd,
+                            [0.05 + c0[0] * 0.13, 0.07 + c0[1] * 0.14, 0.10 + c0[2] * 0.14, 1.0],
+                            0.55,
                         ));
                     }
 
-                    let rail_x = wing_end_x - rail_band * 0.48;
-                    let rail_center = facility.to_world(Vec2::new(rail_x, 0.0));
-                    let rail_span = size - 6.0;
-                    self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                        rail_center,
-                        Vec2::new(rail_span, 9.2),
-                        right,
-                        [0.105, 0.110, 0.142, 1.0],
+                    // Central assembler/press core divider bar with skylight vents & loading trim
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, 0.0)),
+                        Vec2::new(wing_w, 8.8),
+                        fwd,
+                        [0.08, 0.09, 0.13, 1.0],
+                        0.60,
                     ));
-                    let tie_count = 12usize;
-                    let tie_span = (size - 10.0).max(8.0);
-                    for i in 0..tie_count {
-                        let ty = -tie_span * 0.5 + (i as f32 + 0.5) * (tie_span / tie_count as f32);
-                        self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                            facility.to_world(Vec2::new(rail_x, ty)),
-                            Vec2::new(1.5, 8.0),
-                            right,
-                            [0.27, 0.20, 0.17, 1.0],
-                        ));
-                    }
-                    for &dx in &[-2.2f32, 2.2f32] {
-                        self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                            facility.to_world(Vec2::new(rail_x + dx, 0.0)),
-                            Vec2::new(rail_span, 0.8),
-                            right,
-                            [0.68, 0.74, 0.84, 0.96],
-                        ));
-                    }
-                    // Detailed freight/commuter cars + lead locomotive
-                    for &(car_y, car_len, is_loco, trim_col) in &[
-                        (-14.5f32, 17.5f32, false, [0.76, 0.48, 0.98, 0.94]),
-                        (11.0f32, 20.5f32, true, [0.42, 0.82, 0.98, 0.94]),
-                    ] {
-                        let car_pos = facility.to_world(Vec2::new(rail_x, car_y));
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, 0.0)),
+                        Vec2::new(wing_w * 0.72, 5.4),
+                        fwd,
+                        [0.14 + ac[0] * 0.18, 0.15 + ac[1] * 0.16, 0.22 + ac[2] * 0.18, 1.0],
+                        0.40,
+                    ));
+                    self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                        facility.to_world(Vec2::new(wing_start_x + 0.25, 0.0)),
+                        Vec2::new(1.4, 7.6),
+                        fwd,
+                        gate_col,
+                    ));
+
+                    // Output rack deck (-Y side)
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, -in_zone_cy)),
+                        Vec2::new(wing_w, in_zone_h),
+                        fwd,
+                        [0.06 + ac[0] * 0.11, 0.07 + ac[1] * 0.12, 0.11 + ac[2] * 0.14, 1.0],
+                        0.55,
+                    ));
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, -in_zone_cy)),
+                        Vec2::new(wing_w * 0.86, in_zone_h * 0.86),
+                        fwd,
+                        [0.10 + ac[0] * 0.16, 0.11 + ac[1] * 0.16, 0.16 + ac[2] * 0.18, 0.70],
+                        0.28,
+                    ));
+                }
+                FacilityKind::Destination => {
+                    if facility.commodity == CommodityKind::Block {
+                        // Train Station receiving platform + vaulted skylight roof + rail siding + train.
+                        let rail_band = 10.8f32;
+                        let platform_end_x = (wing_end_x - rail_band).max(wing_start_x + 4.5);
+                        let plat_w = (platform_end_x - wing_start_x).max(4.5);
+                        let plat_cx = 0.5 * (wing_start_x + platform_end_x);
                         self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                            car_pos,
-                            Vec2::new(car_len, 6.2),
-                            right,
-                            [0.26, 0.22, 0.35, 1.0],
+                            facility.to_world(Vec2::new(plat_cx, 0.0)),
+                            Vec2::new(plat_w, size - 5.6),
+                            fwd,
+                            [0.210, 0.142, 0.285, 1.0],
                             0.55,
                         ));
+                        // Yellow tactile safety line along the platform track edge & vaulted skylights
                         self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                            car_pos,
-                            Vec2::new(car_len - 4.0, 2.0),
-                            right,
-                            trim_col,
+                            facility.to_world(Vec2::new(platform_end_x - 0.55, 0.0)),
+                            Vec2::new(0.5, size - 8.5),
+                            fwd,
+                            [0.95, 0.78, 0.24, 0.90],
                         ));
-                        if is_loco {
-                            let cab_pos = facility.to_world(Vec2::new(rail_x, car_y + car_len * 0.34));
-                            self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                                cab_pos,
-                                Vec2::new(2.2, 4.6),
-                                right,
-                                [0.09, 0.14, 0.22, 0.95],
+                        for &sky_y in &[-(size - 16.0) * 0.26, 0.0, (size - 16.0) * 0.26] {
+                            self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                                facility.to_world(Vec2::new(plat_cx, sky_y)),
+                                Vec2::new(plat_w * 0.52, (size * 0.18).max(4.5)),
+                                fwd,
+                                [0.42, 0.62, 0.88, 0.68],
+                                0.30,
                             ));
-                            self.grid_layer.cpu_staging.push(QuadInstance::flat_disc(
-                                facility.to_world(Vec2::new(rail_x, car_y + car_len * 0.46)),
-                                1.6,
-                                [1.0, 0.94, 0.62, 0.95],
+                        }
+
+                        let rail_x = wing_end_x - rail_band * 0.48;
+                        let rail_center = facility.to_world(Vec2::new(rail_x, 0.0));
+                        let rail_span = size - 6.0;
+                        self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                            rail_center,
+                            Vec2::new(rail_span, 9.2),
+                            right,
+                            [0.105, 0.110, 0.142, 1.0],
+                        ));
+                        let tie_count = 12usize;
+                        let tie_span = (size - 10.0).max(8.0);
+                        for i in 0..tie_count {
+                            let ty =
+                                -tie_span * 0.5 + (i as f32 + 0.5) * (tie_span / tie_count as f32);
+                            self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                                facility.to_world(Vec2::new(rail_x, ty)),
+                                Vec2::new(1.5, 8.0),
+                                right,
+                                [0.27, 0.20, 0.17, 1.0],
+                            ));
+                        }
+                        for &dx in &[-2.2f32, 2.2f32] {
+                            self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                                facility.to_world(Vec2::new(rail_x + dx, 0.0)),
+                                Vec2::new(rail_span, 0.8),
+                                right,
+                                [0.68, 0.74, 0.84, 0.96],
+                            ));
+                        }
+                        // Detailed freight/commuter cars + lead locomotive
+                        for &(car_y, car_len, is_loco, trim_col) in &[
+                            (-14.5f32, 17.5f32, false, [0.76, 0.48, 0.98, 0.94]),
+                            (11.0f32, 20.5f32, true, [0.42, 0.82, 0.98, 0.94]),
+                        ] {
+                            let car_pos = facility.to_world(Vec2::new(rail_x, car_y));
+                            self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                                car_pos,
+                                Vec2::new(car_len, 6.2),
+                                right,
+                                [0.26, 0.22, 0.35, 1.0],
+                                0.55,
+                            ));
+                            self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                                car_pos,
+                                Vec2::new(car_len - 4.0, 2.0),
+                                right,
+                                trim_col,
+                            ));
+                            if is_loco {
+                                let cab_pos =
+                                    facility.to_world(Vec2::new(rail_x, car_y + car_len * 0.34));
+                                self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                                    cab_pos,
+                                    Vec2::new(2.2, 4.6),
+                                    right,
+                                    [0.09, 0.14, 0.22, 0.95],
+                                ));
+                                self.grid_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                    facility.to_world(Vec2::new(rail_x, car_y + car_len * 0.46)),
+                                    1.6,
+                                    [1.0, 0.94, 0.62, 0.95],
+                                ));
+                            }
+                        }
+                    } else {
+                        // Market / Exchange Hall pavilion + tiered roof skylights + colorful merchant awnings.
+                        self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                            facility.to_world(Vec2::new(wing_cx, 0.0)),
+                            Vec2::new(wing_w, size - 5.6),
+                            fwd,
+                            [0.14 + ac[0] * 0.14, 0.11 + ac[1] * 0.10, 0.13 + ac[2] * 0.10, 1.0],
+                            0.55,
+                        ));
+                        self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                            facility.to_world(Vec2::new(wing_cx + 0.7, 0.0)),
+                            Vec2::new(wing_w * 0.76, (size - 10.0).max(10.0)),
+                            fwd,
+                            [0.20 + ac[0] * 0.18, 0.14 + ac[1] * 0.14, 0.16 + ac[2] * 0.12, 1.0],
+                            0.40,
+                        ));
+                        // Central skylight atrium dome
+                        self.grid_layer.cpu_staging.push(QuadInstance::flat_disc(
+                            facility.to_world(Vec2::new(wing_cx + 0.8, 0.0)),
+                            (wing_w * 0.56).min(9.5),
+                            [0.34 + ac[0] * 0.22, 0.20 + ac[1] * 0.16, 0.20 + ac[2] * 0.12, 0.96],
+                        ));
+                        self.grid_layer.cpu_staging.push(QuadInstance::flat_disc(
+                            facility.to_world(Vec2::new(wing_cx + 0.8, 0.0)),
+                            (wing_w * 0.34).min(5.8),
+                            [0.94, 0.72, 0.32, 0.92],
+                        ));
+                        // Colorful market vendor awnings along the courtyard canopy
+                        let awning_cols = [
+                            [0.92, 0.42, 0.32, 0.92],
+                            [0.96, 0.72, 0.24, 0.92],
+                            [ac[0].max(0.28), ac[1].max(0.45), ac[2].max(0.32), 0.94],
+                            [0.92, 0.42, 0.32, 0.92],
+                            [0.34, 0.78, 0.96, 0.92],
+                            [0.96, 0.72, 0.24, 0.92],
+                        ];
+                        let span_h = (size - 12.0).max(12.0);
+                        let stall_h = (span_h / awning_cols.len() as f32) * 0.82;
+                        for (idx_a, &col_a) in awning_cols.iter().enumerate() {
+                            let ay = -span_h * 0.5
+                                + (idx_a as f32 + 0.5) * (span_h / awning_cols.len() as f32);
+                            self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                                facility.to_world(Vec2::new(wing_start_x + 0.45, ay)),
+                                Vec2::new(2.1, stall_h),
+                                fwd,
+                                col_a,
                             ));
                         }
                     }
@@ -1843,11 +1969,11 @@ impl InstancedWorldRenderer {
                 ));
             }
 
-            let entry_dash_color = match (facility.kind, facility.commodity) {
-                (FacilityKind::Source, CommodityKind::Circle) => [0.24, 0.76, 0.50, 0.34],
-                (FacilityKind::Source, CommodityKind::Square) => [0.28, 0.78, 1.0, 0.36],
-                (FacilityKind::Destination, CommodityKind::Circle) => [0.92, 0.68, 0.24, 0.34],
-                (FacilityKind::Destination, CommodityKind::Square) => [0.76, 0.48, 0.98, 0.38],
+            let ac = facility.commodity.accent_rgb();
+            let entry_dash_color = if facility.kind == FacilityKind::Destination {
+                [0.92, 0.72, 0.28, 0.34]
+            } else {
+                [ac[0], ac[1], ac[2], 0.36]
             };
             let exit_dash_color = [0.56, 0.66, 0.78, 0.28];
             for (bay_idx, bay) in facility.bays.iter().enumerate() {
@@ -2841,12 +2967,8 @@ impl InstancedWorldRenderer {
         } else if let Some(fid) = highlighted_facility {
             push_facility_route_overlays(&mut self.dynamic_layer.cpu_staging, graph, logistics, fid);
             if let Some(fac) = logistics.facilities.get(fid) {
-                let hl_col = match (fac.kind, fac.commodity) {
-                    (FacilityKind::Source, CommodityKind::Circle) => [0.30, 0.96, 0.58, 0.20],
-                    (FacilityKind::Source, CommodityKind::Square) => [0.28, 0.78, 0.98, 0.20],
-                    (FacilityKind::Destination, CommodityKind::Circle) => [0.98, 0.76, 0.24, 0.20],
-                    (FacilityKind::Destination, CommodityKind::Square) => [0.78, 0.48, 1.0, 0.20],
-                };
+                let ac = fac.commodity.accent_rgb();
+                let hl_col = [ac[0], ac[1], ac[2], 0.22];
                 self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
                     fac.block_center,
                     Vec2::splat(fac.block_size + 2.5),
@@ -2945,170 +3067,198 @@ impl InstancedWorldRenderer {
             }
         }
 
-        // 3. Live Farm, Market & Train Station emblems, inventory pips, and bay progress bars.
+        // 3. Live Farm, Processor, Market & Train Station emblems, inventory/input pips, and bay progress bars.
         for facility in &logistics.facilities {
             let half = facility.block_size * 0.5;
             let fwd = facility.fwd();
             let right = facility.right();
             let pulse = facility.activity_pulse;
+            let ac = facility.commodity.accent_rgb();
 
             let wing_start_x = 12.8f32;
             let wing_end_x = half - 2.4;
             let wing_w = (wing_end_x - wing_start_x).max(8.0);
             let wing_cx = 0.5 * (wing_start_x + wing_end_x);
 
-            match (facility.kind, facility.commodity) {
-                (FacilityKind::Source, _) => {
+            let push_pip_grid = |staging: &mut Vec<QuadInstance>,
+                                 box_cx: f32,
+                                 box_cy: f32,
+                                 max_span_x: f32,
+                                 max_span_y: f32,
+                                 count: u32,
+                                 cap: u32,
+                                 commodity: CommodityKind| {
+                let slot_count = cap.max(count).max(1);
+                let (cols, dx, dy, diam, start_x, start_y) = if slot_count <= 24 {
+                    let cols = 4u32.min(slot_count);
+                    let rows = slot_count.div_ceil(4);
+                    let dx = (max_span_x / (cols.saturating_sub(1).max(1) as f32)).min(3.8);
+                    let dy = (max_span_y / (rows.saturating_sub(1).max(1) as f32)).min(4.2);
+                    let start_x = box_cx - 0.5 * (cols - 1) as f32 * dx;
+                    let start_y = box_cy - 0.5 * (rows - 1) as f32 * dy;
+                    let diam = dx.min(dy).clamp(1.6, 2.9);
+                    (cols, dx, dy, diam, start_x, start_y)
+                } else {
+                    let cols = ((slot_count as f32 * (max_span_x / max_span_y.max(1.0)))
+                        .sqrt()
+                        .ceil() as u32)
+                        .clamp(4, 8);
+                    let rows = slot_count.div_ceil(cols);
+                    let dx = max_span_x / (cols - 1).max(1) as f32;
+                    let dy = (max_span_y / (rows - 1).max(1) as f32).min(dx * 1.15);
+                    let diam = (dx.min(dy) * 0.74).clamp(1.2, 2.2);
+                    let start_x = box_cx - 0.5 * (cols - 1) as f32 * dx;
+                    let start_y = box_cy - 0.5 * (rows - 1) as f32 * dy;
+                    (cols, dx, dy, diam, start_x, start_y)
+                };
+                let c = commodity.accent_rgb();
+                for i in 0..count.min(96) {
+                    let col = (i % cols) as f32;
+                    let row = (i / cols) as f32;
+                    let pip_pos =
+                        facility.to_world(Vec2::new(start_x + col * dx, start_y + row * dy));
+                    staging.push(QuadInstance::commodity_glyph(
+                        pip_pos,
+                        diam * 1.05,
+                        fwd,
+                        [(c[0] * 1.1).min(1.0), (c[1] * 1.1).min(1.0), (c[2] * 1.1).min(1.0), 0.98],
+                        commodity,
+                    ));
+                }
+            };
+
+            match facility.kind {
+                FacilityKind::Source => {
                     let zone_h = (half - 4.0).max(10.0);
                     let zone_cy = 1.2 + zone_h * 0.5;
                     let emblem_pos = facility.to_world(Vec2::new(wing_cx, zone_cy));
-                    let is_square = facility.commodity == CommodityKind::Square;
-                    if is_square {
-                        self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                            emblem_pos,
-                            Vec2::splat(13.5 + pulse * 3.0),
-                            fwd,
-                            [0.24, 0.76, 0.98, 0.32 + pulse * 0.45],
-                            1.0,
-                        ));
-                        self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                            emblem_pos,
-                            Vec2::splat(9.5),
-                            fwd,
-                            [0.32, 0.82, 1.0, 0.96],
-                            0.65,
-                        ));
-                    } else {
+                    if pulse > 0.02 {
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             emblem_pos,
-                            15.0 + pulse * 3.0,
-                            [0.24, 0.92, 0.56, 0.35 + pulse * 0.45],
+                            15.2 + pulse * 4.5,
+                            [ac[0], ac[1], ac[2], 0.24 + pulse * 0.42],
                             1.0,
                         ));
-                        self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
-                            emblem_pos,
-                            10.5,
-                            [0.30, 0.96, 0.58, 0.96],
-                            0.0,
-                        ));
+                    }
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::commodity_glyph(
+                        emblem_pos,
+                        11.5,
+                        Vec2::new(0.0, -1.0),
+                        [ac[0], ac[1], ac[2], 0.96],
+                        facility.commodity,
+                    ));
+
+                    push_pip_grid(
+                        &mut self.dynamic_layer.cpu_staging,
+                        wing_cx,
+                        -zone_cy,
+                        (wing_w - 3.6).max(8.0),
+                        (zone_h - 4.2).max(10.0),
+                        facility.inventory,
+                        facility.max_inventory,
+                        facility.commodity,
+                    );
+                }
+                FacilityKind::Processor => {
+                    let in_zone_h = (half - 8.0).max(10.0);
+                    let in_zone_cy = 5.2 + in_zone_h * 0.5;
+                    let inputs = facility.recipe.map(|r| r.inputs).unwrap_or([None, None]);
+
+                    // Render input buffer tray pips (1 or 2 slots) in the +Y rear wing.
+                    if let (Some(i0), Some(i1)) = (inputs[0], inputs[1]) {
+                        let sub_w = (wing_w - 1.4) * 0.5;
+                        push_pip_grid(
+                            &mut self.dynamic_layer.cpu_staging,
+                            wing_start_x + sub_w * 0.5,
+                            in_zone_cy,
+                            (sub_w - 2.0).max(5.0),
+                            (in_zone_h - 3.2).max(8.0),
+                            facility.input_inventories[0],
+                            facility.max_input_inventory,
+                            i0.commodity,
+                        );
+                        push_pip_grid(
+                            &mut self.dynamic_layer.cpu_staging,
+                            wing_end_x - sub_w * 0.5,
+                            in_zone_cy,
+                            (sub_w - 2.0).max(5.0),
+                            (in_zone_h - 3.2).max(8.0),
+                            facility.input_inventories[1],
+                            facility.max_input_inventory,
+                            i1.commodity,
+                        );
+                    } else if let Some(i0) = inputs[0] {
+                        push_pip_grid(
+                            &mut self.dynamic_layer.cpu_staging,
+                            wing_cx,
+                            in_zone_cy,
+                            (wing_w - 3.6).max(8.0),
+                            (in_zone_h - 3.2).max(8.0),
+                            facility.input_inventories[0],
+                            facility.max_input_inventory,
+                            i0.commodity,
+                        );
                     }
 
-                    // Live Circle/Square inventory pips (adapts cleanly across capacities 1..=96)
-                    // inside the rear Farm storage rack.
-                    let slot_count = facility.max_inventory.max(facility.inventory).max(1);
-                    let max_span_x = (wing_w - 3.6).max(8.0);
-                    let max_span_y = (zone_h - 4.2).max(12.0);
-                    let (cols, dx, dy, diam, start_x, start_y) = if slot_count <= 24 {
-                        let cols = 4u32.min(slot_count);
-                        let rows = slot_count.div_ceil(4);
-                        let dx = (max_span_x / 3.0).min(3.8);
-                        let dy = (max_span_y / 5.0).min(4.2);
-                        let start_x = wing_cx - 0.5 * (cols - 1) as f32 * dx;
-                        let start_y = -zone_cy - 0.5 * (rows - 1) as f32 * dy;
-                        (cols, dx, dy, 2.8f32, start_x, start_y)
-                    } else if slot_count <= 48 {
-                        let cols = 6u32;
-                        let rows = slot_count.div_ceil(cols);
-                        let dx = (max_span_x / (cols - 1) as f32).min(3.2);
-                        let dy = (max_span_y / (rows - 1).max(1) as f32).min(3.4);
-                        let start_x = wing_cx - 0.5 * (cols - 1) as f32 * dx;
-                        let start_y = -zone_cy - 0.5 * (rows - 1) as f32 * dy;
-                        (cols, dx, dy, 2.0f32, start_x, start_y)
-                    } else {
-                        let cols = ((slot_count as f32 * (max_span_x / max_span_y))
-                            .sqrt()
-                            .ceil() as u32)
-                            .clamp(5, 8);
-                        let rows = slot_count.div_ceil(cols);
-                        let dx = max_span_x / (cols - 1).max(1) as f32;
-                        let dy = (max_span_y / (rows - 1).max(1) as f32).min(dx * 1.15);
-                        let diam = (dx.min(dy) * 0.72).clamp(1.2, 2.2);
-                        let start_x = wing_cx - 0.5 * (cols - 1) as f32 * dx;
-                        let start_y = -zone_cy - 0.5 * (rows - 1) as f32 * dy;
-                        (cols, dx, dy, diam, start_x, start_y)
-                    };
-                    for i in 0..facility.inventory.min(96) {
-                        let col = (i % cols) as f32;
-                        let row = (i / cols) as f32;
-                        let pip_pos =
-                            facility.to_world(Vec2::new(start_x + col * dx, start_y + row * dy));
-                        if is_square {
-                            self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                                pip_pos,
-                                Vec2::splat(diam * 0.94),
-                                fwd,
-                                [0.34, 0.84, 1.0, 0.98],
-                                0.45,
-                            ));
-                        } else {
-                            self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
-                                pip_pos,
-                                diam,
-                                [0.32, 0.98, 0.60, 0.98],
-                                0.0,
-                            ));
-                        }
-                    }
-                }
-                (FacilityKind::Destination, CommodityKind::Circle) => {
-                    // Market "Accepts Circle" emblem centered in the rear receiving pavilion.
+                    // Central assembler core emblem between input and output wings.
                     let emblem_pos = facility.to_world(Vec2::new(wing_cx, 0.0));
                     if pulse > 0.02 {
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             emblem_pos,
-                            16.0 + pulse * 8.0,
-                            [0.98, 0.80, 0.28, pulse * 0.60],
+                            11.5 + pulse * 4.5,
+                            [ac[0], ac[1], ac[2], 0.28 + pulse * 0.48],
+                            1.0,
+                        ));
+                    }
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::commodity_glyph(
+                        emblem_pos,
+                        8.4,
+                        Vec2::new(0.0, -1.0),
+                        [ac[0], ac[1], ac[2], 0.98],
+                        facility.commodity,
+                    ));
+
+                    // Render crafted output inventory pips in the -Y rear wing.
+                    push_pip_grid(
+                        &mut self.dynamic_layer.cpu_staging,
+                        wing_cx,
+                        -in_zone_cy,
+                        (wing_w - 3.6).max(8.0),
+                        (in_zone_h - 3.2).max(8.0),
+                        facility.inventory,
+                        facility.max_inventory,
+                        facility.commodity,
+                    );
+                }
+                FacilityKind::Destination => {
+                    let emblem_pos = if facility.commodity == CommodityKind::Block {
+                        let rail_band = 10.5f32;
+                        let plat_end_x = (wing_end_x - rail_band).max(wing_start_x + 4.0);
+                        let plat_cx = 0.5 * (wing_start_x + plat_end_x);
+                        facility.to_world(Vec2::new(plat_cx, 0.0))
+                    } else {
+                        facility.to_world(Vec2::new(wing_cx, 0.0))
+                    };
+                    if pulse > 0.02 {
+                        self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                            emblem_pos,
+                            16.5 + pulse * 7.5,
+                            [ac[0], ac[1], ac[2], pulse * 0.56],
                             1.0,
                         ));
                     }
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        15.6,
-                        [0.98, 0.74, 0.22, 0.96],
+                        15.0,
+                        [0.98, 0.78, 0.26, 0.90],
                         1.0,
                     ));
-                    self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::commodity_glyph(
                         emblem_pos,
-                        8.2,
-                        [0.98, 0.82, 0.36, 0.30 + pulse * 0.60],
-                        0.0,
-                    ));
-                }
-                (FacilityKind::Destination, CommodityKind::Square) => {
-                    // Train Station "Accepts Square" emblem centered on the station receiving platform
-                    let rail_band = 10.5f32;
-                    let plat_end_x = (wing_end_x - rail_band).max(wing_start_x + 4.0);
-                    let plat_cx = 0.5 * (wing_start_x + plat_end_x);
-                    let emblem_pos = facility.to_world(Vec2::new(plat_cx, 0.0));
-                    if pulse > 0.02 {
-                        self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                            emblem_pos,
-                            Vec2::splat(16.0 + pulse * 6.0),
-                            fwd,
-                            [0.84, 0.56, 1.0, pulse * 0.45],
-                            1.0,
-                        ));
-                    }
-                    self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                        emblem_pos,
-                        Vec2::splat(13.5),
-                        fwd,
-                        [0.78, 0.48, 1.0, 0.95],
-                        0.95,
-                    ));
-                    self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                        emblem_pos,
-                        Vec2::splat(9.6),
-                        fwd,
-                        [0.19, 0.13, 0.26, 1.0],
-                        0.0,
-                    ));
-                    self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
-                        emblem_pos,
-                        Vec2::splat(6.2),
-                        fwd,
-                        [0.82, 0.54, 1.0, 0.35 + pulse * 0.58],
-                        0.60,
+                        9.6,
+                        Vec2::new(0.0, -1.0),
+                        [ac[0], ac[1], ac[2], 0.45 + pulse * 0.55],
+                        facility.commodity,
                     ));
                 }
             }
@@ -3124,20 +3274,8 @@ impl InstancedWorldRenderer {
                 ));
                 if bay.occupant.is_some() {
                     let fill_color = match bay.activity {
-                        BayActivity::Loading => {
-                            if facility.commodity == CommodityKind::Square {
-                                [0.30, 0.82, 1.0, 1.0]
-                            } else {
-                                [0.28, 0.96, 0.58, 1.0]
-                            }
-                        }
-                        BayActivity::Unloading => {
-                            if facility.commodity == CommodityKind::Square {
-                                [0.80, 0.52, 1.0, 1.0]
-                            } else {
-                                [0.98, 0.76, 0.22, 1.0]
-                            }
-                        }
+                        BayActivity::Loading => [ac[0], ac[1], ac[2], 1.0],
+                        BayActivity::Unloading => [0.98, 0.76, 0.22, 1.0],
                         BayActivity::WaitingEmpty => [0.42, 0.68, 1.0, 1.0],
                         BayActivity::ReadyToExit => [0.36, 0.94, 0.96, 1.0],
                         BayActivity::Empty => [0.3, 0.3, 0.3, 0.0],
@@ -3167,11 +3305,8 @@ impl InstancedWorldRenderer {
                     fwd,
                     [0.08, 0.11, 0.16, 0.90],
                 ));
-                let pip_col = if facility.commodity == CommodityKind::Square {
-                    [0.42, 0.84, 1.0, 0.95]
-                } else {
-                    [0.98, 0.80, 0.34, 0.95]
-                };
+                let ac_q = facility.commodity.accent_rgb();
+                let pip_col = [ac_q[0], ac_q[1], ac_q[2], 0.95];
                 for (idx, queued) in facility.spawn_queue.iter().take(visible).enumerate() {
                     let pip_y = top_y - idx as f32 * step_y;
                     let pip_pos = facility.to_world(Vec2::new(queue_x, pip_y));
@@ -3199,7 +3334,7 @@ impl InstancedWorldRenderer {
             }
         }
 
-        // 4. All active vehicles (articulated multi-segment trucks + cars) + Circle/Square cargo.
+        // 4. All active vehicles (articulated multi-segment trucks + cars) + visible commodity cargo glyphs.
         for vehicle in &sim.vehicles {
             Self::push_vehicle_instances(
                 &mut self.dynamic_layer.cpu_staging,
@@ -3214,7 +3349,7 @@ impl InstancedWorldRenderer {
     }
 
     /// Emits GPU instances for a single active vehicle: either a multi-segment articulated
-    /// delivery truck (drawbar hitches, curved trailer beds with up to 2 cargo items per bed,
+    /// delivery truck (drawbar hitches, curved trailer beds with up to 2 cargo glyphs per bed,
     /// and leading tractor cab) or a streamlined ambient passenger vehicle.
     fn push_vehicle_instances(
         staging: &mut Vec<QuadInstance>,
@@ -3226,12 +3361,8 @@ impl InstancedWorldRenderer {
         if let Some(truck) = vehicle.as_truck() {
             let truck_type = truck.truck_type;
             let (cab_off, bed_offs, hitch_offs) = truck_type.segment_offsets();
-            let is_square = truck.commodity == CommodityKind::Square;
-            let badge_col = if is_square {
-                [0.28, 0.80, 1.0, 0.94]
-            } else {
-                [0.24, 0.98, 0.56, 0.94]
-            };
+            let c = truck.commodity.accent_rgb();
+            let badge_col = [c[0], c[1], c[2], 0.94];
 
             // 1. Connecting fifth-wheel / drawbar hitches along the curved spine.
             for &hitch_off in &hitch_offs {
@@ -3244,7 +3375,7 @@ impl InstancedWorldRenderer {
                 ));
             }
 
-            // 2. Articulated 2-item cargo beds & individual cargo items seated inside each bed.
+            // 2. Articulated 2-item cargo beds & individual cargo glyphs seated inside each bed.
             let bed_frame_col = [
                 vehicle.color[0] * 0.85,
                 vehicle.color[1] * 0.87,
@@ -3272,22 +3403,13 @@ impl InstancedWorldRenderer {
                     }
                     let local_x = if slot == 0 { 0.68 } else { -0.68 };
                     let pip_pos = bp.position + bp.heading * local_x;
-                    if is_square {
-                        staging.push(QuadInstance::rotated_tile(
-                            pip_pos,
-                            Vec2::splat(1.28 * item_scale),
-                            bp.heading,
-                            [0.30, 0.84, 1.0, 1.0],
-                            0.42,
-                        ));
-                    } else {
-                        staging.push(QuadInstance::disc(
-                            pip_pos,
-                            1.36 * item_scale,
-                            [0.24, 0.98, 0.56, 1.0],
-                            0.0,
-                        ));
-                    }
+                    staging.push(QuadInstance::commodity_glyph(
+                        pip_pos,
+                        1.42 * item_scale,
+                        bp.heading,
+                        [c[0], c[1], c[2], 1.0],
+                        truck.commodity,
+                    ));
                 }
             }
 
@@ -3413,10 +3535,14 @@ fn push_facility_route_overlays(
         } else {
             (RouteDirection::ToSource, RouteDirection::ToDestination)
         };
-        let (out_col, out_chev) = match route.commodity {
-            CommodityKind::Circle => ([0.26, 0.92, 0.62, 0.46], [0.76, 1.0, 0.88, 0.86]),
-            CommodityKind::Square => ([0.28, 0.78, 0.98, 0.46], [0.78, 0.95, 1.0, 0.86]),
-        };
+        let ac = route.commodity.accent_rgb();
+        let out_col = [ac[0], ac[1], ac[2], 0.48];
+        let out_chev = [
+            (ac[0] * 0.45 + 0.55).min(1.0),
+            (ac[1] * 0.45 + 0.55).min(1.0),
+            (ac[2] * 0.45 + 0.55).min(1.0),
+            0.88,
+        ];
         let ret_col = [0.98, 0.74, 0.28, 0.34];
         let ret_chev = [1.0, 0.88, 0.62, 0.72];
 
@@ -3758,6 +3884,63 @@ void main() {
     }
 
     if (kind < 4.5) {
+        // SHAPE_COMMODITY_GLYPH: Procedural SDF commodity glyphs (Circle..Block/Engine).
+        float d = 0.0;
+        float rim = 0.0;
+        if (aux < 0.5) {
+            d = length(p) - 0.43;
+            rim = 1.0 - smoothstep(0.0, 0.40, length(p));
+        } else if (aux < 1.5) {
+            d = rounded_box_sdf(p, vec2(0.42), 0.055);
+            rim = smoothstep(-0.10, -0.02, d) * 0.6;
+        } else if (aux < 2.5) {
+            vec2 tp = vec2(p.y, p.x);
+            float k = 1.7320508;
+            float r = 0.37;
+            tp.x = abs(tp.x) - r;
+            tp.y = tp.y + r / k;
+            if (tp.x + k * tp.y > 0.0) {
+                tp = vec2(tp.x - k * tp.y, -k * tp.x - tp.y) * 0.5;
+            }
+            tp.x -= clamp(tp.x, -2.0 * r, 0.0);
+            d = -length(tp) * sign(tp.y) - 0.03;
+            rim = 1.0 - smoothstep(0.0, 0.35, length(p));
+        } else if (aux < 3.5) {
+            d = abs(p.x) * 1.12 + abs(p.y) * 0.90 - 0.42;
+            rim = 1.0 - smoothstep(0.0, 0.30, abs(p.x) + abs(p.y));
+        } else if (aux < 4.5) {
+            d = abs(length(p) - 0.31) - 0.11;
+            rim = 1.0 - smoothstep(0.0, 0.11, abs(length(p) - 0.31));
+        } else if (aux < 5.5) {
+            vec2 hp = abs(p);
+            d = max(hp.x * 0.8660254 + hp.y * 0.5, hp.y) - 0.39;
+            rim = smoothstep(-0.12, -0.03, d) * 0.55;
+        } else if (aux < 6.5) {
+            vec2 sp = abs(p);
+            d = min(sp.x * 2.4 + sp.y, sp.x + sp.y * 2.4) * 0.43 - 0.19;
+            rim = 1.0 - smoothstep(0.0, 0.32, length(p));
+        } else if (aux < 7.5) {
+            float rad = length(p);
+            float ang = atan(p.y, p.x);
+            float teeth = cos(ang * 6.0) * 0.055;
+            d = max(rad - (0.37 + teeth), 0.12 - rad);
+            rim = 0.25 * (1.0 - smoothstep(0.12, 0.38, rad));
+        } else {
+            vec2 bp = abs(p);
+            d = max(max(bp.x, bp.y), (bp.x + bp.y) * 0.76) - 0.41;
+            float hole = 0.14 - max(bp.x, bp.y);
+            rim = max(smoothstep(-0.11, -0.02, d) * 0.65, 1.0 - smoothstep(-0.02, 0.02, abs(hole)));
+        }
+        float g_alpha = 1.0 - smoothstep(-0.015, 0.020, d);
+        if (g_alpha <= 0.01) {
+            discard;
+        }
+        vec3 g_col = v_color.rgb + vec3(0.15) * clamp(rim, 0.0, 1.0);
+        gl_FragColor = vec4(g_col, v_color.a * g_alpha);
+        return;
+    }
+
+    if (kind < 5.5) {
         // SHAPE_TRUCK_CAB: Tractor nose, hood, grille, windshield, sleeper roof, tires & mirrors.
         float f_wheel_d = rounded_box_sdf(
             vec2(abs(p.x - 0.18), abs(p.y)) - vec2(0.0, 0.42),
@@ -3813,7 +3996,7 @@ void main() {
         return;
     }
 
-    if (kind < 5.5) {
+    if (kind < 6.5) {
         // SHAPE_TRUCK_BED: Trailer flatbed/container walls, tandem axle tires, deck tray & rear tail lights.
         float f_wheel_d = rounded_box_sdf(
             vec2(abs(p.x - 0.12), abs(p.y)) - vec2(0.0, 0.435),
@@ -4010,6 +4193,61 @@ fragment float4 fragmentShader(RasterizerData in [[stage_in]])
     }
 
     if (kind < 4.5f) {
+        float d = 0.0f;
+        float rim = 0.0f;
+        if (aux < 0.5f) {
+            d = length(p) - 0.43f;
+            rim = 1.0f - smoothstep(0.0f, 0.40f, length(p));
+        } else if (aux < 1.5f) {
+            d = rounded_box_sdf(p, float2(0.42f), 0.055f);
+            rim = smoothstep(-0.10f, -0.02f, d) * 0.6f;
+        } else if (aux < 2.5f) {
+            float2 tp = float2(p.y, p.x);
+            float k = 1.7320508f;
+            float r = 0.37f;
+            tp.x = abs(tp.x) - r;
+            tp.y = tp.y + r / k;
+            if (tp.x + k * tp.y > 0.0f) {
+                tp = float2(tp.x - k * tp.y, -k * tp.x - tp.y) * 0.5f;
+            }
+            tp.x -= clamp(tp.x, -2.0f * r, 0.0f);
+            d = -length(tp) * (tp.y >= 0.0f ? 1.0f : -1.0f) - 0.03f;
+            rim = 1.0f - smoothstep(0.0f, 0.35f, length(p));
+        } else if (aux < 3.5f) {
+            d = abs(p.x) * 1.12f + abs(p.y) * 0.90f - 0.42f;
+            rim = 1.0f - smoothstep(0.0f, 0.30f, abs(p.x) + abs(p.y));
+        } else if (aux < 4.5f) {
+            d = abs(length(p) - 0.31f) - 0.11f;
+            rim = 1.0f - smoothstep(0.0f, 0.11f, abs(length(p) - 0.31f));
+        } else if (aux < 5.5f) {
+            float2 hp = abs(p);
+            d = max(hp.x * 0.8660254f + hp.y * 0.5f, hp.y) - 0.39f;
+            rim = smoothstep(-0.12f, -0.03f, d) * 0.55f;
+        } else if (aux < 6.5f) {
+            float2 sp = abs(p);
+            d = min(sp.x * 2.4f + sp.y, sp.x + sp.y * 2.4f) * 0.43f - 0.19f;
+            rim = 1.0f - smoothstep(0.0f, 0.32f, length(p));
+        } else if (aux < 7.5f) {
+            float rad = length(p);
+            float ang = atan2(p.y, p.x);
+            float teeth = cos(ang * 6.0f) * 0.055f;
+            d = max(rad - (0.37f + teeth), 0.12f - rad);
+            rim = 0.25f * (1.0f - smoothstep(0.12f, 0.38f, rad));
+        } else {
+            float2 bp = abs(p);
+            d = max(max(bp.x, bp.y), (bp.x + bp.y) * 0.76f) - 0.41f;
+            float hole = 0.14f - max(bp.x, bp.y);
+            rim = max(smoothstep(-0.11f, -0.02f, d) * 0.65f, 1.0f - smoothstep(-0.02f, 0.02f, abs(hole)));
+        }
+        float g_alpha = 1.0f - smoothstep(-0.015f, 0.020f, d);
+        if (g_alpha <= 0.01f) {
+            discard_fragment();
+        }
+        float3 g_col = in.v_color.rgb + float3(0.15f) * clamp(rim, 0.0f, 1.0f);
+        return float4(g_col, in.v_color.a * g_alpha);
+    }
+
+    if (kind < 5.5f) {
         float f_wheel_d = rounded_box_sdf(
             float2(abs(p.x - 0.18f), abs(p.y)) - float2(0.0f, 0.42f),
             float2(0.11f, 0.055f),
@@ -4063,7 +4301,7 @@ fragment float4 fragmentShader(RasterizerData in [[stage_in]])
         return float4(col, in.v_color.a * alpha);
     }
 
-    if (kind < 5.5f) {
+    if (kind < 6.5f) {
         float f_wheel_d = rounded_box_sdf(
             float2(abs(p.x - 0.12f), abs(p.y)) - float2(0.0f, 0.435f),
             float2(0.10f, 0.045f),
@@ -4400,7 +4638,10 @@ mod tests {
             1
         );
         assert_eq!(
-            light_out.iter().filter(|q| q.rot_shape[2] == SHAPE_DISC).count(),
+            light_out
+                .iter()
+                .filter(|q| q.rot_shape[2] == SHAPE_COMMODITY_GLYPH)
+                .count(),
             2
         );
 
@@ -4421,7 +4662,10 @@ mod tests {
             3
         );
         assert_eq!(
-            heavy_out.iter().filter(|q| q.rot_shape[2] == SHAPE_DISC).count(),
+            heavy_out
+                .iter()
+                .filter(|q| q.rot_shape[2] == SHAPE_COMMODITY_GLYPH)
+                .count(),
             5
         );
     }
