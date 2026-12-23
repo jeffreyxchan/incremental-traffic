@@ -1,12 +1,12 @@
 //! Left-side intersection rule selector menu and vector icons.
 //!
-//! Players pick one of the 4 intersection types (`4-Way Stop`, `Yield`,
-//! `Traffic Light`, `Roundabout`) from the side palette, then click intersections
-//! on the map to apply that rule directly.
+//! Players pick one of the 3 intersection upgrades (`Yield`, `Traffic Light`,
+//! `Roundabout`) from the side palette, then apply them on the map. Removing an
+//! upgrade returns the intersection to an All-Way Stop.
 
 use macroquad::prelude::*;
 
-use crate::road_graph::TrafficRuleKind;
+use crate::road_graph::{NodeId, TrafficRuleKind};
 
 /// Frame outcome returned by [`IntersectionMenu::update`] for coordinating HUD pointer
 /// capture and `Esc` tool-clearing precedence in the main loop.
@@ -24,7 +24,7 @@ pub struct IntersectionMenuLayout {
     pub panel: Rect,
     pub header: Rect,
     pub clear_button: Rect,
-    pub rows: [(TrafficRuleKind, Rect, Rect); 4],
+    pub rows: [(TrafficRuleKind, Rect, Rect); 3],
     pub footer: Rect,
 }
 
@@ -44,18 +44,18 @@ impl IntersectionMenuLayout {
 
         let max_bottom = (sh - 46.0).max(panel_y + 186.0);
         let available_h = (max_bottom - panel_y).max(186.0);
-        let row_h = ((available_h - header_h - pad_y * 2.0 - footer_h - 3.0 * row_gap) / 4.0)
-            .clamp(32.0, 46.0);
-        let panel_h = header_h + pad_y * 2.0 + 4.0 * row_h + 3.0 * row_gap + footer_h;
+        let row_h = ((available_h - header_h - pad_y * 2.0 - footer_h - 2.0 * row_gap) / 3.0)
+            .clamp(34.0, 48.0);
+        let panel_h = header_h + pad_y * 2.0 + 3.0 * row_h + 2.0 * row_gap + footer_h;
 
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
         let header = Rect::new(panel_x, panel_y, panel_w, header_h);
         let clear_button = Rect::new(panel_x + panel_w - 54.0, panel_y + 5.0, 46.0, 20.0);
 
         let icon_size = (row_h - 12.0).clamp(24.0, 34.0);
-        let mut rows = [(TrafficRuleKind::StopSign, Rect::default(), Rect::default()); 4];
+        let mut rows = [(TrafficRuleKind::Yield, Rect::default(), Rect::default()); 3];
         let mut y = panel_y + header_h + pad_y;
-        for (idx, &kind) in TrafficRuleKind::ALL.iter().enumerate() {
+        for (idx, &kind) in TrafficRuleKind::UPGRADE_TOOLS.iter().enumerate() {
             let row_rect = Rect::new(panel_x + 8.0, y, panel_w - 16.0, row_h);
             let icon_rect = Rect::new(
                 row_rect.x + 8.0,
@@ -79,10 +79,13 @@ impl IntersectionMenuLayout {
     }
 }
 
-/// Interactive left-side palette for selecting and applying intersection types.
+/// Interactive left-side palette for selecting and applying intersection upgrades.
 #[derive(Clone, Debug, Default)]
 pub struct IntersectionMenu {
     pub selected_tool: Option<TrafficRuleKind>,
+    /// Set after clicking a 3-way intersection with the Yield tool while waiting
+    /// for the player to click the specific street arm that must yield.
+    pub pending_yield_node: Option<NodeId>,
     pressed_tool: Option<TrafficRuleKind>,
     pressed_clear: bool,
 }
@@ -99,6 +102,7 @@ impl IntersectionMenu {
 
     pub fn clear_tool(&mut self) {
         self.selected_tool = None;
+        self.pending_yield_node = None;
         self.clear_transient_state();
     }
 
@@ -108,6 +112,7 @@ impl IntersectionMenu {
 
     /// Selects `kind`, or toggles it off if it is already the active tool.
     pub fn select_or_toggle(&mut self, kind: TrafficRuleKind) {
+        self.pending_yield_node = None;
         if self.selected_tool == Some(kind) {
             self.selected_tool = None;
         } else {
@@ -126,12 +131,21 @@ impl IntersectionMenu {
             return IntersectionMenuOutcome::default();
         }
 
-        if self.selected_tool.is_some() && is_key_pressed(KeyCode::Escape) {
-            self.clear_tool();
-            return IntersectionMenuOutcome {
-                consumes_mouse: false,
-                consumed_escape: true,
-            };
+        if is_key_pressed(KeyCode::Escape) {
+            if self.pending_yield_node.take().is_some() {
+                self.clear_transient_state();
+                return IntersectionMenuOutcome {
+                    consumes_mouse: false,
+                    consumed_escape: true,
+                };
+            }
+            if self.selected_tool.is_some() {
+                self.clear_tool();
+                return IntersectionMenuOutcome {
+                    consumes_mouse: false,
+                    consumed_escape: true,
+                };
+            }
         }
 
         let layout = IntersectionMenuLayout::compute(screen_width(), screen_height());
@@ -156,6 +170,7 @@ impl IntersectionMenu {
             if self.pressed_clear && self.selected_tool.is_some() && layout.clear_button.contains(mouse)
             {
                 self.selected_tool = None;
+                self.pending_yield_node = None;
             } else if let Some(pk) = self.pressed_tool {
                 if layout
                     .rows
@@ -364,19 +379,37 @@ impl IntersectionMenu {
             1.0,
             Color::new(0.18, 0.27, 0.38, 0.65),
         );
-        let (footer_msg, footer_col) = if let Some(kind) = self.selected_tool {
+        let (footer_msg, footer_col) = if self.selected_tool == Some(TrafficRuleKind::Yield) {
+            if self.pending_yield_node.is_some() {
+                (
+                    "Click yielding street (Esc)".to_owned(),
+                    rule_accent_color(TrafficRuleKind::Yield),
+                )
+            } else {
+                (
+                    "Click 3-way street/node (Esc)".to_owned(),
+                    rule_accent_color(TrafficRuleKind::Yield),
+                )
+            }
+        } else if let Some(kind) = self.selected_tool {
             (
                 format!("Click node -> {} (Esc)", kind.label()),
                 rule_accent_color(kind),
             )
         } else {
-            ("Click type, then map node".to_owned(), muted_color)
+            ("Click upgrade, or inspect node".to_owned(), muted_color)
         };
         draw_text(&footer_msg, ft.x + 10.0, ft.y + 17.0, 12.5, footer_col);
     }
 
     /// Draws a lightweight cursor badge while an intersection placement tool is active over the map.
-    pub fn draw_cursor_badge(&self, hovered_node_rule: Option<TrafficRuleKind>, show: bool) {
+    pub fn draw_cursor_badge(
+        &self,
+        hovered_node_rule: Option<TrafficRuleKind>,
+        hovered_is_three_way: bool,
+        hovered_yield_arm: bool,
+        show: bool,
+    ) {
         if !show {
             return;
         }
@@ -386,22 +419,56 @@ impl IntersectionMenu {
 
         let mouse = Vec2::from(mouse_position());
         let accent = rule_accent_color(kind);
-        let (label, text_col, border_col) = match hovered_node_rule {
-            Some(existing) if existing == kind => (
-                format!("Already {}", kind.label()),
-                Color::new(0.70, 0.78, 0.88, 1.0),
-                Color::new(0.36, 0.44, 0.54, 0.85),
-            ),
-            Some(_) => (
-                format!("Apply {}", kind.label()),
-                Color::new(0.95, 0.98, 1.0, 1.0),
-                accent,
-            ),
-            None => (
-                kind.label().to_owned(),
-                Color::new(0.92, 0.96, 1.0, 1.0),
-                accent,
-            ),
+        let (label, text_col, border_col) = if kind == TrafficRuleKind::Yield {
+            if hovered_yield_arm {
+                (
+                    "Yield this street".to_owned(),
+                    Color::new(0.95, 0.98, 1.0, 1.0),
+                    accent,
+                )
+            } else if self.pending_yield_node.is_some() {
+                (
+                    "Click street to yield".to_owned(),
+                    Color::new(0.95, 0.98, 1.0, 1.0),
+                    accent,
+                )
+            } else if hovered_node_rule.is_some() && !hovered_is_three_way {
+                (
+                    "3-way intersections only".to_owned(),
+                    Color::new(0.98, 0.56, 0.56, 1.0),
+                    Color::new(0.90, 0.32, 0.32, 0.90),
+                )
+            } else if hovered_is_three_way {
+                (
+                    "Click node or street".to_owned(),
+                    Color::new(0.95, 0.98, 1.0, 1.0),
+                    accent,
+                )
+            } else {
+                (
+                    "Yield (3-way only)".to_owned(),
+                    Color::new(0.92, 0.96, 1.0, 1.0),
+                    accent,
+                )
+            }
+        } else {
+            match hovered_node_rule {
+                Some(existing) if existing == kind => (
+                    format!("Already {}", kind.label()),
+                    Color::new(0.70, 0.78, 0.88, 1.0),
+                    Color::new(0.36, 0.44, 0.54, 0.85),
+                ),
+                Some(_) => (
+                    format!("Apply {}", kind.label()),
+                    Color::new(0.95, 0.98, 1.0, 1.0),
+                    accent,
+                ),
+                None => (
+                    kind.label().to_owned(),
+                    Color::new(0.92, 0.96, 1.0, 1.0),
+                    accent,
+                ),
+            }
         };
 
         let text_w = measure_text(&label, None, 13, 1.0).width;
@@ -432,7 +499,7 @@ pub fn rule_accent_color(kind: TrafficRuleKind) -> Color {
 const fn rule_subtitle(kind: TrafficRuleKind) -> &'static str {
     match kind {
         TrafficRuleKind::StopSign => "All-way halt",
-        TrafficRuleKind::Yield => "Yield on entry",
+        TrafficRuleKind::Yield => "3-way yield",
         TrafficRuleKind::TrafficLight => "2-phase signal",
         TrafficRuleKind::Roundabout => "Center island",
     }
@@ -544,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn intersection_menu_layout_contains_all_four_types_without_overlap() {
+    fn intersection_menu_layout_contains_upgrade_tools_without_all_way_stop() {
         for (sw, sh) in [(1280.0, 800.0), (800.0, 600.0), (640.0, 480.0)] {
             let layout = IntersectionMenuLayout::compute(sw, sh);
             assert!(layout.panel.x >= 0.0 && layout.panel.y >= 190.0);
@@ -552,7 +619,8 @@ mod tests {
             assert!(!rects_overlap(layout.header, layout.footer));
 
             let kinds: Vec<TrafficRuleKind> = layout.rows.iter().map(|(k, _, _)| *k).collect();
-            assert_eq!(kinds, TrafficRuleKind::ALL);
+            assert_eq!(kinds, TrafficRuleKind::UPGRADE_TOOLS);
+            assert!(!kinds.contains(&TrafficRuleKind::StopSign));
 
             for (idx, (_, row, icon)) in layout.rows.iter().enumerate() {
                 assert!(layout.panel.contains(Vec2::new(row.x + 1.0, row.y + 1.0)));
@@ -576,20 +644,25 @@ mod tests {
     fn intersection_menu_selection_toggles_switches_and_clears() {
         let mut menu = IntersectionMenu::new();
         assert_eq!(menu.selected_tool, None);
+        assert_eq!(menu.pending_yield_node, None);
 
         menu.select_or_toggle(TrafficRuleKind::Roundabout);
         assert_eq!(menu.selected_tool, Some(TrafficRuleKind::Roundabout));
 
-        // Clicking a different rule switches directly to it.
+        // Clicking a different rule switches directly to it and clears pending yield state.
+        menu.pending_yield_node = Some(3);
         menu.select_or_toggle(TrafficRuleKind::TrafficLight);
         assert_eq!(menu.selected_tool, Some(TrafficRuleKind::TrafficLight));
+        assert_eq!(menu.pending_yield_node, None);
 
         // Clicking the already selected rule toggles it back off.
         menu.select_or_toggle(TrafficRuleKind::TrafficLight);
         assert_eq!(menu.selected_tool, None);
 
         menu.select_or_toggle(TrafficRuleKind::Yield);
+        menu.pending_yield_node = Some(7);
         menu.clear_tool();
         assert_eq!(menu.selected_tool, None);
+        assert_eq!(menu.pending_yield_node, None);
     }
 }

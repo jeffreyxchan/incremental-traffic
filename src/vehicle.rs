@@ -15,7 +15,7 @@ pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
     roundabout_turn_length, sample_hermite_turn, sample_roundabout_turn, ApproachClearance,
     LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutArcGeometry, RoundaboutCurve,
-    RoundaboutTurnParams, SplineSample, TrafficRule,
+    RoundaboutTurnParams, SplineSample, TrafficRule, YieldArm,
 };
 
 const ROUNDABOUT_SPEED_2D: f32 = 9.0;
@@ -370,6 +370,7 @@ struct ClaimCandidate {
     dist_to_stop: f32,
     downstream_has_room: bool,
     speed: f32,
+    target_speed: f32,
     length: f32,
     width: f32,
     entry_road: Option<(RoadId, LaneIndex)>,
@@ -1073,6 +1074,13 @@ impl TrafficSimulation {
                 };
                 let lookahead = 48.0f32.max(speed * 2.5);
                 if dist_to_stop > min_stop_check && dist_to_stop < lookahead {
+                    let yield_arm_opt = match graph.nodes[end_node_id].rule {
+                        TrafficRule::Yield { yield_arm } => Some(yield_arm),
+                        _ => None,
+                    };
+                    let is_yield_priority =
+                        yield_arm_opt.is_some_and(|arm| !arm.matches_road(road_id));
+
                     let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
                         self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
                     } else if let Some((next_road, next_lane)) = next_route {
@@ -1081,6 +1089,7 @@ impl TrafficSimulation {
                             next_road,
                             next_lane,
                             end_is_rb,
+                            is_yield_priority,
                             end_node_radius,
                             length,
                             idx,
@@ -1122,6 +1131,19 @@ impl TrafficSimulation {
                         } else {
                             ApproachClearance::Proceed
                         }
+                    } else if let Some(yield_arm) = yield_arm_opt {
+                        self.evaluate_yield_clearance(
+                            graph,
+                            logistics,
+                            idx,
+                            end_node_id,
+                            yield_arm,
+                            Some(road_id),
+                            dist_to_stop,
+                            speed,
+                            target_speed,
+                            length,
+                        )
                     } else {
                         graph.nodes[end_node_id].evaluate_clearance(
                             approach_dir,
@@ -1979,6 +2001,7 @@ impl TrafficSimulation {
                                 out_road,
                                 out_lane,
                                 host_is_rb,
+                                false,
                                 host_r,
                                 length,
                                 idx,
@@ -2034,6 +2057,7 @@ impl TrafficSimulation {
                                 dist_to_stop,
                                 downstream_has_room,
                                 speed,
+                                target_speed: self.vehicles[idx].target_speed,
                                 length,
                                 width,
                                 entry_road: None,
@@ -2098,6 +2122,12 @@ impl TrafficSimulation {
                 let stop_wait_time = self.vehicles[idx].stop_wait_time;
 
                 let next_route = self.vehicles[idx].next_route;
+                let yield_arm_opt = match graph.nodes[end_node_id].rule {
+                    TrafficRule::Yield { yield_arm } => Some(yield_arm),
+                    _ => None,
+                };
+                let is_yield_priority =
+                    yield_arm_opt.is_some_and(|arm| !arm.matches_road(road_id));
                 let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
                     self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
                 } else if let Some((next_road, next_lane)) = next_route {
@@ -2106,6 +2136,7 @@ impl TrafficSimulation {
                         next_road,
                         next_lane,
                         end_is_rb,
+                        is_yield_priority,
                         end_node_radius,
                         length,
                         idx,
@@ -2163,6 +2194,7 @@ impl TrafficSimulation {
                         dist_to_stop,
                         downstream_has_room,
                         speed,
+                        target_speed: self.vehicles[idx].target_speed,
                         length,
                         width,
                         entry_road: Some((road_id, lane_index)),
@@ -2225,6 +2257,19 @@ impl TrafficSimulation {
                 } else {
                     true
                 }
+            } else if let TrafficRule::Yield { yield_arm } = graph.nodes[cand.node_id].rule {
+                self.evaluate_yield_clearance(
+                    graph,
+                    logistics,
+                    cand.veh_idx,
+                    cand.node_id,
+                    yield_arm,
+                    cand.entry_road.map(|(r, _)| r),
+                    cand.dist_to_stop,
+                    cand.speed,
+                    cand.target_speed,
+                    cand.length,
+                ) == ApproachClearance::Proceed
             } else {
                 graph.nodes[cand.node_id].evaluate_clearance(
                     cand.approach_dir,
@@ -2516,6 +2561,7 @@ impl TrafficSimulation {
                         out_road,
                         out_lane,
                         host_is_rb,
+                        false,
                         host_r,
                         length,
                         idx,
@@ -2557,6 +2603,19 @@ impl TrafficSimulation {
                     } else {
                         ApproachClearance::Proceed
                     }
+                } else if let TrafficRule::Yield { yield_arm } = graph.nodes[host_node].rule {
+                    self.evaluate_yield_clearance(
+                        graph,
+                        logistics,
+                        idx,
+                        host_node,
+                        yield_arm,
+                        None,
+                        dist_to_stop,
+                        speed,
+                        target_speed,
+                        length,
+                    )
                 } else {
                     graph.nodes[host_node].evaluate_clearance(
                         approach_dir,
@@ -3283,6 +3342,194 @@ impl TrafficSimulation {
         best
     }
 
+    fn kinematic_travel_time(dist: f32, speed: f32, max_speed: f32, accel: f32) -> f32 {
+        if dist <= 0.0 {
+            return 0.0;
+        }
+        let v0 = speed.max(0.0);
+        let v_max = max_speed.max(v0).max(1.0);
+        let a = accel.max(0.25);
+        let t_acc = (v_max - v0) / a;
+        let d_acc = 0.5 * (v0 + v_max) * t_acc;
+        if dist <= d_acc {
+            let disc = (v0 * v0 + 2.0 * a * dist).max(0.0);
+            (-v0 + disc.sqrt()) / a
+        } else {
+            t_acc + (dist - d_acc) / v_max
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_yield_clearance(
+        &self,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        veh_idx: usize,
+        node_id: NodeId,
+        yield_arm: YieldArm,
+        entry_road: Option<RoadId>,
+        dist_to_stop: f32,
+        speed: f32,
+        target_speed: f32,
+        length: f32,
+    ) -> ApproachClearance {
+        if entry_road.is_some_and(|r| !yield_arm.matches_road(r)) {
+            return ApproachClearance::Proceed;
+        }
+
+        let eff_target = if let Some(r) = entry_road {
+            let lane = self.vehicles[veh_idx].lane_index;
+            if matches!(self.vehicles[veh_idx].role, VehicleRole::DeliveryTruck(_)) {
+                target_speed
+            } else {
+                target_speed.min(graph.edges[r].lanes[lane].speed_limit)
+            }
+        } else {
+            target_speed.min(13.5)
+        };
+        let node_r = graph.nodes[node_id].radius;
+        let dist_entry = dist_to_stop.max(0.0);
+        let dist_exit = dist_entry + 2.0 * node_r + length + 1.5;
+        let t_enter_v =
+            Self::kinematic_travel_time(dist_entry, speed, eff_target, self.idm.max_accel);
+        let t_exit_v =
+            Self::kinematic_travel_time(dist_exit, speed, eff_target, self.idm.max_accel);
+
+        let overlaps_conflict = |t_enter_o: f32, t_exit_o: f32| -> bool {
+            (t_enter_v - 0.25) <= (t_exit_o + 0.55) && (t_enter_o - 0.35) <= (t_exit_v + 0.55)
+        };
+
+        for (vi, ov) in self.vehicles.iter().enumerate() {
+            if vi == veh_idx {
+                continue;
+            }
+            if let Some(drive) = ov.facility_drive {
+                match drive {
+                    FacilityDrive::Entering {
+                        facility_id, dist, ..
+                    } => {
+                        if logistics.facilities[facility_id].host_node == node_id {
+                            let clear_dist = node_r + ov.length * 0.5 + 1.0;
+                            if dist < clear_dist {
+                                let rem = (clear_dist - dist).max(0.0);
+                                let t_exit_o = Self::kinematic_travel_time(
+                                    rem,
+                                    ov.current_speed,
+                                    ov.target_speed.min(13.5),
+                                    self.idm.max_accel,
+                                );
+                                if overlaps_conflict(0.0, t_exit_o) {
+                                    return ApproachClearance::HoldAtStopLine;
+                                }
+                            }
+                        }
+                    }
+                    FacilityDrive::Exiting {
+                        facility_id,
+                        path_bay_index,
+                        dist,
+                        intersection_cleared: ov_cleared,
+                        ..
+                    } => {
+                        let fac = &logistics.facilities[facility_id];
+                        if fac.host_node == node_id
+                            && (ov_cleared || ov.claimed_node == Some(node_id))
+                        {
+                            let safe_bay = path_bay_index.min(fac.bays.len().max(1) - 1);
+                            let total_len = fac.outbound_total_length(safe_bay);
+                            let stop_line_d = (total_len - node_r - 1.2)
+                                .max(fac.bays[safe_bay].exit_to_gate.length() + 1.0);
+                            let o_dist_to_stop =
+                                (stop_line_d - (dist + ov.length * 0.5)).max(0.0);
+                            let o_dist_to_exit =
+                                ((total_len + node_r + ov.length * 0.5 + 1.0) - dist).max(0.0);
+                            let o_vmax = ov.target_speed.min(13.5);
+                            let t_enter_o = Self::kinematic_travel_time(
+                                o_dist_to_stop,
+                                ov.current_speed,
+                                o_vmax,
+                                self.idm.max_accel,
+                            );
+                            let t_exit_o = Self::kinematic_travel_time(
+                                o_dist_to_exit,
+                                ov.current_speed,
+                                o_vmax,
+                                self.idm.max_accel,
+                            );
+                            if overlaps_conflict(t_enter_o, t_exit_o) {
+                                return ApproachClearance::HoldAtStopLine;
+                            }
+                        }
+                    }
+                }
+            } else if ov.is_on_road() {
+                let o_edge = &graph.edges[ov.road_id];
+                if o_edge.end_node == node_id {
+                    if Some(ov.road_id) == entry_road {
+                        continue;
+                    }
+                    let is_o_priority = !yield_arm.matches_road(ov.road_id);
+                    let o_stop_d = o_edge.stop_line_distance(node_r);
+                    let o_committed = ov.claimed_node == Some(node_id)
+                        || ov.intersection_cleared
+                        || (ov.distance_along_road + ov.length * 0.5 > o_stop_d - 0.5);
+                    if is_o_priority || o_committed {
+                        let o_dist_to_stop =
+                            (o_stop_d - (ov.distance_along_road + ov.length * 0.5)).max(0.0);
+                        let o_dist_to_exit =
+                            ((o_edge.length() + node_r + ov.length * 0.5 + 1.0)
+                                - ov.distance_along_road)
+                                .max(0.0);
+                        let o_vmax = if matches!(ov.role, VehicleRole::DeliveryTruck(_)) {
+                            ov.target_speed
+                        } else {
+                            ov.target_speed.min(o_edge.lanes[ov.lane_index].speed_limit)
+                        };
+                        let t_enter_o = Self::kinematic_travel_time(
+                            o_dist_to_stop,
+                            ov.current_speed,
+                            o_vmax,
+                            self.idm.max_accel,
+                        );
+                        let t_exit_o = Self::kinematic_travel_time(
+                            o_dist_to_exit,
+                            ov.current_speed,
+                            o_vmax,
+                            self.idm.max_accel,
+                        );
+                        if overlaps_conflict(t_enter_o, t_exit_o) {
+                            return ApproachClearance::HoldAtStopLine;
+                        }
+                    }
+                } else if o_edge.start_node == node_id {
+                    if ov.prev_route.is_some_and(|(pr, _)| Some(pr) == entry_road) {
+                        continue;
+                    }
+                    let clear_dist = node_r + ov.length * 0.5 + 1.0;
+                    if ov.distance_along_road < clear_dist {
+                        let rem = (clear_dist - ov.distance_along_road).max(0.0);
+                        let o_vmax = if matches!(ov.role, VehicleRole::DeliveryTruck(_)) {
+                            ov.target_speed
+                        } else {
+                            ov.target_speed.min(o_edge.lanes[ov.lane_index].speed_limit)
+                        };
+                        let t_exit_o = Self::kinematic_travel_time(
+                            rem,
+                            ov.current_speed,
+                            o_vmax,
+                            self.idm.max_accel,
+                        );
+                        if overlaps_conflict(0.0, t_exit_o) {
+                            return ApproachClearance::HoldAtStopLine;
+                        }
+                    }
+                }
+            }
+        }
+
+        ApproachClearance::Proceed
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn downstream_road_has_room(
         &self,
@@ -3290,6 +3537,7 @@ impl TrafficSimulation {
         out_road: RoadId,
         out_lane: LaneIndex,
         is_roundabout_node: bool,
+        allow_rolling_tail: bool,
         node_r: f32,
         veh_len: f32,
         skip_idx: usize,
@@ -3300,6 +3548,9 @@ impl TrafficSimulation {
             return match next_bucket.first() {
                 Some(&(_, rear_idx)) if rear_idx != skip_idx => {
                     let rear = &self.vehicles[rear_idx];
+                    if allow_rolling_tail && rear.current_speed >= 2.5 {
+                        return true;
+                    }
                     let rear_bumper = rear.distance_along_road - rear.length * 0.5;
                     rear_bumper > next_start_r + veh_len * 0.5 + 1.2
                 }
@@ -4179,7 +4430,15 @@ mod tests {
     #[test]
     fn idm_brakes_smoothly_and_prevents_overlap_behind_stopped_leader() {
         let mut graph = RoadGraph::new_grid(2, 2, 120.0, 1);
-        graph.nodes[1].rule = TrafficRule::Yield;
+        let yield_other = graph
+            .edges
+            .iter()
+            .find(|e| e.end_node == 1 && e.start_node != 0)
+            .unwrap()
+            .id;
+        graph.nodes[1].rule = TrafficRule::Yield {
+            yield_arm: YieldArm::IncomingRoad(yield_other),
+        };
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
 
         let mut sim = TrafficSimulation::new(42);
@@ -5222,7 +5481,21 @@ mod tests {
             other => panic!("Expected Roundabout on node 5, got {other:?}"),
         };
         for &perimeter in &[1usize, 4, 6, 9] {
-            graph.nodes[perimeter].rule = TrafficRule::Yield;
+            if graph.is_three_way_intersection(perimeter) {
+                let arm = graph.nodes[perimeter]
+                    .incoming_roads
+                    .iter()
+                    .copied()
+                    .find(|&r| graph.edges[r].start_node != 5)
+                    .map(YieldArm::IncomingRoad)
+                    .unwrap();
+                graph.set_yield_rule(perimeter, arm);
+            } else {
+                graph.set_intersection_rule(
+                    perimeter,
+                    crate::road_graph::TrafficRuleKind::Roundabout,
+                );
+            }
         }
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         let node5_pos = graph.nodes[5].position;
@@ -5378,7 +5651,21 @@ mod tests {
         graph.cycle_intersection_rule(5);
         graph.cycle_intersection_rule(5).unwrap();
         for &perimeter in &[1usize, 4, 6, 9] {
-            graph.nodes[perimeter].rule = TrafficRule::Yield;
+            if graph.is_three_way_intersection(perimeter) {
+                let arm = graph.nodes[perimeter]
+                    .incoming_roads
+                    .iter()
+                    .copied()
+                    .find(|&r| graph.edges[r].start_node != 5)
+                    .map(YieldArm::IncomingRoad)
+                    .unwrap();
+                graph.set_yield_rule(perimeter, arm);
+            } else {
+                graph.set_intersection_rule(
+                    perimeter,
+                    crate::road_graph::TrafficRuleKind::Roundabout,
+                );
+            }
         }
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         let node5_r = graph.nodes[5].radius;
@@ -5469,7 +5756,21 @@ mod tests {
         graph.cycle_intersection_rule(5);
         graph.cycle_intersection_rule(5).unwrap();
         for &perimeter in &[1usize, 4, 6, 9] {
-            graph.nodes[perimeter].rule = TrafficRule::Yield;
+            if graph.is_three_way_intersection(perimeter) {
+                let arm = graph.nodes[perimeter]
+                    .incoming_roads
+                    .iter()
+                    .copied()
+                    .find(|&r| graph.edges[r].start_node != 5)
+                    .map(YieldArm::IncomingRoad)
+                    .unwrap();
+                graph.set_yield_rule(perimeter, arm);
+            } else {
+                graph.set_intersection_rule(
+                    perimeter,
+                    crate::road_graph::TrafficRuleKind::Roundabout,
+                );
+            }
         }
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         let node5_r = graph.nodes[5].radius;
@@ -5615,7 +5916,21 @@ mod tests {
             other => panic!("Expected Roundabout on node 5, got {other:?}"),
         };
         for &perimeter in &[1usize, 4, 6, 9] {
-            graph.nodes[perimeter].rule = TrafficRule::Yield;
+            if graph.is_three_way_intersection(perimeter) {
+                let arm = graph.nodes[perimeter]
+                    .incoming_roads
+                    .iter()
+                    .copied()
+                    .find(|&r| graph.edges[r].start_node != 5)
+                    .map(YieldArm::IncomingRoad)
+                    .unwrap();
+                graph.set_yield_rule(perimeter, arm);
+            } else {
+                graph.set_intersection_rule(
+                    perimeter,
+                    crate::road_graph::TrafficRuleKind::Roundabout,
+                );
+            }
         }
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         let node5_pos = graph.nodes[5].position;
@@ -5871,8 +6186,22 @@ mod tests {
     #[test]
     fn trucks_follow_exact_single_shortest_path_and_adopt_custom_edited_paths() {
         let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
-        for node in &mut graph.nodes {
-            node.rule = TrafficRule::Yield;
+        for nid in 0..graph.nodes.len() {
+            if graph.is_three_way_intersection(nid) {
+                // Make the inward interior spoke yield so both perimeter corridors flow without stopping.
+                let spoke = graph.nodes[nid]
+                    .incoming_roads
+                    .iter()
+                    .copied()
+                    .find(|&r| {
+                        let s = graph.edges[r].start_node;
+                        matches!(s, 5 | 6 | 9 | 10)
+                    })
+                    .unwrap();
+                graph.set_yield_rule(nid, YieldArm::IncomingRoad(spoke));
+            } else {
+                graph.nodes[nid].rule = TrafficRule::StopSign { min_stop_time: 0.0 };
+            }
         }
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         logistics.credits = 2000;
@@ -5897,31 +6226,42 @@ mod tests {
 
         let mut recorded_fwd: [Vec<RoadId>; 2] = [Vec::new(), Vec::new()];
         let mut recorded_rev: [Vec<RoadId>; 2] = [Vec::new(), Vec::new()];
+        let mut trip1_done = [false; 2];
         let dt = 1.0 / 60.0;
 
-        for _ in 0..(140 * 60) {
+        for _ in 0..(240 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
             for (ti, v) in sim.vehicles.iter().enumerate() {
+                if trip1_done[ti] {
+                    continue;
+                }
+                let truck = v.as_truck().unwrap();
+                if !recorded_rev[ti].is_empty()
+                    && matches!(truck.phase, TruckPhase::LoadingAtSource { .. })
+                {
+                    trip1_done[ti] = true;
+                    continue;
+                }
                 if v.is_on_road() {
-                    let phase = v.as_truck().unwrap().phase;
-                    if phase == TruckPhase::HeadingToDestination {
+                    let phase = truck.phase;
+                    if phase == TruckPhase::HeadingToDestination && truck.round_trips_completed == 0
+                    {
                         if recorded_fwd[ti].last() != Some(&v.road_id) {
                             recorded_fwd[ti].push(v.road_id);
                         }
                     } else if phase == TruckPhase::HeadingToSource
+                        && truck.round_trips_completed == 1
                         && recorded_rev[ti].last() != Some(&v.road_id)
                     {
                         recorded_rev[ti].push(v.road_id);
                     }
                 }
             }
-            if !recorded_rev[0].is_empty()
-                && !recorded_rev[1].is_empty()
-                && sim.vehicles.iter().all(|v| {
-                    let truck = v.as_truck().unwrap();
-                    truck.round_trips_completed >= 1
-                        && matches!(truck.phase, TruckPhase::LoadingAtSource { .. })
-                })
+            if trip1_done == [true, true]
+                && matches!(
+                    sim.vehicles[0].as_truck().unwrap().phase,
+                    TruckPhase::LoadingAtSource { .. }
+                )
             {
                 break;
             }
@@ -5976,7 +6316,7 @@ mod tests {
         );
         let mut tracking_rev = false;
 
-        for _ in 0..(200 * 60) {
+        for _ in 0..(300 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
             let v = &sim.vehicles[0];
             let truck = v.as_truck().unwrap();
@@ -6021,6 +6361,213 @@ mod tests {
         assert!(
             saw_orig_rev_trip,
             "Truck did not preserve separate return path"
+        );
+    }
+
+    #[test]
+    fn yield_priority_roads_never_slow_down_for_intersection() {
+        let mut graph = RoadGraph::new_grid(3, 3, 100.0, 1);
+        let node_id = graph
+            .nodes
+            .iter()
+            .position(|n| graph.is_three_way_intersection(n.id))
+            .expect("3x3 grid should have a 3-way perimeter node");
+        let yield_arm = graph.default_yield_arm(node_id).unwrap();
+        graph.set_yield_rule(node_id, yield_arm).unwrap();
+        let YieldArm::IncomingRoad(yield_road) = yield_arm else {
+            panic!("Expected IncomingRoad yield arm on grid node");
+        };
+
+        let prio_ins: Vec<RoadId> = graph.nodes[node_id]
+            .incoming_roads
+            .iter()
+            .copied()
+            .filter(|&r| r != yield_road)
+            .collect();
+        assert_eq!(prio_ins.len(), 2);
+        let prio_a = prio_ins[0];
+        let prio_b = prio_ins[1];
+        let find_partner_out = |in_road: RoadId| -> RoadId {
+            let from = graph.edges[in_road].start_node;
+            graph.nodes[node_id]
+                .outgoing_roads
+                .iter()
+                .copied()
+                .find(|&r| graph.edges[r].end_node == from)
+                .unwrap()
+        };
+        let out_a = find_partner_out(prio_a);
+        let out_b = find_partner_out(prio_b);
+
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(77);
+
+        let mut p0 = make_test_vehicle(0, prio_a, 60.0, 16.0, VehicleRole::Ambient);
+        p0.target_speed = 16.0;
+        p0.next_route = Some((out_b, 0));
+
+        let mut p1 = make_test_vehicle(1, prio_b, 62.0, 16.0, VehicleRole::Ambient);
+        p1.target_speed = 16.0;
+        p1.next_route = Some((out_a, 0));
+
+        let stop_y = graph.edges[yield_road].stop_line_distance(graph.nodes[node_id].radius);
+        let mut y2 = make_test_vehicle(2, yield_road, stop_y - 2.4, 0.0, VehicleRole::Ambient);
+        y2.target_speed = 16.0;
+        y2.next_route = Some((out_b, 0));
+
+        sim.vehicles.push(p0);
+        sim.vehicles.push(p1);
+        sim.vehicles.push(y2);
+
+        let dt = 1.0 / 60.0;
+        let node_r = graph.nodes[node_id].radius;
+        let mut p0_min_speed = f32::INFINITY;
+        let mut p1_min_speed = f32::INFINITY;
+        let mut p0_crossed = false;
+        let mut p1_crossed = false;
+        let mut y2_crossed = false;
+
+        for tick in 0..(60 * 10) {
+            sim.update(&mut graph, &mut logistics, dt);
+
+            for i in 0..sim.vehicles.len() {
+                let pi = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[i]);
+                for j in (i + 1)..sim.vehicles.len() {
+                    let pj = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[j]);
+                    assert!(
+                        !vehicles_overlap_2d(
+                            pi,
+                            sim.vehicles[i].length,
+                            sim.vehicles[i].width,
+                            pj,
+                            sim.vehicles[j].length,
+                            sim.vehicles[j].width,
+                            0.1,
+                        ),
+                        "2D overlap at tick {tick} between v{} and v{}",
+                        sim.vehicles[i].id,
+                        sim.vehicles[j].id
+                    );
+                }
+            }
+
+            let v0 = &sim.vehicles[0];
+            if v0.road_id == prio_a || (v0.road_id == out_b && v0.distance_along_road <= node_r + 8.0) {
+                p0_min_speed = p0_min_speed.min(v0.current_speed);
+            }
+            if v0.road_id == out_b && v0.distance_along_road > node_r + 5.0 {
+                p0_crossed = true;
+            }
+
+            let v1 = &sim.vehicles[1];
+            if v1.road_id == prio_b || (v1.road_id == out_a && v1.distance_along_road <= node_r + 8.0) {
+                p1_min_speed = p1_min_speed.min(v1.current_speed);
+            }
+            if v1.road_id == out_a && v1.distance_along_road > node_r + 5.0 {
+                p1_crossed = true;
+            }
+
+            let v2 = &sim.vehicles[2];
+            if v2.road_id == out_b && v2.distance_along_road > node_r + 2.0 {
+                y2_crossed = true;
+            }
+        }
+
+        assert!(p0_crossed && p1_crossed, "Both priority cars must cross the Yield intersection");
+        assert!(
+            p0_min_speed >= 15.8 && p1_min_speed >= 15.8,
+            "Priority vehicles must not slow down for Yield intersections: p0_min={p0_min_speed:.3}, p1_min={p1_min_speed:.3}"
+        );
+        assert!(
+            y2_crossed,
+            "Yielding vehicle should proceed smoothly once priority traffic clears"
+        );
+    }
+
+    #[test]
+    fn yield_arm_waits_for_approaching_priority_and_never_cuts_off() {
+        let mut graph = RoadGraph::new_grid(3, 3, 100.0, 1);
+        let node_id = graph
+            .nodes
+            .iter()
+            .position(|n| graph.is_three_way_intersection(n.id))
+            .unwrap();
+        let yield_arm = graph.default_yield_arm(node_id).unwrap();
+        graph.set_yield_rule(node_id, yield_arm).unwrap();
+        let YieldArm::IncomingRoad(yield_road) = yield_arm else {
+            panic!();
+        };
+        let prio_in = graph.nodes[node_id]
+            .incoming_roads
+            .iter()
+            .copied()
+            .find(|&r| r != yield_road)
+            .unwrap();
+        let prio_out = graph.nodes[node_id]
+            .outgoing_roads
+            .iter()
+            .copied()
+            .find(|&r| graph.edges[r].end_node != graph.edges[yield_road].start_node && graph.edges[r].end_node != graph.edges[prio_in].start_node)
+            .unwrap();
+
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(88);
+
+        let node_r = graph.nodes[node_id].radius;
+        let stop_p = graph.edges[prio_in].stop_line_distance(node_r);
+        let stop_y = graph.edges[yield_road].stop_line_distance(node_r);
+
+        // Priority car ~28m upstream cruising at 16 m/s (~1.75s to stop line).
+        let mut p = make_test_vehicle(0, prio_in, stop_p - 30.0, 16.0, VehicleRole::Ambient);
+        p.target_speed = 16.0;
+        p.next_route = Some((prio_out, 0));
+
+        // Yielding car approaching stop line from 14m back at 11 m/s: must yield rather than cutting off.
+        let mut y = make_test_vehicle(1, yield_road, stop_y - 16.0, 11.0, VehicleRole::Ambient);
+        y.target_speed = 16.0;
+        y.next_route = Some((prio_out, 0));
+
+        sim.vehicles.push(p);
+        sim.vehicles.push(y);
+
+        let dt = 1.0 / 60.0;
+        let mut p_entered_tick = None;
+        let mut y_entered_tick = None;
+        let mut y_min_speed_before_cross = f32::INFINITY;
+
+        for tick in 0..(60 * 10) {
+            sim.update(&mut graph, &mut logistics, dt);
+            if p_entered_tick.is_none() && sim.vehicles[0].road_id == prio_out {
+                p_entered_tick = Some(tick);
+            }
+            if y_entered_tick.is_none() && sim.vehicles[1].road_id == prio_out {
+                y_entered_tick = Some(tick);
+            }
+            if sim.vehicles[1].road_id == yield_road {
+                y_min_speed_before_cross = y_min_speed_before_cross.min(sim.vehicles[1].current_speed);
+            }
+            let p_pose = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[0]);
+            let y_pose = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[1]);
+            assert!(!vehicles_overlap_2d(
+                p_pose,
+                sim.vehicles[0].length,
+                sim.vehicles[0].width,
+                y_pose,
+                sim.vehicles[1].length,
+                sim.vehicles[1].width,
+                0.15,
+            ));
+        }
+
+        let pt = p_entered_tick.expect("Priority vehicle must clear junction");
+        let yt = y_entered_tick.expect("Yielding vehicle must eventually clear junction");
+        assert!(
+            yt > pt,
+            "Yielding vehicle (tick {yt}) must yield and enter after priority vehicle (tick {pt})"
+        );
+        assert!(
+            y_min_speed_before_cross < 6.0,
+            "Yielding vehicle should decelerate while waiting for priority car (min={y_min_speed_before_cross:.2})"
         );
     }
 }

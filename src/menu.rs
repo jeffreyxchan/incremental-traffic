@@ -1319,7 +1319,7 @@ impl NewGameUi {
                     TrafficRule::TrafficLight(_) => lights += 1,
                     TrafficRule::StopSign { .. } => stops += 1,
                     TrafficRule::Roundabout { .. } => roundabouts += 1,
-                    TrafficRule::Yield => yields += 1,
+                    TrafficRule::Yield { .. } => yields += 1,
                 }
             }
             let start_kind = preview_logistics.starting_commodity;

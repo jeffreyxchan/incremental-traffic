@@ -8,6 +8,7 @@
 //!   inventory production, round-trip routing, and 10-second bay timeout rules
 //! - True GPU instanced rendering (<= 3 world draw calls per frame)
 
+mod intersection_dialog;
 mod intersection_menu;
 mod logistics;
 mod menu;
@@ -22,6 +23,9 @@ mod vehicle;
 
 use macroquad::prelude::*;
 
+use intersection_dialog::{
+    IntersectionDialog, IntersectionDialogAction, IntersectionDialogOutcome,
+};
 use intersection_menu::IntersectionMenu;
 use logistics::{
     CommodityKind, FacilityId, FacilityKind, LogisticsWorld, ProgressionGoal, BAY_TIMEOUT_SECONDS,
@@ -33,8 +37,8 @@ use menu::{
 };
 use node_menu::{NodeMenu, NodeMenuOutcome};
 use path_editor::{PathEditor, PathEditorOutcome};
-use renderer::InstancedWorldRenderer;
-use road_graph::{hash_seed, NodeId, RoadGraph, TrafficRuleKind};
+use renderer::{InstancedWorldRenderer, YieldPlacementPreview};
+use road_graph::{hash_seed, NodeId, RoadGraph, TrafficRuleKind, YieldArm};
 use save::{
     load_settings_from, load_valid_save_from, save_game_to, save_settings_to, GameSave, SaveSummary,
 };
@@ -113,6 +117,36 @@ fn apply_intersection_rule_and_clear_claims(
     let next_rule = graph.set_intersection_rule(node_id, kind)?;
     clear_node_claims(sim, node_id);
     Some(next_rule)
+}
+
+/// Applies street-specific 3-way `Yield` on `node_id` and clears stale vehicle claims.
+fn apply_yield_rule_and_clear_claims(
+    graph: &mut RoadGraph,
+    sim: &mut TrafficSimulation,
+    node_id: NodeId,
+    yield_arm: YieldArm,
+) -> Option<road_graph::TrafficRule> {
+    let next_rule = graph.set_yield_rule(node_id, yield_arm)?;
+    clear_node_claims(sim, node_id);
+    Some(next_rule)
+}
+
+/// Executes an option chosen inside [`IntersectionDialog`].
+fn apply_intersection_dialog_action(
+    graph: &mut RoadGraph,
+    sim: &mut TrafficSimulation,
+    node_id: NodeId,
+    action: IntersectionDialogAction,
+) -> bool {
+    match action {
+        IntersectionDialogAction::RemoveUpgrade => apply_intersection_rule_and_clear_claims(
+            graph,
+            sim,
+            node_id,
+            TrafficRuleKind::StopSign,
+        )
+        .is_some(),
+    }
 }
 
 /// Cycles the traffic rule on `node_id` and clears stale occupancy claims referencing it.
@@ -423,7 +457,7 @@ fn top_right_hud_rect(top_left: Rect, logistics: &LogisticsWorld) -> Option<Rect
 }
 
 fn bottom_controls_bar_rect() -> (Rect, &'static str) {
-    let controls_text = "Click Hub: Node Menu | Left Menu + Node: Set Rule | WASD/Drag: Pan | 1-3: Speed | P: Pause Farms | X: Clear | Esc: Menu";
+    let controls_text = "Click Hub/Upgrade: Menu | Left Menu: Upgrade | WASD/Drag: Pan | 1-3: Speed | P: Pause | X: Clear | Esc: Menu";
     let text_dims = measure_text(controls_text, None, 14, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
@@ -653,6 +687,14 @@ fn draw_hud(
     } else if let Some(node_id) = hovered_node {
         let node = &graph.nodes[node_id];
         let (hint, hint_col) = match selected_tool {
+            Some(TrafficRuleKind::Yield) if !graph.is_three_way_intersection(node_id) => (
+                format!("Node #{:02}: {}  (3-way only!)", node_id, node.rule.label()),
+                Color::new(0.95, 0.45, 0.45, 1.0),
+            ),
+            Some(TrafficRuleKind::Yield) => (
+                format!("Node #{:02}: {} -> Click street to yield", node_id, node.rule.label()),
+                Color::new(0.96, 0.78, 0.30, 1.0),
+            ),
             Some(tool) if node.rule.kind() == tool => (
                 format!("Node #{:02}: {}  (Already set)", node_id, node.rule.label()),
                 muted_color,
@@ -666,9 +708,13 @@ fn draw_hud(
                 ),
                 farm_color,
             ),
+            None if node.rule.kind() != TrafficRuleKind::StopSign => (
+                format!("Node #{:02}: {}  (Click to edit)", node_id, node.rule.label()),
+                Color::new(0.36, 0.78, 1.0, 1.0),
+            ),
             None => (
                 format!(
-                    "Node #{:02}: {}  (Pick type on left)",
+                    "Node #{:02}: {}  (Pick upgrade on left)",
                     node_id,
                     node.rule.label()
                 ),
@@ -1508,6 +1554,7 @@ async fn main() {
     let mut node_menu = NodeMenu::new();
     let mut intersection_menu = IntersectionMenu::new();
     let mut path_editor = PathEditor::default();
+    let mut intersection_dialog = IntersectionDialog::new();
     let mut accumulator = 0.0f32;
     let mut preview_accum = 0.0f32;
     let mut autosave_timer = 0.0f32;
@@ -1560,6 +1607,7 @@ async fn main() {
                             node_menu.dismiss();
                             intersection_menu.dismiss();
                             path_editor.cancel();
+                            intersection_dialog.dismiss();
                             escape_menu.dismiss();
                             settings_menu.dismiss();
                             accumulator = 0.0;
@@ -1609,6 +1657,8 @@ async fn main() {
                         None,
                         None,
                         None,
+                        None,
+                        YieldPlacementPreview::default(),
                     );
                 }
                 set_default_camera();
@@ -1666,6 +1716,7 @@ async fn main() {
                         node_menu.dismiss();
                         intersection_menu.dismiss();
                         path_editor = PathEditor::default();
+                        intersection_dialog.dismiss();
                         escape_menu.dismiss();
                         settings_menu.dismiss();
                         accumulator = 0.0;
@@ -1723,6 +1774,8 @@ async fn main() {
                             None,
                             None,
                             None,
+                            None,
+                            YieldPlacementPreview::default(),
                             Some(layout.map_viewport),
                         );
                     }
@@ -1749,7 +1802,7 @@ async fn main() {
                 let expand_btn_rect = expand_button_rect();
 
                 let mouse_screen = Vec2::from(mouse_position());
-                let over_hud = top_left_rect.contains(mouse_screen)
+                let over_hud_chrome = top_left_rect.contains(mouse_screen)
                     || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
                     || intersection_rect.contains(mouse_screen)
                     || bottom_bar_rect.contains(mouse_screen)
@@ -1758,6 +1811,17 @@ async fn main() {
                     || path_editor
                         .panel_rect()
                         .is_some_and(|r| r.contains(mouse_screen));
+                let dialog_rect = if !settings_menu.is_open
+                    && !escape_menu.is_open
+                    && !node_menu.is_open()
+                    && !path_editor.is_active()
+                {
+                    intersection_dialog.panel_rect(&camera_rig.to_camera2d(), &graph)
+                } else {
+                    None
+                };
+                let over_hud =
+                    over_hud_chrome || dialog_rect.is_some_and(|r| r.contains(mouse_screen));
 
                 let any_mouse_pressed = is_mouse_button_pressed(MouseButton::Left)
                     || is_mouse_button_pressed(MouseButton::Right)
@@ -1775,7 +1839,7 @@ async fn main() {
                 }
 
                 // Coordinate Settings modal, Escape Menu (1: Main Menu, 2: Settings), Node Menu,
-                // Path Editor, and the left-side Intersection tool palette.
+                // Path Editor, left-side Intersection tool palette, and upgraded-intersection dialog.
                 let prev_settings = settings;
                 let mut node_outcome = NodeMenuOutcome::default();
                 let mut path_editor_outcome = PathEditorOutcome::default();
@@ -1783,13 +1847,16 @@ async fn main() {
                 let mut settings_outcome = SettingsFrameOutcome::default();
                 let mut intersection_outcome =
                     intersection_menu::IntersectionMenuOutcome::default();
+                let mut dialog_outcome = IntersectionDialogOutcome::default();
 
                 if settings_menu.is_open {
                     intersection_menu.clear_transient_state();
+                    intersection_dialog.dismiss();
                     settings_outcome =
                         settings_menu.update_with_options(&mut settings, true, true, true, false);
                 } else if escape_menu.is_open {
                     intersection_menu.clear_transient_state();
+                    intersection_dialog.dismiss();
                     escape_outcome = escape_menu.update();
                     match escape_outcome.action {
                         EscapeMenuAction::MainMenu => {
@@ -1805,6 +1872,7 @@ async fn main() {
                     }
                 } else if node_menu.is_open() {
                     intersection_menu.clear_transient_state();
+                    intersection_dialog.dismiss();
                     node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
                     if let Some(edit_req) = node_outcome.edit_request {
                         intersection_menu.clear_tool();
@@ -1860,16 +1928,36 @@ async fn main() {
                 } else {
                     let _ = path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
                     intersection_outcome = intersection_menu.update(false);
+                    if intersection_menu.selected_tool.is_some() {
+                        intersection_dialog.dismiss();
+                    }
                     if !intersection_outcome.consumed_escape {
-                        escape_outcome = escape_menu.update();
-                        if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
-                            settings_outcome = settings_menu.update_with_options(
-                                &mut settings,
-                                true,
-                                true,
-                                true,
-                                false,
-                            );
+                        dialog_outcome = intersection_dialog.update(
+                            &camera_rig.to_camera2d(),
+                            &graph,
+                            false,
+                            over_hud_chrome,
+                        );
+                        if let Some((node_id, action)) = dialog_outcome.selected_action {
+                            apply_intersection_dialog_action(&mut graph, &mut sim, node_id, action);
+                            intersection_dialog.dismiss();
+                        }
+                        if !dialog_outcome.consumed_escape {
+                            escape_outcome = escape_menu.update();
+                            if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
+                                settings_outcome = settings_menu.update_with_options(
+                                    &mut settings,
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                );
+                            }
+                        } else {
+                            settings_outcome = SettingsFrameOutcome {
+                                cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
+                                ..Default::default()
+                            };
                         }
                     } else {
                         settings_outcome = SettingsFrameOutcome {
@@ -1940,6 +2028,7 @@ async fn main() {
                     node_menu.dismiss();
                     intersection_menu.dismiss();
                     path_editor = PathEditor::default();
+                    intersection_dialog.dismiss();
                     escape_menu.dismiss();
                     settings_menu.dismiss();
                     camera_rig.cancel_drag();
@@ -1963,6 +2052,7 @@ async fn main() {
                     node_menu.dismiss();
                     intersection_menu.clear_transient_state();
                     path_editor.cancel();
+                    intersection_dialog.dismiss();
                     camera_rig.cancel_drag();
                     hud_mouse_captured = false;
                 }
@@ -1973,6 +2063,7 @@ async fn main() {
 
                 if !ui_consumes_world
                     && !intersection_outcome.consumes_mouse
+                    && !dialog_outcome.consumes_mouse
                     && !settings_menu.is_open
                     && !escape_menu.is_open
                     && !node_menu.is_open()
@@ -1982,6 +2073,8 @@ async fn main() {
                     && logistics.can_expand()
                 {
                     if perform_region_expansion(&mut graph, &mut logistics, &mut paused_farm_rates) {
+                        intersection_dialog.dismiss();
+                        intersection_menu.pending_yield_node = None;
                         renderer.invalidate_static_cache();
                         camera_rig.reset(&graph, &logistics);
                         autosave_timer = 0.0;
@@ -2002,10 +2095,12 @@ async fn main() {
 
                 let effective_block_camera_mouse = block_camera_mouse
                     || intersection_outcome.consumes_mouse
-                    || path_editor_outcome.consumes_pointer_over_ui;
+                    || path_editor_outcome.consumes_pointer_over_ui
+                    || dialog_outcome.consumes_mouse;
 
                 let mut hovered_node = None;
                 let mut hovered_facility = None;
+                let mut hovered_yield_arm: Option<(NodeId, YieldArm)> = None;
 
                 if !ui_consumes_world {
                     // Simulation playback & logistics verification hotkeys
@@ -2095,6 +2190,47 @@ async fn main() {
                         }
 
                         if !effective_block_camera_mouse {
+                            if intersection_menu.selected_tool == Some(TrafficRuleKind::Yield) {
+                            if let Some(pending_id) = intersection_menu.pending_yield_node {
+                                hovered_yield_arm = graph
+                                    .nodes
+                                    .get(pending_id)
+                                    .filter(|n| mouse_world.distance(n.position) > n.radius * 0.55)
+                                    .and_then(|_| graph.pick_yield_arm_for_node(pending_id, mouse_world))
+                                    .map(|arm| (pending_id, arm));
+                                if hovered_yield_arm.is_none() {
+                                    if let Some(WorldTarget::Intersection(node_id)) =
+                                        pick_world_target(&graph, &logistics, mouse_world)
+                                    {
+                                        hovered_node = Some(node_id);
+                                    }
+                                }
+                            } else {
+                                let picked = pick_world_target(&graph, &logistics, mouse_world);
+                                match picked {
+                                    Some(WorldTarget::Intersection(node_id)) => {
+                                        hovered_node = Some(node_id);
+                                        if graph.is_three_way_intersection(node_id)
+                                            && mouse_world.distance(graph.nodes[node_id].position)
+                                                > graph.nodes[node_id].radius * 0.65
+                                        {
+                                            hovered_yield_arm = graph
+                                                .pick_yield_arm_for_node(node_id, mouse_world)
+                                                .map(|arm| (node_id, arm));
+                                        }
+                                    }
+                                    _ => {
+                                        if let Some((nid, arm)) =
+                                            graph.pick_three_way_yield_approach(mouse_world)
+                                        {
+                                            hovered_yield_arm = Some((nid, arm));
+                                        } else if let Some(WorldTarget::Facility(fid)) = picked {
+                                            hovered_facility = Some(fid);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
                             match pick_world_target(&graph, &logistics, mouse_world) {
                                 Some(WorldTarget::Intersection(node_id)) => {
                                     hovered_node = Some(node_id);
@@ -2105,28 +2241,112 @@ async fn main() {
                                 None => {}
                             }
                         }
+                    }
 
-                        if let Some(click_pos) = cam_outcome.left_click_world {
-                            match pick_world_target(&graph, &logistics, click_pos) {
-                                Some(WorldTarget::Intersection(node_id)) => {
-                                    if let Some(tool) = intersection_menu.selected_tool {
+                    if let Some(click_pos) = cam_outcome.left_click_world {
+                        if let Some(tool) = intersection_menu.selected_tool {
+                            if tool == TrafficRuleKind::Yield {
+                                if let Some(pending_id) = intersection_menu.pending_yield_node {
+                                    let click_arm = graph
+                                        .nodes
+                                        .get(pending_id)
+                                        .filter(|n| click_pos.distance(n.position) > n.radius * 0.55)
+                                        .and_then(|_| {
+                                            graph.pick_yield_arm_for_node(pending_id, click_pos)
+                                        });
+                                    if let Some(arm) = click_arm {
+                                        apply_yield_rule_and_clear_claims(
+                                            &mut graph,
+                                            &mut sim,
+                                            pending_id,
+                                            arm,
+                                        );
+                                        intersection_menu.pending_yield_node = None;
+                                    } else if let Some(WorldTarget::Intersection(other_id)) =
+                                        pick_world_target(&graph, &logistics, click_pos)
+                                    {
+                                        if graph.is_three_way_intersection(other_id)
+                                            && other_id != pending_id
+                                        {
+                                            intersection_menu.pending_yield_node = Some(other_id);
+                                        } else {
+                                            intersection_menu.pending_yield_node = None;
+                                        }
+                                    } else {
+                                        intersection_menu.pending_yield_node = None;
+                                    }
+                                } else {
+                                    let picked = pick_world_target(&graph, &logistics, click_pos);
+                                    let direct_arm = match picked {
+                                        Some(WorldTarget::Intersection(nid)) => graph
+                                            .nodes
+                                            .get(nid)
+                                            .filter(|n| {
+                                                click_pos.distance(n.position) > n.radius * 0.65
+                                            })
+                                            .and_then(|_| graph.pick_yield_arm_for_node(nid, click_pos))
+                                            .map(|arm| (nid, arm)),
+                                        _ => graph.pick_three_way_yield_approach(click_pos),
+                                    };
+                                    if let Some((nid, arm)) = direct_arm {
+                                        apply_yield_rule_and_clear_claims(
+                                            &mut graph,
+                                            &mut sim,
+                                            nid,
+                                            arm,
+                                        );
+                                    } else if let Some(WorldTarget::Intersection(nid)) = picked {
+                                        if graph.is_three_way_intersection(nid) {
+                                            intersection_menu.pending_yield_node = Some(nid);
+                                        }
+                                    } else if let Some(WorldTarget::Facility(fid)) = picked {
+                                        intersection_dialog.dismiss();
+                                        camera_rig.cancel_drag();
+                                        node_menu.open(fid);
+                                    }
+                                }
+                            } else {
+                                match pick_world_target(&graph, &logistics, click_pos) {
+                                    Some(WorldTarget::Intersection(node_id)) => {
                                         apply_intersection_rule_and_clear_claims(
                                             &mut graph, &mut sim, node_id, tool,
                                         );
                                     }
+                                    Some(WorldTarget::Facility(fid)) => {
+                                        intersection_dialog.dismiss();
+                                        camera_rig.cancel_drag();
+                                        node_menu.open(fid);
+                                    }
+                                    None => {}
+                                }
+                            }
+                        } else {
+                            match pick_world_target(&graph, &logistics, click_pos) {
+                                Some(WorldTarget::Intersection(node_id)) => {
+                                    if intersection_dialog.inspected_node == Some(node_id) {
+                                        intersection_dialog.dismiss();
+                                    } else if !intersection_dialog.open(node_id, &graph) {
+                                        intersection_dialog.dismiss();
+                                    }
                                 }
                                 Some(WorldTarget::Facility(fid)) => {
+                                    intersection_dialog.dismiss();
                                     camera_rig.cancel_drag();
                                     node_menu.open(fid);
                                 }
-                                None => {}
+                                None => {
+                                    intersection_dialog.dismiss();
+                                }
                             }
                         }
                     }
+                }
                 } else {
                     path_editor.clear_hover();
                 }
-                prev_has_hover_hint = hovered_facility.is_some() || hovered_node.is_some();
+                let hud_hovered_node = hovered_node.or(hovered_yield_arm.map(|(nid, _)| nid));
+                prev_has_hover_hint =
+                    hovered_facility.is_some() || hud_hovered_node.is_some();
 
                 let effective_paused =
                     user_paused || settings_outcome.is_open || escape_outcome.is_open;
@@ -2186,9 +2406,14 @@ async fn main() {
                         &logistics,
                         &sim,
                         hovered_node,
+                        intersection_dialog.inspected_node,
                         highlighted_facility,
                         intersection_menu.selected_tool,
                         path_editor.render_view(),
+                        YieldPlacementPreview {
+                            pending_node: intersection_menu.pending_yield_node,
+                            hovered_arm: hovered_yield_arm,
+                        },
                     );
                 }
 
@@ -2204,15 +2429,19 @@ async fn main() {
                     &active_seed,
                     effective_paused,
                     time_scale,
-                    hovered_node,
+                    hud_hovered_node,
                     hovered_facility,
                     intersection_menu.selected_tool,
                     any_modal_open,
                 );
                 draw_goal_completion_banner(&goal_banner);
                 intersection_menu.draw(any_modal_open || path_editor.is_active());
+                intersection_dialog.draw(&camera, &graph, any_modal_open || path_editor.is_active());
                 intersection_menu.draw_cursor_badge(
-                    hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
+                    hud_hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
+                    hovered_node.is_some_and(|nid| graph.is_three_way_intersection(nid))
+                        || hovered_yield_arm.is_some(),
+                    hovered_yield_arm.is_some(),
                     !any_modal_open
                         && !path_editor.is_active()
                         && !effective_block_camera_mouse
@@ -2483,7 +2712,12 @@ mod tests {
                     Some(WorldTarget::Intersection(host_id))
                 );
             }
-            for expected in ["Yield", "4-Way Stop", "Traffic Light", "Roundabout"] {
+            let expected_labels: &[&str] = if graph.is_three_way_intersection(host_id) {
+                &["Yield", "All-Way Stop", "Traffic Light", "Roundabout"]
+            } else {
+                &["All-Way Stop", "Traffic Light", "Roundabout"]
+            };
+            for &expected in expected_labels {
                 assert!(
                     seen_labels.contains(&expected),
                     "Expected cycling host node #{host_id} to visit {expected}, got {seen_labels:?}"
@@ -2727,5 +2961,138 @@ mod tests {
         logistics.reset_goal_progress();
         assert_eq!(logistics.progression.completed, [false; 4]);
         assert_eq!(logistics.progression.current_goal_index, 0);
+    }
+
+    #[test]
+    fn clicking_upgraded_intersection_opens_dialog_and_remove_restores_all_way_stop() {
+        use intersection_dialog::{dialog_options_for_rule, IntersectionDialog};
+        use intersection_menu::IntersectionMenuLayout;
+
+        let (mut graph, _logistics, mut sim) = generate_world(DEFAULT_SEED);
+        let menu_layout = IntersectionMenuLayout::compute(1280.0, 800.0);
+        assert!(!menu_layout
+            .rows
+            .iter()
+            .any(|(kind, _, _)| *kind == TrafficRuleKind::StopSign));
+
+        let three_way = graph
+            .nodes
+            .iter()
+            .position(|n| graph.is_three_way_intersection(n.id))
+            .expect("Expected 3-way intersection");
+        let base_r = graph.nodes[three_way].base_radius;
+        let arm = graph.default_yield_arm(three_way).unwrap();
+
+        let mut dialog = IntersectionDialog::new();
+        assert!(!dialog.open(three_way, &graph));
+
+        // 1. Roundabout -> opens dialog with "Remove roundabout" -> Remove restores All-Way Stop
+        apply_intersection_rule_and_clear_claims(
+            &mut graph,
+            &mut sim,
+            three_way,
+            TrafficRuleKind::Roundabout,
+        )
+        .unwrap();
+        assert!(graph.nodes[three_way].radius > base_r + 2.0);
+        assert!(dialog.open(three_way, &graph));
+        let opts = dialog_options_for_rule(graph.nodes[three_way].rule.kind());
+        assert_eq!(opts[0].label, "Remove roundabout");
+        sim.vehicles[0].claimed_node = Some(three_way);
+        assert!(apply_intersection_dialog_action(
+            &mut graph,
+            &mut sim,
+            three_way,
+            opts[0].action
+        ));
+        assert_eq!(graph.nodes[three_way].rule.kind(), TrafficRuleKind::StopSign);
+        assert_eq!(graph.nodes[three_way].rule.label(), "All-Way Stop");
+        assert!((graph.nodes[three_way].radius - base_r).abs() < 1e-4);
+        assert_eq!(sim.vehicles[0].claimed_node, None);
+        assert!(!dialog.open(three_way, &graph));
+
+        // 2. Traffic Light -> opens dialog with "Remove traffic light" -> Remove restores All-Way Stop
+        apply_intersection_rule_and_clear_claims(
+            &mut graph,
+            &mut sim,
+            three_way,
+            TrafficRuleKind::TrafficLight,
+        )
+        .unwrap();
+        assert!(dialog.open(three_way, &graph));
+        let opts = dialog_options_for_rule(graph.nodes[three_way].rule.kind());
+        assert_eq!(opts[0].label, "Remove traffic light");
+        assert!(apply_intersection_dialog_action(
+            &mut graph,
+            &mut sim,
+            three_way,
+            opts[0].action
+        ));
+        assert_eq!(graph.nodes[three_way].rule.kind(), TrafficRuleKind::StopSign);
+
+        // 3. Yield -> opens dialog with "Remove yield" -> Remove restores All-Way Stop
+        apply_yield_rule_and_clear_claims(&mut graph, &mut sim, three_way, arm).unwrap();
+        assert!(dialog.open(three_way, &graph));
+        let opts = dialog_options_for_rule(graph.nodes[three_way].rule.kind());
+        assert_eq!(opts[0].label, "Remove yield");
+        assert!(apply_intersection_dialog_action(
+            &mut graph,
+            &mut sim,
+            three_way,
+            opts[0].action
+        ));
+        assert_eq!(graph.nodes[three_way].rule.kind(), TrafficRuleKind::StopSign);
+    }
+
+    #[test]
+    fn yield_tool_selects_three_way_street_and_rejects_four_way() {
+        let (mut graph, _logistics, mut sim) = generate_world(DEFAULT_SEED);
+        let three_way = graph
+            .nodes
+            .iter()
+            .position(|n| graph.is_three_way_intersection(n.id))
+            .expect("Expected 3-way intersection");
+        let four_way = graph
+            .nodes
+            .iter()
+            .position(|n| n.connected_road_count() == 4)
+            .expect("Expected 4-way intersection");
+
+        // Rejects 4-way intersection.
+        assert!(graph.pick_yield_arm_for_node(four_way, graph.nodes[four_way].position).is_none());
+        let bad_road = graph.nodes[four_way].incoming_roads[0];
+        assert!(apply_yield_rule_and_clear_claims(
+            &mut graph,
+            &mut sim,
+            four_way,
+            YieldArm::IncomingRoad(bad_road)
+        )
+        .is_none());
+        assert_eq!(graph.nodes[four_way].rule.kind(), TrafficRuleKind::StopSign);
+
+        // Accepts clicking any of the 3 connected streets on a 3-way intersection.
+        let arms = graph.node_yield_arms(three_way);
+        assert_eq!(arms.len(), 3);
+        let node_pos = graph.nodes[three_way].position;
+        let sample_dist = graph.nodes[three_way].radius + 14.0;
+        for &arm in &arms {
+            let dir = graph.arm_outward_dir(three_way, arm);
+            let street_click = node_pos + dir * sample_dist;
+            let (picked_node, picked_arm) = graph
+                .pick_three_way_yield_approach(street_click)
+                .expect("Clicking street near 3-way node should pick its YieldArm");
+            assert_eq!(picked_node, three_way);
+            assert_eq!(picked_arm, arm);
+
+            sim.vehicles[0].claimed_node = Some(three_way);
+            let rule =
+                apply_yield_rule_and_clear_claims(&mut graph, &mut sim, picked_node, picked_arm)
+                    .expect("Valid 3-way Yield should apply");
+            assert!(matches!(
+                rule,
+                road_graph::TrafficRule::Yield { yield_arm } if yield_arm == arm
+            ));
+            assert_eq!(sim.vehicles[0].claimed_node, None);
+        }
     }
 }

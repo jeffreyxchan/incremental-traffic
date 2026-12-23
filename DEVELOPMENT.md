@@ -8,11 +8,11 @@
 
 | Module | Responsibility |
 | --- | --- |
-| `src/road_graph.rs` | Directional road network (`RoadGraph`), `IntersectionNode` (Yield, 4-Way Stop, Traffic Light, Roundabout), `RoadEdge`, `Lane`, arc-length parameterized `Spline1D` curves, and reverse-BFS shortest-path fields. |
+| `src/road_graph.rs` | Directional road network (`RoadGraph`), `IntersectionNode` (All-Way Stop, 3-way Yield, Traffic Light, Roundabout), `RoadEdge`, `Lane`, arc-length parameterized `Spline1D` curves, and reverse-BFS shortest-path fields. |
 | `src/logistics.rs` | Supply-chain facilities (`LogisticsWorld`, `LogisticsFacility`, `BaySlot`, `CommodityKind::Circle`): **Circle Farm** (Source producing circles into inventory) and **Circle Market** (Destination demanding circles), each with truck loading/unloading bays. |
 | `src/vehicle.rs` | 1D lane-bound `Vehicle` state, zero-dependency `DeterministicRng`, and `TrafficSimulation` running a 60 Hz IDM-lite car-following loop plus delivery truck round trips (load to max or 10s source timeout; immediate exit after unloading or 10s empty wait at destination). |
 | `src/renderer.rs` | Hardware **GPU instanced renderer** built on Macroquad's underlying `miniquad::RenderingBackend` (`VertexStep::PerInstance`). Renders the grid, facilities, bays, roads/markings, live circle inventory/cargo, and all active vehicles in **<= 3 world draw calls**. |
-| `src/main.rs` | Primary game loop, camera pan/zoom controller, interactive intersection rule cycling, traffic + supply-chain HUD overlays, and 4x4 grid + 100-vehicle (12 delivery trucks + 88 ambient vehicles) simulation. |
+| `src/main.rs` | Primary game loop, camera pan/zoom controller, intersection upgrade menu & inspection dialog, traffic + supply-chain HUD overlays, and simulation loop. |
 | `src/settings.rs` | Modal tabbed settings popup (`SettingsMenu`, `SettingsTab`, `GameSettings`), pause-while-open lifecycle, and the **Controls** mouse scroll sensitivity slider. |
 
 ---
@@ -79,7 +79,7 @@ cargo run
 
 - **Pan Camera**: `W/A/S/D`, Arrow keys, or click-and-drag
 - **Zoom**: Mouse wheel, `Q`/`E`, or `-`/`+`
-- **Apply Intersection Rule**: Select an intersection type (`4-Way Stop`, `Yield`, `Traffic Light`, `Roundabout`) from the left-side palette, then left-click intersections on the map to apply it (`Esc`, right-click, or click again to clear)
+- **Upgrade Intersections**: Select an upgrade (`Yield`, `Traffic Light`, `Roundabout`) from the left-side palette and click a map node (or click the yielding street on a 3-way intersection for `Yield`). Click any upgraded intersection with no tool active to open its menu and remove the upgrade back to an All-Way Stop (`Esc`, right-click, or click again to clear)
 - **Simulation Speed**: `Space` (Pause/Resume), `1` (1x), `2` (2x), `3` (4x)
 - **Reset Camera**: `R`
 - **Settings Menu**: `Esc` or bottom-right **Settings** button (pauses simulation while open; includes the **Controls** tab with Mouse Scroll Sensitivity)

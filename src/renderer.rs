@@ -26,9 +26,16 @@ use crate::logistics::{
 use crate::path_editor::PathEditorRenderView;
 use crate::road_graph::{
     point_segment_dist_sq, roundabout_outer_radius, DeterministicRng, IntersectionNode, LightPhase,
-    NodeId, RoadGraph, RoadId, SignalAxis, Spline1D, TrafficRule, TrafficRuleKind,
+    NodeId, RoadGraph, RoadId, SignalAxis, Spline1D, TrafficRule, TrafficRuleKind, YieldArm,
 };
 use crate::vehicle::TrafficSimulation;
+
+/// Transient Yield placement highlight state passed from the active intersection tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct YieldPlacementPreview {
+    pub pending_node: Option<NodeId>,
+    pub hovered_arm: Option<(NodeId, YieldArm)>,
+}
 
 /// Shape selector encoded into `QuadInstance::rot_shape[2]`.
 const SHAPE_RECT: f32 = 0.0;
@@ -310,9 +317,11 @@ impl InstancedWorldRenderer {
         logistics: &LogisticsWorld,
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
+        inspected_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
         selected_tool: Option<TrafficRuleKind>,
         path_editor: Option<PathEditorRenderView<'_>>,
+        yield_preview: YieldPlacementPreview,
     ) {
         self.render_in_viewport(
             ctx,
@@ -321,9 +330,11 @@ impl InstancedWorldRenderer {
             logistics,
             sim,
             hovered_node,
+            inspected_node,
             highlighted_facility,
             selected_tool,
             path_editor,
+            yield_preview,
             None,
         );
     }
@@ -339,9 +350,11 @@ impl InstancedWorldRenderer {
         logistics: &LogisticsWorld,
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
+        inspected_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
         selected_tool: Option<TrafficRuleKind>,
         path_editor: Option<PathEditorRenderView<'_>>,
+        yield_preview: YieldPlacementPreview,
         viewport_rect: Option<Rect>,
     ) {
         if self.cached_revision != graph.geometry_revision {
@@ -355,9 +368,11 @@ impl InstancedWorldRenderer {
             logistics,
             sim,
             hovered_node,
+            inspected_node,
             highlighted_facility,
             selected_tool,
             path_editor,
+            yield_preview,
         );
 
         let uniforms = shader::Uniforms {
@@ -1375,9 +1390,9 @@ impl InstancedWorldRenderer {
             let start_r = start_node.radius;
             let end_r = end_node.radius;
             let continuous_start = node_arm_counts[edge.start_node] == 2
-                && matches!(start_node.rule, TrafficRule::Yield);
-            let continuous_end =
-                node_arm_counts[edge.end_node] == 2 && matches!(end_node.rule, TrafficRule::Yield);
+                && matches!(start_node.rule, TrafficRule::Yield { .. });
+            let continuous_end = node_arm_counts[edge.end_node] == 2
+                && matches!(end_node.rule, TrafficRule::Yield { .. });
             let mark_start = if continuous_start { 0.0 } else { start_r + 1.0 };
             let mark_end = if continuous_end {
                 edge.length()
@@ -1437,23 +1452,41 @@ impl InstancedWorldRenderer {
                 }
             }
 
-            let draw_stop_bar = !graph.is_procedural
-                || end_node.connected_road_count() >= 3
-                || !matches!(end_node.rule, TrafficRule::Yield);
-            if draw_stop_bar {
-                let stop_d = edge.stop_line_distance(end_r);
-                let stop_sample = edge.spline.sample_at_distance(stop_d);
-                let road_w = edge.total_width();
-                let bar_center = stop_sample.position + stop_sample.right * (road_w * 0.5);
-                self.road_layer.cpu_staging.push(QuadInstance::rect(
-                    bar_center,
-                    Vec2::new(0.75, road_w - 0.8),
-                    stop_sample.tangent,
-                    stop_bar_color,
-                ));
+            match end_node.rule {
+                TrafficRule::Yield { yield_arm } => {
+                    if yield_arm.matches_road(edge.id) {
+                        let stop_d = edge.stop_line_distance(end_r);
+                        let stop_sample = edge.spline.sample_at_distance(stop_d);
+                        let road_w = edge.total_width();
+                        let seg_count = edge.lanes.len().max(1) * 2;
+                        let seg_w = (road_w - 0.8) / seg_count as f32;
+                        for s_idx in 0..seg_count {
+                            let lateral = 0.4 + (s_idx as f32 + 0.5) * seg_w;
+                            let seg_center = stop_sample.position + stop_sample.right * lateral;
+                            self.road_layer.cpu_staging.push(QuadInstance::rect(
+                                seg_center,
+                                Vec2::new(0.85, seg_w * 0.68),
+                                stop_sample.tangent,
+                                [0.96, 0.78, 0.28, 0.94],
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    let stop_d = edge.stop_line_distance(end_r);
+                    let stop_sample = edge.spline.sample_at_distance(stop_d);
+                    let road_w = edge.total_width();
+                    let bar_center = stop_sample.position + stop_sample.right * (road_w * 0.5);
+                    self.road_layer.cpu_staging.push(QuadInstance::rect(
+                        bar_center,
+                        Vec2::new(0.75, road_w - 0.8),
+                        stop_sample.tangent,
+                        stop_bar_color,
+                    ));
+                }
             }
         }
-        for stub in &graph.expansion_stubs {
+        for (stub_idx, stub) in graph.expansion_stubs.iter().enumerate() {
             let start_r = graph.nodes[stub.node_id].radius;
             let mark_start = start_r + 1.4;
             let mark_end = stub.length();
@@ -1497,6 +1530,28 @@ impl InstancedWorldRenderer {
                     barrier_s.tangent,
                     [0.92, 0.52, 0.22, 0.85],
                 ));
+            }
+            if matches!(
+                graph.nodes[stub.node_id].rule,
+                TrafficRule::Yield {
+                    yield_arm: YieldArm::ExpansionStub(id)
+                } if id == stub_idx
+            ) {
+                let stop_s = stub
+                    .spline
+                    .sample_at_distance((start_r + 1.1).min(stub.length()));
+                let seg_count = stub.lane_count.max(1) * 2;
+                let seg_w = (road_w - 0.8) / seg_count as f32;
+                for s_idx in 0..seg_count {
+                    let lateral = 0.4 + (s_idx as f32 + 0.5) * seg_w;
+                    let seg_center = stop_s.position - stop_s.right * lateral;
+                    self.road_layer.cpu_staging.push(QuadInstance::rect(
+                        seg_center,
+                        Vec2::new(0.85, seg_w * 0.68),
+                        stop_s.tangent,
+                        [0.96, 0.78, 0.28, 0.94],
+                    ));
+                }
             }
         }
 
@@ -1684,24 +1739,40 @@ impl InstancedWorldRenderer {
                             ));
                         }
                     }
-                    TrafficRule::Yield => {
-                        if node.connected_road_count() >= 3 {
-                            for &road_id in &node.incoming_roads {
-                                let p = approach_marker_pos(graph, logistics, node, road_id);
-                                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                                    p,
-                                    1.8,
-                                    [0.86, 0.66, 0.22, 0.78],
-                                ));
+                    TrafficRule::Yield { yield_arm } => {
+                        match yield_arm {
+                            YieldArm::IncomingRoad(road_id) => {
+                                if node.incoming_roads.contains(&road_id) {
+                                    let p = approach_marker_pos(graph, logistics, node, road_id);
+                                    self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                        p,
+                                        1.95,
+                                        [0.92, 0.70, 0.22, 0.88],
+                                    ));
+                                }
                             }
-                            for fac in attached_facilities {
-                                let p = driveway_marker_pos(graph, node, fac);
-                                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                                    p,
-                                    1.8,
-                                    [0.86, 0.66, 0.22, 0.78],
-                                ));
+                            YieldArm::ExpansionStub(stub_id) => {
+                                if let Some(stub) = graph.expansion_stubs.get(stub_id) {
+                                    let stop_s = stub.spline.sample_at_distance(
+                                        (node.radius + 1.2).min(stub.length()),
+                                    );
+                                    let road_w = stub.total_width();
+                                    let p = stop_s.position - stop_s.right * (road_w + 2.0);
+                                    self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                        p,
+                                        1.95,
+                                        [0.92, 0.70, 0.22, 0.88],
+                                    ));
+                                }
                             }
+                        }
+                        for fac in attached_facilities {
+                            let p = driveway_marker_pos(graph, node, fac);
+                            self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                p,
+                                1.7,
+                                [0.86, 0.66, 0.22, 0.78],
+                            ));
                         }
                     }
                 }
@@ -1734,14 +1805,16 @@ impl InstancedWorldRenderer {
                             ));
                         }
                     }
-                    TrafficRule::Yield => {
-                        for &(sx, sy) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                            let p = node.position + Vec2::new(sx * corner_offset, sy * corner_offset);
-                            self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                                p,
-                                1.9,
-                                [0.86, 0.66, 0.22, 0.78],
-                            ));
+                    TrafficRule::Yield { yield_arm } => {
+                        if let YieldArm::IncomingRoad(road_id) = yield_arm {
+                            if node.incoming_roads.contains(&road_id) {
+                                let p = approach_marker_pos(graph, logistics, node, road_id);
+                                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                    p,
+                                    1.95,
+                                    [0.92, 0.70, 0.22, 0.88],
+                                ));
+                            }
                         }
                     }
                 }
@@ -1929,11 +2002,166 @@ impl InstancedWorldRenderer {
         logistics: &LogisticsWorld,
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
+        inspected_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
         selected_tool: Option<TrafficRuleKind>,
         path_editor: Option<PathEditorRenderView<'_>>,
+        yield_preview: YieldPlacementPreview,
     ) {
         self.dynamic_layer.cpu_staging.clear();
+
+        let push_yield_arm_highlight =
+            |staging: &mut Vec<QuadInstance>, node_id: NodeId, arm: YieldArm, hovered: bool| {
+                let Some(node) = graph.nodes.get(node_id) else {
+                    return;
+                };
+                let ribbon_col = if hovered {
+                    [0.96, 0.74, 0.26, 0.36]
+                } else {
+                    [0.96, 0.74, 0.26, 0.14]
+                };
+                let preview_col = [0.98, 0.82, 0.34, 0.94];
+                match arm {
+                    YieldArm::IncomingRoad(road_id) => {
+                        let Some(edge) = graph.edges.get(road_id) else {
+                            return;
+                        };
+                        let start_r = graph.nodes[edge.start_node].radius;
+                        let road_w = edge.total_width();
+                        let end_d = (edge.length() - node.radius).max(start_r + 1.0);
+                        let start_d = (end_d - 32.0).max(start_r + 0.5);
+                        let segs = 8usize;
+                        let step = (end_d - start_d) / segs as f32;
+                        if step > 0.2 {
+                            let mut prev = edge.spline.sample_at_distance(start_d);
+                            for s in 1..=segs {
+                                let next = edge.spline.sample_at_distance(start_d + s as f32 * step);
+                                let delta = next.position - prev.position;
+                                let len = delta.length();
+                                if len > 0.01 {
+                                    staging.push(QuadInstance::rect(
+                                        (prev.position + next.position) * 0.5,
+                                        Vec2::new(len + 0.4, road_w * 2.1),
+                                        delta / len,
+                                        ribbon_col,
+                                    ));
+                                }
+                                prev = next;
+                            }
+                        }
+                        if hovered {
+                            let stop_d = edge.stop_line_distance(node.radius);
+                            let stop_s = edge.spline.sample_at_distance(stop_d);
+                            let seg_count = edge.lanes.len().max(1) * 2;
+                            let seg_w = (road_w - 0.8) / seg_count as f32;
+                            for s_idx in 0..seg_count {
+                                let lateral = 0.4 + (s_idx as f32 + 0.5) * seg_w;
+                                staging.push(QuadInstance::rect(
+                                    stop_s.position + stop_s.right * lateral,
+                                    Vec2::new(0.9, seg_w * 0.68),
+                                    stop_s.tangent,
+                                    preview_col,
+                                ));
+                            }
+                            let p = approach_marker_pos(graph, logistics, node, road_id);
+                            staging.push(QuadInstance::flat_disc(p, 2.2, preview_col));
+                        }
+                    }
+                    YieldArm::ExpansionStub(stub_id) => {
+                        let Some(stub) = graph.expansion_stubs.get(stub_id) else {
+                            return;
+                        };
+                        let road_w = stub.total_width();
+                        let start_d = node.radius;
+                        let end_d = (start_d + 26.0).min(stub.length());
+                        let segs = 6usize;
+                        let step = (end_d - start_d) / segs as f32;
+                        if step > 0.2 {
+                            let mut prev = stub.spline.sample_at_distance(start_d);
+                            for s in 1..=segs {
+                                let next = stub.spline.sample_at_distance(start_d + s as f32 * step);
+                                let delta = next.position - prev.position;
+                                let len = delta.length();
+                                if len > 0.01 {
+                                    staging.push(QuadInstance::rect(
+                                        (prev.position + next.position) * 0.5,
+                                        Vec2::new(len + 0.4, road_w * 2.1),
+                                        delta / len,
+                                        ribbon_col,
+                                    ));
+                                }
+                                prev = next;
+                            }
+                        }
+                        if hovered {
+                            let stop_s = stub
+                                .spline
+                                .sample_at_distance((node.radius + 1.1).min(stub.length()));
+                            let seg_count = stub.lane_count.max(1) * 2;
+                            let seg_w = (road_w - 0.8) / seg_count as f32;
+                            for s_idx in 0..seg_count {
+                                let lateral = 0.4 + (s_idx as f32 + 0.5) * seg_w;
+                                staging.push(QuadInstance::rect(
+                                    stop_s.position - stop_s.right * lateral,
+                                    Vec2::new(0.9, seg_w * 0.68),
+                                    stop_s.tangent,
+                                    preview_col,
+                                ));
+                            }
+                            let p = stop_s.position - stop_s.right * (road_w + 2.0);
+                            staging.push(QuadInstance::flat_disc(p, 2.2, preview_col));
+                        }
+                    }
+                }
+            };
+
+        if path_editor.is_none() {
+            if let Some(insp_id) = inspected_node {
+                if let Some(node) = graph.nodes.get(insp_id) {
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                        node.position,
+                        node.radius * 2.65,
+                        [0.42, 0.82, 0.98, 0.86],
+                        1.0,
+                    ));
+                }
+            }
+
+            if let Some(pending_id) = yield_preview.pending_node {
+                if let Some(node) = graph.nodes.get(pending_id) {
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                        node.position,
+                        node.radius * 2.55,
+                        [0.96, 0.74, 0.26, 0.88],
+                        1.0,
+                    ));
+                    for arm in graph.node_yield_arms(pending_id) {
+                        let is_hovered = yield_preview.hovered_arm == Some((pending_id, arm));
+                        push_yield_arm_highlight(
+                            &mut self.dynamic_layer.cpu_staging,
+                            pending_id,
+                            arm,
+                            is_hovered,
+                        );
+                    }
+                }
+            } else if let Some((arm_node_id, arm)) = yield_preview.hovered_arm {
+                if let Some(node) = graph.nodes.get(arm_node_id) {
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                        node.position,
+                        node.radius * 2.55,
+                        [0.96, 0.74, 0.26, 0.88],
+                        1.0,
+                    ));
+                    push_yield_arm_highlight(
+                        &mut self.dynamic_layer.cpu_staging,
+                        arm_node_id,
+                        arm,
+                        true,
+                    );
+                }
+            }
+        }
 
         // 1. Optional path-editor overlays, facility route & tile highlight, or road intersection tool ring.
         if let Some(pe) = path_editor {
@@ -1956,32 +2184,41 @@ impl InstancedWorldRenderer {
                 ));
             }
         } else if let Some(node_id) = hovered_node {
-            if let Some(node) = graph.nodes.get(node_id) {
-                let (ring_diam, ring_col) = match selected_tool {
-                    Some(kind) if node.rule.kind() == kind => {
-                        (node.radius * 2.55, [0.55, 0.62, 0.72, 0.45])
-                    }
-                    Some(TrafficRuleKind::Roundabout) => (
-                        roundabout_outer_radius(node.base_radius) * 2.25,
-                        [0.36, 0.78, 0.98, 0.90],
-                    ),
-                    Some(TrafficRuleKind::TrafficLight) => {
-                        (node.radius * 2.55, [0.28, 0.92, 0.54, 0.90])
-                    }
-                    Some(TrafficRuleKind::Yield) => {
-                        (node.radius * 2.55, [0.96, 0.74, 0.26, 0.90])
-                    }
-                    Some(TrafficRuleKind::StopSign) => {
-                        (node.radius * 2.55, [0.94, 0.36, 0.36, 0.90])
-                    }
-                    None => (node.radius * 2.55, [0.36, 0.78, 0.98, 0.56]),
-                };
-                self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
-                    node.position,
-                    ring_diam,
-                    ring_col,
-                    1.0, // Ring mode in fragment shader
-                ));
+            let already_yield_highlighted = yield_preview.pending_node == Some(node_id)
+                || yield_preview.hovered_arm.is_some_and(|(hn, _)| hn == node_id);
+            if !already_yield_highlighted {
+                if let Some(node) = graph.nodes.get(node_id) {
+                    let (ring_diam, ring_col) = match selected_tool {
+                        Some(TrafficRuleKind::Yield)
+                            if !graph.is_three_way_intersection(node_id) =>
+                        {
+                            (node.radius * 2.55, [0.90, 0.32, 0.32, 0.80])
+                        }
+                        Some(TrafficRuleKind::Yield) => {
+                            (node.radius * 2.55, [0.96, 0.74, 0.26, 0.90])
+                        }
+                        Some(kind) if node.rule.kind() == kind => {
+                            (node.radius * 2.55, [0.55, 0.62, 0.72, 0.45])
+                        }
+                        Some(TrafficRuleKind::Roundabout) => (
+                            roundabout_outer_radius(node.base_radius) * 2.25,
+                            [0.36, 0.78, 0.98, 0.90],
+                        ),
+                        Some(TrafficRuleKind::TrafficLight) => {
+                            (node.radius * 2.55, [0.28, 0.92, 0.54, 0.90])
+                        }
+                        Some(TrafficRuleKind::StopSign) => {
+                            (node.radius * 2.55, [0.94, 0.36, 0.36, 0.90])
+                        }
+                        None => (node.radius * 2.55, [0.36, 0.78, 0.98, 0.56]),
+                    };
+                    self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                        node.position,
+                        ring_diam,
+                        ring_col,
+                        1.0, // Ring mode in fragment shader
+                    ));
+                }
             }
         }
 

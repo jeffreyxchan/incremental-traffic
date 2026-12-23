@@ -17,7 +17,7 @@ use crate::logistics::{
 };
 use crate::road_graph::{
     hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, RoadId, SignalAxis, TrafficLightState,
-    TrafficRule,
+    TrafficRule, YieldArm,
 };
 use crate::settings::{key_from_label, key_label, GameSettings};
 use crate::storage::{Storage, GAME_SAVE_KEY, SETTINGS_SAVE_KEY};
@@ -323,6 +323,15 @@ impl GameSave {
                 || !validate_occupancy(&saved_node.occupancy)
             {
                 return None;
+            }
+            if let TrafficRule::Yield { yield_arm } = saved_node.rule {
+                let valid_arm = match yield_arm {
+                    YieldArm::IncomingRoad(r) => node.incoming_roads.contains(&r),
+                    YieldArm::ExpansionStub(s) => s < node.expansion_stubs.len(),
+                };
+                if node.connected_road_count() != 3 || !valid_arm {
+                    return None;
+                }
             }
             node.rule = saved_node.rule;
             node.sync_radius_for_rule();
@@ -756,7 +765,7 @@ pub fn load_settings_from(store: &dyn Storage) -> Option<GameSettings> {
 
 fn validate_traffic_rule(rule: &TrafficRule) -> bool {
     match *rule {
-        TrafficRule::Yield => true,
+        TrafficRule::Yield { .. } => true,
         TrafficRule::StopSign { min_stop_time } => {
             min_stop_time.is_finite() && min_stop_time >= 0.0
         }
@@ -994,8 +1003,12 @@ fn write_saved_node(w: &mut json::Writer, node: &SavedNodeState) {
     w.field_key("rule");
     w.begin_object();
     match node.rule {
-        TrafficRule::Yield => {
+        TrafficRule::Yield { yield_arm } => {
             w.field_str("kind", "yield");
+            match yield_arm {
+                YieldArm::IncomingRoad(road_id) => w.field_u64("yield_road", road_id as u64),
+                YieldArm::ExpansionStub(stub_idx) => w.field_u64("yield_stub", stub_idx as u64),
+            }
         }
         TrafficRule::StopSign { min_stop_time } => {
             w.field_str("kind", "stop_sign");
@@ -1045,7 +1058,14 @@ fn read_saved_node(val: &json::Value) -> Option<SavedNodeState> {
     let obj = val.as_object()?;
     let rule_obj = obj.get("rule")?.as_object()?;
     let rule = match rule_obj.get("kind")?.as_str()? {
-        "yield" => TrafficRule::Yield,
+        "yield" => {
+            let yield_arm = match (rule_obj.get("yield_road"), rule_obj.get("yield_stub")) {
+                (Some(r), None) => YieldArm::IncomingRoad(r.as_usize()?),
+                (None, Some(s)) => YieldArm::ExpansionStub(s.as_usize()?),
+                _ => return None,
+            };
+            TrafficRule::Yield { yield_arm }
+        }
         "stop_sign" => TrafficRule::StopSign {
             min_stop_time: rule_obj.get("min_stop_time")?.as_f32()?,
         },
@@ -2578,12 +2598,10 @@ mod tests {
         assert_eq!(restored.logistics.routes[0].to_source_path, orig_rev);
         assert!(!restored.logistics.routes[0].to_source_custom);
 
-        // Corrupting a custom path with an out-of-bounds road ID rejects the save on restore.
         let mut corrupt = loaded.clone();
         corrupt.logistics.route_paths[0].to_dest_path = vec![graph.edges.len() + 5];
         assert!(corrupt.restore_world(1).is_none());
 
-        // Legacy saves omitting route_paths still load cleanly with default shortest paths.
         let mut legacy = loaded;
         legacy.logistics.route_paths.clear();
         let legacy_restored = legacy
@@ -2591,6 +2609,64 @@ mod tests {
             .expect("legacy save without route_paths should restore defaults");
         assert_eq!(legacy_restored.logistics.routes[0].to_dest_path, orig_fwd);
         assert!(!legacy_restored.logistics.routes[0].to_dest_custom);
+    }
+
+    #[test]
+    fn yield_rule_round_trips_and_rejects_invalid_node_or_arm() {
+        let mut graph = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
+        let logistics = LogisticsWorld::new_city(&graph);
+        let sim = TrafficSimulation::new(11);
+
+        let three_way = graph
+            .nodes
+            .iter()
+            .position(|n| graph.is_three_way_intersection(n.id))
+            .expect("Organic graph should contain a 3-way intersection");
+        let four_way = graph
+            .nodes
+            .iter()
+            .position(|n| n.connected_road_count() == 4)
+            .expect("Organic graph should contain a 4-way intersection");
+        let arm = graph.default_yield_arm(three_way).unwrap();
+        assert!(graph.set_yield_rule(three_way, arm).is_some());
+
+        let save = GameSave::capture(
+            "harbor-7",
+            12.0,
+            Vec2::ZERO,
+            1.0,
+            false,
+            1.0,
+            &[],
+            &graph,
+            &logistics,
+            &sim,
+        );
+        let encoded = save.to_json();
+        let decoded = GameSave::from_json(&encoded).expect("Yield save JSON should decode");
+        let restored = decoded.restore_world(1).expect("Valid 3-way Yield save should restore");
+        assert!(matches!(
+            restored.graph.nodes[three_way].rule,
+            TrafficRule::Yield { yield_arm } if yield_arm == arm
+        ));
+
+        let mut bad_four_way = decoded.clone();
+        let bad_in = graph.nodes[four_way].incoming_roads[0];
+        bad_four_way.nodes[four_way].rule = TrafficRule::Yield {
+            yield_arm: YieldArm::IncomingRoad(bad_in),
+        };
+        assert!(bad_four_way.restore_world(1).is_none());
+
+        let mut bad_arm = decoded;
+        bad_arm.nodes[three_way].rule = TrafficRule::Yield {
+            yield_arm: YieldArm::IncomingRoad(99999),
+        };
+        assert!(bad_arm.restore_world(1).is_none());
+
+        let broken_json = encoded.replace("\"yield_road\"", "\"ignored_field\"");
+        if broken_json != encoded {
+            assert!(GameSave::from_json(&broken_json).is_none());
+        }
     }
 }
 

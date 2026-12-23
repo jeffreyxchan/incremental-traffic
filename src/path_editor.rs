@@ -824,7 +824,7 @@ mod tests {
     fn path_editor_traces_simple_custom_path_undoes_and_applies_on_target() {
         let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         for n in &mut graph.nodes {
-            n.rule = TrafficRule::Yield;
+            n.rule = TrafficRule::StopSign { min_stop_time: 0.0 };
         }
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         let mut sim = TrafficSimulation::new(55);
