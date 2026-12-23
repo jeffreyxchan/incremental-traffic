@@ -90,6 +90,14 @@ pub struct IntersectionMenu {
     pressed_clear: bool,
 }
 
+/// Returns whether `kind` can be selected and placed at `world_level`.
+///
+/// In World Level 1 only Yield intersections are selectable in the palette;
+/// from World Level 2 onward all four intersection types are unlocked.
+pub fn is_rule_unlocked(kind: TrafficRuleKind, world_level: u32) -> bool {
+    world_level >= 2 || kind == TrafficRuleKind::Yield
+}
+
 impl IntersectionMenu {
     pub fn new() -> Self {
         Self::default()
@@ -110,6 +118,21 @@ impl IntersectionMenu {
         self.clear_tool();
     }
 
+    /// Clears `selected_tool` and any transient press if the rule is locked at `world_level`.
+    pub fn sanitize_selection_for_level(&mut self, world_level: u32) {
+        if let Some(kind) = self.selected_tool {
+            if !is_rule_unlocked(kind, world_level) {
+                self.selected_tool = None;
+                self.pending_yield_node = None;
+            }
+        }
+        if let Some(pk) = self.pressed_tool {
+            if !is_rule_unlocked(pk, world_level) {
+                self.pressed_tool = None;
+            }
+        }
+    }
+
     /// Selects `kind`, or toggles it off if it is already the active tool.
     pub fn select_or_toggle(&mut self, kind: TrafficRuleKind) {
         self.pending_yield_node = None;
@@ -120,12 +143,22 @@ impl IntersectionMenu {
         }
     }
 
+    /// Selects or toggles `kind` only if unlocked at `world_level`.
+    pub fn select_or_toggle_for_level(&mut self, kind: TrafficRuleKind, world_level: u32) -> bool {
+        if !is_rule_unlocked(kind, world_level) {
+            return false;
+        }
+        self.select_or_toggle(kind);
+        true
+    }
+
     pub fn panel_rect(&self) -> Rect {
         IntersectionMenuLayout::compute(screen_width(), screen_height()).panel
     }
 
     /// Processes pointer interactions on the left-side palette and `Esc` tool clearing.
-    pub fn update(&mut self, modal_blocking: bool) -> IntersectionMenuOutcome {
+    pub fn update(&mut self, modal_blocking: bool, world_level: u32) -> IntersectionMenuOutcome {
+        self.sanitize_selection_for_level(world_level);
         if modal_blocking {
             self.clear_transient_state();
             return IntersectionMenuOutcome::default();
@@ -159,7 +192,11 @@ impl IntersectionMenu {
             } else if let Some((kind, _, _)) =
                 layout.rows.iter().find(|(_, r, _)| r.contains(mouse))
             {
-                self.pressed_tool = Some(*kind);
+                if is_rule_unlocked(*kind, world_level) {
+                    self.pressed_tool = Some(*kind);
+                } else {
+                    self.pressed_tool = None;
+                }
                 self.pressed_clear = false;
             } else {
                 self.clear_transient_state();
@@ -177,7 +214,7 @@ impl IntersectionMenu {
                     .iter()
                     .any(|(k, r, _)| *k == pk && r.contains(mouse))
                 {
-                    self.select_or_toggle(pk);
+                    self.select_or_toggle_for_level(pk, world_level);
                 }
             }
             self.clear_transient_state();
@@ -194,7 +231,7 @@ impl IntersectionMenu {
     }
 
     /// Renders the left-side intersection tool palette with icons and active selection state.
-    pub fn draw(&self, modal_blocking: bool) {
+    pub fn draw(&self, modal_blocking: bool, world_level: u32) {
         let layout = IntersectionMenuLayout::compute(screen_width(), screen_height());
         let mouse = if modal_blocking {
             Vec2::new(-1000.0, -1000.0)
@@ -206,6 +243,9 @@ impl IntersectionMenu {
         let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
         let muted_color = Color::new(0.70, 0.78, 0.88, 1.0);
         let border_color = Color::new(0.24, 0.34, 0.46, 0.85);
+        let active_tool = self
+            .selected_tool
+            .filter(|&kind| is_rule_unlocked(kind, world_level));
 
         let p = layout.panel;
         draw_rectangle(p.x, p.y, p.w, p.h, Color::new(0.05, 0.07, 0.10, 0.88));
@@ -230,7 +270,7 @@ impl IntersectionMenu {
         );
         draw_text("INTERSECTIONS", hd.x + 10.0, hd.y + 20.0, 14.0, accent_color);
 
-        if self.selected_tool.is_some() {
+        if active_tool.is_some() {
             let cb = layout.clear_button;
             let cb_hovered = cb.contains(mouse);
             let cb_pressed = self.pressed_clear && cb_hovered;
@@ -261,16 +301,42 @@ impl IntersectionMenu {
                 12.5,
                 if cb_hovered { title_color } else { muted_color },
             );
+        } else if world_level <= 1 {
+            let badge = Rect::new(hd.x + hd.w - 46.0, hd.y + 6.0, 38.0, 18.0);
+            draw_rectangle(
+                badge.x,
+                badge.y,
+                badge.w,
+                badge.h,
+                Color::new(0.16, 0.13, 0.06, 0.95),
+            );
+            draw_rectangle_lines(
+                badge.x,
+                badge.y,
+                badge.w,
+                badge.h,
+                1.0,
+                Color::new(0.76, 0.58, 0.22, 0.85),
+            );
+            draw_centered_text(
+                "LV 1",
+                badge,
+                11.5,
+                Color::new(0.96, 0.80, 0.38, 0.98),
+            );
         }
 
-        // 4 clickable intersection tool rows
+        // 3 intersection tool rows (only Yield is unlocked in Level 1)
         for &(kind, row_rect, icon_rect) in &layout.rows {
-            let selected = self.selected_tool == Some(kind);
-            let hovered = row_rect.contains(mouse);
-            let pressed = self.pressed_tool == Some(kind) && hovered;
+            let unlocked = is_rule_unlocked(kind, world_level);
+            let selected = unlocked && self.selected_tool == Some(kind);
+            let hovered = unlocked && row_rect.contains(mouse);
+            let pressed = unlocked && self.pressed_tool == Some(kind) && hovered;
             let kind_accent = rule_accent_color(kind);
 
-            let bg = if pressed {
+            let bg = if !unlocked {
+                Color::new(0.055, 0.072, 0.105, 0.82)
+            } else if pressed {
                 Color::new(
                     kind_accent.r * 0.24,
                     kind_accent.g * 0.28,
@@ -290,7 +356,9 @@ impl IntersectionMenu {
                 Color::new(0.078, 0.11, 0.162, 0.92)
             };
 
-            let row_border = if selected {
+            let row_border = if !unlocked {
+                Color::new(0.16, 0.21, 0.29, 0.65)
+            } else if selected {
                 kind_accent
             } else if hovered {
                 Color::new(0.36, 0.54, 0.74, 0.92)
@@ -324,7 +392,11 @@ impl IntersectionMenu {
                 icon_rect.y,
                 icon_rect.w,
                 icon_rect.h,
-                Color::new(0.045, 0.065, 0.10, 0.98),
+                if unlocked {
+                    Color::new(0.045, 0.065, 0.10, 0.98)
+                } else {
+                    Color::new(0.04, 0.055, 0.085, 0.86)
+                },
             );
             draw_rectangle_lines(
                 icon_rect.x,
@@ -332,13 +404,24 @@ impl IntersectionMenu {
                 icon_rect.w,
                 icon_rect.h,
                 1.0,
-                if selected {
+                if !unlocked {
+                    Color::new(0.17, 0.22, 0.30, 0.55)
+                } else if selected {
                     Color::new(kind_accent.r, kind_accent.g, kind_accent.b, 0.75)
                 } else {
                     Color::new(0.22, 0.32, 0.44, 0.75)
                 },
             );
             draw_intersection_icon(kind, icon_rect);
+            if !unlocked {
+                draw_rectangle(
+                    icon_rect.x + 1.0,
+                    icon_rect.y + 1.0,
+                    icon_rect.w - 2.0,
+                    icon_rect.h - 2.0,
+                    Color::new(0.04, 0.055, 0.085, 0.58),
+                );
+            }
 
             let text_x = icon_rect.x + icon_rect.w + 10.0;
             let label_y = row_rect.y + row_rect.h * 0.44;
@@ -348,19 +431,53 @@ impl IntersectionMenu {
                 text_x,
                 label_y,
                 15.0,
-                if selected || hovered {
+                if !unlocked {
+                    Color::new(0.50, 0.57, 0.66, 0.88)
+                } else if selected || hovered {
                     title_color
                 } else {
                     Color::new(0.86, 0.91, 0.97, 1.0)
                 },
             );
-            draw_text(
-                rule_subtitle(kind),
-                text_x,
-                sub_y,
-                12.5,
-                if selected { kind_accent } else { muted_color },
-            );
+            if unlocked {
+                draw_text(
+                    rule_subtitle(kind),
+                    text_x,
+                    sub_y,
+                    12.5,
+                    if selected { kind_accent } else { muted_color },
+                );
+            } else {
+                draw_text(
+                    "Locked (Level 2)",
+                    text_x,
+                    sub_y,
+                    12.0,
+                    Color::new(0.46, 0.54, 0.64, 0.88),
+                );
+                let lock_pill = Rect::new(row_rect.x + row_rect.w - 44.0, row_rect.y + 7.0, 37.0, 15.0);
+                draw_rectangle(
+                    lock_pill.x,
+                    lock_pill.y,
+                    lock_pill.w,
+                    lock_pill.h,
+                    Color::new(0.13, 0.17, 0.24, 0.92),
+                );
+                draw_rectangle_lines(
+                    lock_pill.x,
+                    lock_pill.y,
+                    lock_pill.w,
+                    lock_pill.h,
+                    1.0,
+                    Color::new(0.28, 0.35, 0.46, 0.80),
+                );
+                draw_centered_text(
+                    "LOCK",
+                    lock_pill,
+                    10.5,
+                    Color::new(0.62, 0.70, 0.80, 0.92),
+                );
+            }
 
             if selected {
                 let dot_x = row_rect.x + row_rect.w - 11.0;
@@ -379,7 +496,7 @@ impl IntersectionMenu {
             1.0,
             Color::new(0.18, 0.27, 0.38, 0.65),
         );
-        let (footer_msg, footer_col) = if self.selected_tool == Some(TrafficRuleKind::Yield) {
+        let (footer_msg, footer_col) = if active_tool == Some(TrafficRuleKind::Yield) {
             if self.pending_yield_node.is_some() {
                 (
                     "Click yielding street (Esc)".to_owned(),
@@ -391,15 +508,20 @@ impl IntersectionMenu {
                     rule_accent_color(TrafficRuleKind::Yield),
                 )
             }
-        } else if let Some(kind) = self.selected_tool {
+        } else if let Some(kind) = active_tool {
             (
                 format!("Click node -> {} (Esc)", kind.label()),
                 rule_accent_color(kind),
             )
+        } else if world_level <= 1 {
+            (
+                "Yield only (Lv 2 unlocks all)".to_owned(),
+                Color::new(0.92, 0.74, 0.34, 0.96),
+            )
         } else {
             ("Click upgrade, or inspect node".to_owned(), muted_color)
         };
-        draw_text(&footer_msg, ft.x + 10.0, ft.y + 17.0, 12.5, footer_col);
+        draw_text(&footer_msg, ft.x + 10.0, ft.y + 17.0, 12.0, footer_col);
     }
 
     /// Draws a lightweight cursor badge while an intersection placement tool is active over the map.
@@ -664,5 +786,37 @@ mod tests {
         menu.clear_tool();
         assert_eq!(menu.selected_tool, None);
         assert_eq!(menu.pending_yield_node, None);
+    }
+
+    #[test]
+    fn level_one_only_unlocks_yield_while_level_two_unlocks_all_rules() {
+        assert!(!is_rule_unlocked(TrafficRuleKind::StopSign, 1));
+        assert!(is_rule_unlocked(TrafficRuleKind::Yield, 1));
+        assert!(!is_rule_unlocked(TrafficRuleKind::TrafficLight, 1));
+        assert!(!is_rule_unlocked(TrafficRuleKind::Roundabout, 1));
+
+        for level in [2, 3, 4] {
+            for &kind in TrafficRuleKind::ALL.iter() {
+                assert!(
+                    is_rule_unlocked(kind, level),
+                    "{kind:?} should be unlocked at level {level}"
+                );
+            }
+        }
+
+        let mut menu = IntersectionMenu::new();
+        assert!(!menu.select_or_toggle_for_level(TrafficRuleKind::StopSign, 1));
+        assert!(!menu.select_or_toggle_for_level(TrafficRuleKind::TrafficLight, 1));
+        assert!(!menu.select_or_toggle_for_level(TrafficRuleKind::Roundabout, 1));
+        assert_eq!(menu.selected_tool, None);
+
+        assert!(menu.select_or_toggle_for_level(TrafficRuleKind::Yield, 1));
+        assert_eq!(menu.selected_tool, Some(TrafficRuleKind::Yield));
+
+        assert!(menu.select_or_toggle_for_level(TrafficRuleKind::Roundabout, 2));
+        assert_eq!(menu.selected_tool, Some(TrafficRuleKind::Roundabout));
+
+        menu.sanitize_selection_for_level(1);
+        assert_eq!(menu.selected_tool, None);
     }
 }

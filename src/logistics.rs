@@ -61,8 +61,11 @@ pub const MIN_GOAL_RATE: f32 = 0.0;
 /// Maximum configurable per-minute delivery rate target for any progression goal tier.
 pub const MAX_GOAL_RATE: f32 = 100.0;
 
-/// Default multi-tier progression goals (Goals 1-4): starts at 3 circles/min and scales up,
-/// introducing square deliveries in later tiers.
+/// Maximum number of region expansions across the 4 world levels (Level 1 -> 2 -> 3 -> 4).
+pub const MAX_MAP_EXPANSIONS: u32 = 3;
+
+/// Default multi-tier progression goals (Goals 1-4): starts at 3 items/min of the starting
+/// commodity and scales up, introducing the second commodity chain at Level 3.
 pub const DEFAULT_PROGRESSION_GOALS: [ProgressionGoal; 4] = [
     ProgressionGoal {
         circles_per_minute: 3.0,
@@ -81,6 +84,30 @@ pub const DEFAULT_PROGRESSION_GOALS: [ProgressionGoal; 4] = [
         squares_per_minute: 6.0,
     },
 ];
+
+/// Maps primary/secondary configurable goals (`DEFAULT_PROGRESSION_GOALS` convention where
+/// `circles_per_minute` is the primary Level 1 commodity and `squares_per_minute` is the
+/// secondary commodity) onto concrete Circle and Square delivery targets for `starting_commodity`.
+pub fn goals_for_starting_commodity(
+    goals: [ProgressionGoal; 4],
+    starting_commodity: CommodityKind,
+) -> [ProgressionGoal; 4] {
+    match starting_commodity {
+        CommodityKind::Circle => goals.map(ProgressionGoal::clamped),
+        CommodityKind::Square => goals.map(|g| {
+            ProgressionGoal {
+                circles_per_minute: g.squares_per_minute,
+                squares_per_minute: g.circles_per_minute,
+            }
+            .clamped()
+        }),
+    }
+}
+
+/// Returns the default 4-tier progression goals aligned to `starting_commodity`.
+pub fn default_goals_for(starting_commodity: CommodityKind) -> [ProgressionGoal; 4] {
+    goals_for_starting_commodity(DEFAULT_PROGRESSION_GOALS, starting_commodity)
+}
 
 /// Number of truck bays a facility starts with at Level 1.
 pub const INITIAL_FACILITY_BAYS: usize = 1;
@@ -129,6 +156,13 @@ pub enum CommodityKind {
 }
 
 impl CommodityKind {
+    pub fn opposite(self) -> Self {
+        match self {
+            CommodityKind::Circle => CommodityKind::Square,
+            CommodityKind::Square => CommodityKind::Circle,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             CommodityKind::Circle => "Circle",
@@ -330,7 +364,7 @@ impl ProgressionGoal {
 }
 
 /// Event emitted whenever a progression goal tier is reached.
-/// Future map-expansion and feature-unlock systems can consume these events directly.
+/// Reaching Levels 1-3 unlocks map expansion; reaching Level 4 completes all progression goals.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GoalCompletedEvent {
     pub goal_index: usize,
@@ -340,8 +374,35 @@ pub struct GoalCompletedEvent {
     pub square_rate: f32,
 }
 
-/// Tracks multi-tier progression goals (`Goal 1-4`) and exposes completion hooks
-/// for future map expansion and feature unlocks.
+/// Describes what a specific map expansion step (Level 1->2, 2->3, or 3->4) adds to the world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpansionStepKind {
+    /// Level 1 -> Level 2: adds a 3rd Source for the starting commodity and unlocks all intersection rules.
+    PrimaryThirdSource(CommodityKind),
+    /// Level 2 -> Level 3: introduces the 2nd commodity chain (1 Source + 1 Destination).
+    SecondaryChain(CommodityKind),
+    /// Level 3 -> Level 4: adds a 2nd Source for the 2nd commodity.
+    SecondarySecondSource(CommodityKind),
+}
+
+/// Summary of everything unlocked when the player presses Expand Map to advance a world level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelUnlockSummary {
+    pub previous_level: u32,
+    pub new_level: u32,
+    pub previous_goal: ProgressionGoal,
+    pub new_goal: ProgressionGoal,
+    pub unlocked_intersections: bool,
+    pub new_commodity: Option<CommodityKind>,
+    pub added_facilities: Vec<(String, FacilityKind, CommodityKind)>,
+    pub added_routes: Vec<String>,
+    pub new_nodes_count: usize,
+    pub new_roads_count: usize,
+}
+
+/// Tracks multi-tier progression goals (`Goal 1-4`) tied to world expansion levels.
+/// Goals 1-3 unlock map expansion when met and only advance `current_goal_index` once
+/// the player expands the map; Goal 4 completes all tiers.
 #[derive(Clone, Debug)]
 pub struct GoalProgression {
     pub goals: [ProgressionGoal; 4],
@@ -370,9 +431,30 @@ impl GoalProgression {
         self.goals = goals.map(ProgressionGoal::clamped);
     }
 
+    #[allow(dead_code)]
     pub fn reset_progress(&mut self) {
         self.completed = [false; 4];
         self.current_goal_index = 0;
+        self.pending_events.clear();
+    }
+
+    /// Resets goal progress while preserving alignment with the current `expansion_count` (0..=3).
+    pub fn reset_for_expansion_count(&mut self, expansion_count: u32) {
+        let level_idx = (expansion_count as usize).min(self.goals.len() - 1);
+        for (i, slot) in self.completed.iter_mut().enumerate() {
+            *slot = i < level_idx;
+        }
+        self.current_goal_index = level_idx;
+        self.pending_events.clear();
+    }
+
+    /// Advances the active goal tier after the map expands to `expansion_count` (1..=3).
+    pub fn advance_to_expansion(&mut self, expansion_count: u32) {
+        let next_idx = (expansion_count as usize).min(self.goals.len() - 1);
+        for i in 0..next_idx {
+            self.completed[i] = true;
+        }
+        self.current_goal_index = next_idx;
         self.pending_events.clear();
     }
 
@@ -386,6 +468,15 @@ impl GoalProgression {
 
     #[allow(dead_code)]
     #[inline]
+    pub fn is_current_goal_completed(&self) -> bool {
+        self.completed
+            .get(self.current_goal_index)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
     pub fn completed_count(&self) -> usize {
         self.completed.iter().filter(|&&done| done).count()
     }
@@ -395,24 +486,27 @@ impl GoalProgression {
         self.current_goal_index >= self.goals.len()
     }
 
-    /// Evaluates active goal tiers against current smoothed rates, advancing completed tiers
-    /// and queueing [`GoalCompletedEvent`] notifications.
+    /// Evaluates the active goal tier against current smoothed delivery rates.
+    /// When Goals 1-3 are reached, marks `completed[idx] = true` and emits a [`GoalCompletedEvent`]
+    /// to unlock map expansion without advancing `current_goal_index` until expansion occurs.
+    /// Reaching Goal 4 completes all progression tiers.
     pub fn evaluate(&mut self, circle_rate: f32, square_rate: f32) {
-        while self.current_goal_index < self.goals.len() {
-            let idx = self.current_goal_index;
-            let goal = self.goals[idx];
-            if goal.is_met(circle_rate, square_rate) {
-                self.completed[idx] = true;
-                self.pending_events.push(GoalCompletedEvent {
-                    goal_index: idx,
-                    goal_number: idx + 1,
-                    goal,
-                    circle_rate,
-                    square_rate,
-                });
-                self.current_goal_index += 1;
-            } else {
-                break;
+        let idx = self.current_goal_index;
+        if idx >= self.goals.len() {
+            return;
+        }
+        let goal = self.goals[idx];
+        if !self.completed[idx] && goal.is_met(circle_rate, square_rate) {
+            self.completed[idx] = true;
+            self.pending_events.push(GoalCompletedEvent {
+                goal_index: idx,
+                goal_number: idx + 1,
+                goal,
+                circle_rate,
+                square_rate,
+            });
+            if idx + 1 == self.goals.len() {
+                self.current_goal_index = self.goals.len();
             }
         }
     }
@@ -1176,40 +1270,75 @@ impl LogisticsWorld {
             base_unloading_speed,
             delivery_rate: DeliveryRateTracker::default(),
             square_delivery_rate: DeliveryRateTracker::default(),
-            progression: GoalProgression::default(),
+            progression: GoalProgression::new(default_goals_for(starting_commodity)),
             cached_graph_revision: graph.geometry_revision,
         }
     }
 
-    /// Returns the next commodity chain unlocked by expanding the map, or `None` once
-    /// all currently supported supply chains have been unlocked.
-    pub fn next_expansion_commodity(&self) -> Option<CommodityKind> {
-        if !self.has_commodity(CommodityKind::Square) {
-            Some(CommodityKind::Square)
-        } else if !self.has_commodity(CommodityKind::Circle) {
-            Some(CommodityKind::Circle)
-        } else {
-            None
+    /// Current world progression level (`1..=4`).
+    #[inline]
+    pub fn world_level(&self) -> u32 {
+        (self.expansion_count + 1).min(MAX_MAP_EXPANSIONS + 1)
+    }
+
+    /// Returns what the next Expand Map step will unlock, or `None` at max level (Level 4).
+    pub fn next_expansion_step(&self) -> Option<ExpansionStepKind> {
+        match self.expansion_count {
+            0 => Some(ExpansionStepKind::PrimaryThirdSource(self.starting_commodity)),
+            1 => Some(ExpansionStepKind::SecondaryChain(
+                self.starting_commodity.opposite(),
+            )),
+            2 => Some(ExpansionStepKind::SecondarySecondSource(
+                self.starting_commodity.opposite(),
+            )),
+            _ => None,
         }
     }
 
-    /// Returns `true` when clicking the Expand control can still unlock a new region & chain.
+    /// Returns whether another map expansion remains (`world_level < 4`).
     #[inline]
-    pub fn can_expand(&self) -> bool {
-        self.next_expansion_commodity().is_some()
+    pub fn has_remaining_expansion(&self) -> bool {
+        self.next_expansion_step().is_some()
     }
 
-    /// Unlocks a connected map region off a clear perimeter expansion stub and places
-    /// 1 new Source (`<Commodity> Farm 1`) and 1 new Destination (`Circle Market` / `Train Station`)
-    /// so the resulting supply route spans across the existing city network and crosses
-    /// existing traffic corridors (often anchoring an endpoint within an open interior block).
-    /// Returns `false` if already expanded or no clear region fits.
+    /// Returns `true` when the active level's delivery goal has been satisfied to unlock expansion.
+    #[inline]
+    pub fn current_goal_reached(&self) -> bool {
+        self.has_remaining_expansion()
+            && self
+                .progression
+                .completed
+                .get(self.expansion_count as usize)
+                .copied()
+                .unwrap_or(false)
+    }
+
+    /// Returns `true` when the player can currently click Expand Map (a region expansion remains
+    /// AND the active level's delivery goal has been reached).
+    #[inline]
+    pub fn can_expand(&self) -> bool {
+        self.has_remaining_expansion() && self.current_goal_reached()
+    }
+
+    /// Unlocks the next connected map region and advances world progression by one level
+    /// (`1->2`, `2->3`, or `3->4`). Returns `false` if already at max level or no clear region fits.
     pub fn expand_for_region(&mut self, graph: &mut RoadGraph) -> bool {
-        let Some(new_commodity) = self.next_expansion_commodity() else {
-            return false;
-        };
+        self.expand_for_region_with_summary(graph).is_some()
+    }
+
+    /// Unlocks the next connected map region, places its new facilities & routes, advances the
+    /// active goal tier, and returns a [`LevelUnlockSummary`] describing what changed.
+    pub fn expand_for_region_with_summary(
+        &mut self,
+        graph: &mut RoadGraph,
+    ) -> Option<LevelUnlockSummary> {
+        let step = self.next_expansion_step()?;
+        let prev_level = self.world_level();
+        let prev_goal_idx = (prev_level as usize - 1).min(self.progression.goals.len() - 1);
+        let previous_goal = self.progression.goals[prev_goal_idx];
 
         let old_node_count = graph.nodes.len();
+        let edges_before = graph.edges.len();
         let blocked_zones: Vec<BlockedFacilityZone> = self
             .facilities
             .iter()
@@ -1236,7 +1365,7 @@ impl LogisticsWorld {
             }
         }
         if candidate_plans.is_empty() {
-            return false;
+            return None;
         }
         candidate_plans.sort_by(|a, b| b.clearance_score.total_cmp(&a.clearance_score));
 
@@ -1289,268 +1418,457 @@ impl LogisticsWorld {
             }
         }
 
-        let prefer_new_source = ((graph.seed
-            ^ (self.expansion_count as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
-            & 1)
-            == 0;
+        let mut added_facilities: Vec<(String, FacilityKind, CommodityKind)> = Vec::new();
+        let mut added_routes: Vec<String> = Vec::new();
+        let mut new_commodity: Option<CommodityKind> = None;
 
-        let mut best_choice: Option<(
-            f32,
-            crate::road_graph::PlannedExpansion,
-            NodeId,
-            Vec2,
-            NodeId,
-            Vec2,
-        )> = None;
+        match step {
+            ExpansionStepKind::PrimaryThirdSource(commodity)
+            | ExpansionStepKind::SecondarySecondSource(commodity) => {
+                let dst_fac = self.destination_for(commodity)?;
+                let dst_id = dst_fac.id;
+                let dst_host = dst_fac.host_node;
+                let dst_name = dst_fac.name.clone();
+                let dst_old = dst_host < old_node_count;
 
-        for plan in candidate_plans.iter().take(4) {
-            let mut cand_graph = graph.clone();
-            let expanded = cand_graph.apply_expansion(plan.clone());
-            let total_nodes = cand_graph.nodes.len();
+                let mut best_single: Option<(f32, crate::road_graph::PlannedExpansion, NodeId, Vec2)> =
+                    None;
+                for plan in candidate_plans.iter().take(4) {
+                    let mut cand_graph = graph.clone();
+                    let expanded = cand_graph.apply_expansion(plan.clone());
+                    let total_nodes = cand_graph.nodes.len();
+                    let frontier_anchor = expanded.new_nodes.first().copied();
 
-            // Cache strict clear placement per unoccupied intersection (preferring interior
-            // block pockets on existing-map nodes so facilities can appear inside the city).
-            let mut node_placements: Vec<Option<(Vec2, f32)>> = vec![None; total_nodes];
-            for (nid, slot) in node_placements.iter_mut().enumerate() {
-                if nid < old_node_count && occupied_hosts[nid] {
-                    continue;
-                }
-                let pref = if nid < old_node_count {
-                    Some(true)
-                } else {
-                    None
-                };
-                *slot = try_find_clear_facility_center(
-                    &cand_graph,
-                    nid,
-                    block_size,
-                    false,
-                    &base_placed_pads,
-                    pref,
-                );
-            }
-
-            let frontier_anchor = expanded.new_nodes.first().copied();
-
-            for (u, u_opt) in node_placements.iter().enumerate() {
-                let Some((u_center, u_int)) = *u_opt else {
-                    continue;
-                };
-                let mut with_u_cache: Option<Vec<(Vec2, f32, NodeId)>> = None;
-
-                for (v, v_opt) in node_placements.iter().enumerate() {
-                    if u == v {
-                        continue;
-                    }
-                    let Some((v_center_cand, v_int_cand)) = *v_opt else {
-                        continue;
-                    };
-
-                    let (v_center, v_int) =
-                        if pads_pair_clear(&cand_graph, u, u_center, v, v_center_cand, block_size) {
-                            (v_center_cand, v_int_cand)
-                        } else {
-                            let with_u = with_u_cache.get_or_insert_with(|| {
-                                let mut pads = base_placed_pads.clone();
-                                pads.push((u_center, block_size, u));
-                                pads
-                            });
-                            let pref_v = if v < old_node_count { Some(true) } else { None };
-                            if let Some(res_v) = try_find_clear_facility_center(
-                                &cand_graph,
-                                v,
-                                block_size,
-                                false,
-                                with_u,
-                                pref_v,
-                            ) {
-                                res_v
-                            } else {
-                                continue;
-                            }
+                    for u in 0..total_nodes {
+                        if u < old_node_count && occupied_hosts[u] {
+                            continue;
+                        }
+                        if u == dst_host {
+                            continue;
+                        }
+                        let pref = if u < old_node_count { Some(true) } else { None };
+                        let Some((u_center, u_int)) = try_find_clear_facility_center(
+                            &cand_graph,
+                            u,
+                            block_size,
+                            false,
+                            &base_placed_pads,
+                            pref,
+                        ) else {
+                            continue;
+                        };
+                        let Some(path) = shortest_path_nodes(&cand_graph, u, dst_host) else {
+                            continue;
                         };
 
-                    let Some(path) = shortest_path_nodes(&cand_graph, u, v) else {
-                        continue;
-                    };
+                        let u_new = u >= old_node_count;
+                        let crosses_boundary = u_new ^ !dst_old;
+                        let crossed_existing_nodes =
+                            path.iter().filter(|&&nid| nid < old_node_count).count();
+                        let shared_traffic_nodes = path
+                            .iter()
+                            .filter(|&&nid| nid < old_node_count && existing_route_nodes[nid])
+                            .count();
+                        let shared_traffic_edges = path
+                            .windows(2)
+                            .filter(|w| {
+                                existing_route_edges.contains(&(w[0].min(w[1]), w[0].max(w[1])))
+                            })
+                            .count();
+                        let interior_bonus = if !u_new {
+                            u_int.max(-0.2) * 90.0
+                        } else {
+                            0.0
+                        };
+                        let frontier_bonus = if u_new && Some(u) != frontier_anchor {
+                            35.0
+                        } else {
+                            0.0
+                        };
+                        let hops = path.len().saturating_sub(1);
+                        let hop_score = if hops < 3 {
+                            -350.0
+                        } else {
+                            (hops.min(7) as f32) * 40.0
+                        };
 
-                    let u_new = u >= old_node_count;
-                    let v_new = v >= old_node_count;
-                    let crosses_boundary = u_new ^ v_new;
+                        let score = if crosses_boundary { 900.0 } else { 0.0 }
+                            + crossed_existing_nodes as f32 * 120.0
+                            + shared_traffic_nodes as f32 * 110.0
+                            + shared_traffic_edges as f32 * 100.0
+                            + interior_bonus
+                            + frontier_bonus
+                            + hop_score
+                            + plan.clearance_score * 0.25;
 
-                    let crossed_existing_nodes =
-                        path.iter().filter(|&&nid| nid < old_node_count).count();
-                    let shared_traffic_nodes = path
-                        .iter()
-                        .filter(|&&nid| {
-                            nid < old_node_count && existing_route_nodes[nid]
-                        })
-                        .count();
-                    let shared_traffic_edges = path
-                        .windows(2)
-                        .filter(|w| {
-                            existing_route_edges.contains(&(w[0].min(w[1]), w[0].max(w[1])))
-                        })
-                        .count();
-
-                    let interior_bonus = if !u_new {
-                        u_int.max(-0.2) * 90.0
-                    } else {
-                        0.0
-                    } + if !v_new {
-                        v_int.max(-0.2) * 90.0
-                    } else {
-                        0.0
-                    };
-
-                    let frontier_bonus = if (u_new && Some(u) != frontier_anchor)
-                        || (v_new && Some(v) != frontier_anchor)
-                    {
-                        35.0
-                    } else {
-                        0.0
-                    };
-                    let role_parity_bonus = if crosses_boundary && (u_new == prefer_new_source) {
-                        75.0
-                    } else {
-                        0.0
-                    };
-                    let hops = path.len().saturating_sub(1);
-                    let hop_score = if hops < 3 {
-                        -350.0
-                    } else {
-                        (hops.min(7) as f32) * 40.0
-                    };
-
-                    let score = if crosses_boundary { 1400.0 } else { 0.0 }
-                        + crossed_existing_nodes as f32 * 160.0
-                        + shared_traffic_nodes as f32 * 145.0
-                        + shared_traffic_edges as f32 * 130.0
-                        + interior_bonus
-                        + frontier_bonus
-                        + role_parity_bonus
-                        + hop_score
-                        + plan.clearance_score * 0.25;
-
-                    if best_choice
-                        .as_ref()
-                        .is_none_or(|(best_s, _, _, _, _, _)| score > *best_s)
-                    {
-                        best_choice = Some((score, plan.clone(), u, u_center, v, v_center));
+                        if best_single
+                            .as_ref()
+                            .is_none_or(|(best_s, _, _, _)| score > *best_s)
+                        {
+                            best_single = Some((score, plan.clone(), u, u_center));
+                        }
                     }
+                }
+
+                let (src_host, src_center) =
+                    if let Some((_, best_plan, u, sc)) = best_single {
+                        graph.apply_expansion(best_plan);
+                        (u, sc)
+                    } else {
+                        let fallback_plan = candidate_plans.into_iter().next().unwrap();
+                        let expanded = graph.apply_expansion(fallback_plan);
+                        let u = *expanded.new_nodes.last().unwrap_or(&0);
+                        let sc =
+                            find_clear_facility_center(graph, u, block_size, true, &base_placed_pads);
+                        (u, sc)
+                    };
+
+                let existing_same_commodity_sources = self.sources_for(commodity).len();
+                let src_name = source_facility_name(commodity, existing_same_commodity_sources + 1);
+                let initial_cap = self.storage_capacities[0];
+                let initial_inv = initial_cap.min(4);
+                let initial_prod = self.production_speeds[0];
+
+                let new_src_id = self.facilities.len();
+                let mut new_src = LogisticsFacility {
+                    id: new_src_id,
+                    name: src_name.clone(),
+                    kind: FacilityKind::Source,
+                    commodity,
+                    host_node: src_host,
+                    host_position: graph.nodes[src_host].position,
+                    block_center: src_center,
+                    block_size,
+                    inventory: initial_inv,
+                    max_inventory: initial_cap,
+                    production_rate: initial_prod,
+                    production_accum: 0.0,
+                    transfer_rate: self.base_loading_speed,
+                    total_produced: initial_inv as u64,
+                    total_delivered: 0,
+                    activity_pulse: 0.0,
+                    bays: (0..INITIAL_FACILITY_BAYS)
+                        .map(|_| BaySlot::new(src_center, Vec2::Y))
+                        .collect(),
+                    distances_to_host: Vec::new(),
+                    upgrades: FacilityUpgrades::default(),
+                };
+                new_src.relayout_bays();
+                self.facilities.push(new_src);
+                added_facilities.push((src_name.clone(), FacilityKind::Source, commodity));
+
+                let route_id = self.routes.len();
+                let base_truck_cost = match commodity {
+                    CommodityKind::Circle => 50,
+                    CommodityKind::Square => 65,
+                };
+                let route_name = format!("{src_name} -> {dst_name}");
+                let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
+                self.routes.push(LogisticsRoute {
+                    id: route_id,
+                    name: route_name.clone(),
+                    source_id: new_src_id,
+                    dest_id: dst_id,
+                    commodity,
+                    base_truck_cost,
+                    trucks_purchased: 0,
+                    to_dest_path: fwd,
+                    to_source_path: rev,
+                    to_dest_custom: false,
+                    to_source_custom: false,
+                });
+                added_routes.push(route_name);
+            }
+            ExpansionStepKind::SecondaryChain(chain_commodity) => {
+                new_commodity = Some(chain_commodity);
+
+                let prefer_new_source = ((graph.seed
+                    ^ (self.expansion_count as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+                    & 1)
+                    == 0;
+
+                let mut best_choice: Option<(
+                    f32,
+                    crate::road_graph::PlannedExpansion,
+                    NodeId,
+                    Vec2,
+                    NodeId,
+                    Vec2,
+                )> = None;
+
+                for plan in candidate_plans.iter().take(4) {
+                    let mut cand_graph = graph.clone();
+                    let expanded = cand_graph.apply_expansion(plan.clone());
+                    let total_nodes = cand_graph.nodes.len();
+
+                    // Cache strict clear placement per unoccupied intersection (preferring interior
+                    // block pockets on existing-map nodes so facilities can appear inside the city).
+                    let mut node_placements: Vec<Option<(Vec2, f32)>> = vec![None; total_nodes];
+                    for (nid, slot) in node_placements.iter_mut().enumerate() {
+                        if nid < old_node_count && occupied_hosts[nid] {
+                            continue;
+                        }
+                        let pref = if nid < old_node_count {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        *slot = try_find_clear_facility_center(
+                            &cand_graph,
+                            nid,
+                            block_size,
+                            false,
+                            &base_placed_pads,
+                            pref,
+                        );
+                    }
+
+                    let frontier_anchor = expanded.new_nodes.first().copied();
+
+                    for (u, u_opt) in node_placements.iter().enumerate() {
+                        let Some((u_center, u_int)) = *u_opt else {
+                            continue;
+                        };
+                        let mut with_u_cache: Option<Vec<(Vec2, f32, NodeId)>> = None;
+
+                        for (v, v_opt) in node_placements.iter().enumerate() {
+                            if u == v {
+                                continue;
+                            }
+                            let Some((v_center_cand, v_int_cand)) = *v_opt else {
+                                continue;
+                            };
+
+                            let (v_center, v_int) = if pads_pair_clear(
+                                &cand_graph,
+                                u,
+                                u_center,
+                                v,
+                                v_center_cand,
+                                block_size,
+                            ) {
+                                (v_center_cand, v_int_cand)
+                            } else {
+                                let with_u = with_u_cache.get_or_insert_with(|| {
+                                    let mut pads = base_placed_pads.clone();
+                                    pads.push((u_center, block_size, u));
+                                    pads
+                                });
+                                let pref_v = if v < old_node_count { Some(true) } else { None };
+                                if let Some(res_v) = try_find_clear_facility_center(
+                                    &cand_graph,
+                                    v,
+                                    block_size,
+                                    false,
+                                    with_u,
+                                    pref_v,
+                                ) {
+                                    res_v
+                                } else {
+                                    continue;
+                                }
+                            };
+
+                            let Some(path) = shortest_path_nodes(&cand_graph, u, v) else {
+                                continue;
+                            };
+
+                            let u_new = u >= old_node_count;
+                            let v_new = v >= old_node_count;
+                            let crosses_boundary = u_new ^ v_new;
+
+                            let crossed_existing_nodes =
+                                path.iter().filter(|&&nid| nid < old_node_count).count();
+                            let shared_traffic_nodes = path
+                                .iter()
+                                .filter(|&&nid| nid < old_node_count && existing_route_nodes[nid])
+                                .count();
+                            let shared_traffic_edges = path
+                                .windows(2)
+                                .filter(|w| {
+                                    existing_route_edges
+                                        .contains(&(w[0].min(w[1]), w[0].max(w[1])))
+                                })
+                                .count();
+
+                            let interior_bonus = if !u_new {
+                                u_int.max(-0.2) * 90.0
+                            } else {
+                                0.0
+                            } + if !v_new {
+                                v_int.max(-0.2) * 90.0
+                            } else {
+                                0.0
+                            };
+
+                            let frontier_bonus = if (u_new && Some(u) != frontier_anchor)
+                                || (v_new && Some(v) != frontier_anchor)
+                            {
+                                35.0
+                            } else {
+                                0.0
+                            };
+                            let role_parity_bonus =
+                                if crosses_boundary && (u_new == prefer_new_source) {
+                                    75.0
+                                } else {
+                                    0.0
+                                };
+                            let hops = path.len().saturating_sub(1);
+                            let hop_score = if hops < 3 {
+                                -350.0
+                            } else {
+                                (hops.min(7) as f32) * 40.0
+                            };
+
+                            let score = if crosses_boundary { 1400.0 } else { 0.0 }
+                                + crossed_existing_nodes as f32 * 160.0
+                                + shared_traffic_nodes as f32 * 145.0
+                                + shared_traffic_edges as f32 * 130.0
+                                + interior_bonus
+                                + frontier_bonus
+                                + role_parity_bonus
+                                + hop_score
+                                + plan.clearance_score * 0.25;
+
+                            if best_choice
+                                .as_ref()
+                                .is_none_or(|(best_s, _, _, _, _, _)| score > *best_s)
+                            {
+                                best_choice =
+                                    Some((score, plan.clone(), u, u_center, v, v_center));
+                            }
+                        }
+                    }
+                }
+
+                let (src_host, src_center, dst_host, dst_center) =
+                    if let Some((_, best_plan, u, sc, v, dc)) = best_choice {
+                        graph.apply_expansion(best_plan);
+                        (u, sc, v, dc)
+                    } else {
+                        let fallback_plan = candidate_plans.into_iter().next().unwrap();
+                        let expanded = graph.apply_expansion(fallback_plan);
+                        let candidates: Vec<NodeId> = if expanded.new_nodes.len() >= 3 {
+                            expanded.new_nodes[1..].to_vec()
+                        } else {
+                            expanded.new_nodes.clone()
+                        };
+                        let u = *candidates.last().unwrap_or(&0);
+                        let v = *candidates.first().unwrap_or(&0);
+                        let sc =
+                            find_clear_facility_center(graph, u, block_size, true, &base_placed_pads);
+                        base_placed_pads.push((sc, block_size, u));
+                        let dc = find_clear_facility_center(
+                            graph,
+                            v,
+                            block_size,
+                            false,
+                            &base_placed_pads,
+                        );
+                        (u, sc, v, dc)
+                    };
+
+                let existing_same_commodity_sources = self.sources_for(chain_commodity).len();
+                let src_name =
+                    source_facility_name(chain_commodity, existing_same_commodity_sources + 1);
+                let dst_name = destination_facility_name(chain_commodity).to_string();
+                let initial_cap = self.storage_capacities[0];
+                let initial_inv = initial_cap.min(4);
+                let initial_prod = self.production_speeds[0];
+
+                let new_src_id = self.facilities.len();
+                let mut new_src = LogisticsFacility {
+                    id: new_src_id,
+                    name: src_name.clone(),
+                    kind: FacilityKind::Source,
+                    commodity: chain_commodity,
+                    host_node: src_host,
+                    host_position: graph.nodes[src_host].position,
+                    block_center: src_center,
+                    block_size,
+                    inventory: initial_inv,
+                    max_inventory: initial_cap,
+                    production_rate: initial_prod,
+                    production_accum: 0.0,
+                    transfer_rate: self.base_loading_speed,
+                    total_produced: initial_inv as u64,
+                    total_delivered: 0,
+                    activity_pulse: 0.0,
+                    bays: (0..INITIAL_FACILITY_BAYS)
+                        .map(|_| BaySlot::new(src_center, Vec2::Y))
+                        .collect(),
+                    distances_to_host: Vec::new(),
+                    upgrades: FacilityUpgrades::default(),
+                };
+                new_src.relayout_bays();
+
+                let new_dst_id = new_src_id + 1;
+                let mut new_dst = LogisticsFacility {
+                    id: new_dst_id,
+                    name: dst_name.clone(),
+                    kind: FacilityKind::Destination,
+                    commodity: chain_commodity,
+                    host_node: dst_host,
+                    host_position: graph.nodes[dst_host].position,
+                    block_center: dst_center,
+                    block_size,
+                    inventory: 0,
+                    max_inventory: 0,
+                    production_rate: 0.0,
+                    production_accum: 0.0,
+                    transfer_rate: self.base_unloading_speed,
+                    total_produced: 0,
+                    total_delivered: 0,
+                    activity_pulse: 0.0,
+                    bays: (0..INITIAL_FACILITY_BAYS)
+                        .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
+                        .collect(),
+                    distances_to_host: Vec::new(),
+                    upgrades: FacilityUpgrades::default(),
+                };
+                new_dst.relayout_bays();
+
+                self.facilities.push(new_src);
+                self.facilities.push(new_dst);
+                added_facilities.push((src_name.clone(), FacilityKind::Source, chain_commodity));
+                added_facilities.push((
+                    dst_name.clone(),
+                    FacilityKind::Destination,
+                    chain_commodity,
+                ));
+
+                let route_id = self.routes.len();
+                let base_truck_cost = match chain_commodity {
+                    CommodityKind::Circle => 50,
+                    CommodityKind::Square => 65,
+                };
+                let route_name = format!("{src_name} -> {dst_name}");
+                let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
+                self.routes.push(LogisticsRoute {
+                    id: route_id,
+                    name: route_name.clone(),
+                    source_id: new_src_id,
+                    dest_id: new_dst_id,
+                    commodity: chain_commodity,
+                    base_truck_cost,
+                    trucks_purchased: 0,
+                    to_dest_path: fwd,
+                    to_source_path: rev,
+                    to_dest_custom: false,
+                    to_source_custom: false,
+                });
+                added_routes.push(route_name);
+
+                if chain_commodity == CommodityKind::Square {
+                    self.square_source_id.get_or_insert(new_src_id);
+                    self.square_dest_id.get_or_insert(new_dst_id);
                 }
             }
         }
 
-        let (src_host, src_center, dst_host, dst_center) =
-            if let Some((_, best_plan, u, sc, v, dc)) = best_choice {
-                graph.apply_expansion(best_plan);
-                (u, sc, v, dc)
-            } else {
-                let fallback_plan = candidate_plans.into_iter().next().unwrap();
-                let expanded = graph.apply_expansion(fallback_plan);
-                let candidates: Vec<NodeId> = if expanded.new_nodes.len() >= 3 {
-                    expanded.new_nodes[1..].to_vec()
-                } else {
-                    expanded.new_nodes.clone()
-                };
-                let u = *candidates.last().unwrap_or(&0);
-                let v = *candidates.first().unwrap_or(&0);
-                let sc =
-                    find_clear_facility_center(graph, u, block_size, true, &base_placed_pads);
-                base_placed_pads.push((sc, block_size, u));
-                let dc =
-                    find_clear_facility_center(graph, v, block_size, false, &base_placed_pads);
-                (u, sc, v, dc)
-            };
-
-        let existing_same_commodity_sources = self.sources_for(new_commodity).len();
-        let src_name = source_facility_name(new_commodity, existing_same_commodity_sources + 1);
-        let dst_name = destination_facility_name(new_commodity).to_string();
-        let initial_cap = self.storage_capacities[0];
-        let initial_inv = initial_cap.min(4);
-        let initial_prod = self.production_speeds[0];
-
-        let new_src_id = self.facilities.len();
-        let mut new_src = LogisticsFacility {
-            id: new_src_id,
-            name: src_name.clone(),
-            kind: FacilityKind::Source,
-            commodity: new_commodity,
-            host_node: src_host,
-            host_position: graph.nodes[src_host].position,
-            block_center: src_center,
-            block_size,
-            inventory: initial_inv,
-            max_inventory: initial_cap,
-            production_rate: initial_prod,
-            production_accum: 0.0,
-            transfer_rate: self.base_loading_speed,
-            total_produced: initial_inv as u64,
-            total_delivered: 0,
-            activity_pulse: 0.0,
-            bays: (0..INITIAL_FACILITY_BAYS)
-                .map(|_| BaySlot::new(src_center, Vec2::Y))
-                .collect(),
-            distances_to_host: Vec::new(),
-            upgrades: FacilityUpgrades::default(),
-        };
-        new_src.relayout_bays();
-
-        let new_dst_id = new_src_id + 1;
-        let mut new_dst = LogisticsFacility {
-            id: new_dst_id,
-            name: dst_name.clone(),
-            kind: FacilityKind::Destination,
-            commodity: new_commodity,
-            host_node: dst_host,
-            host_position: graph.nodes[dst_host].position,
-            block_center: dst_center,
-            block_size,
-            inventory: 0,
-            max_inventory: 0,
-            production_rate: 0.0,
-            production_accum: 0.0,
-            transfer_rate: self.base_unloading_speed,
-            total_produced: 0,
-            total_delivered: 0,
-            activity_pulse: 0.0,
-            bays: (0..INITIAL_FACILITY_BAYS)
-                .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
-                .collect(),
-            distances_to_host: Vec::new(),
-            upgrades: FacilityUpgrades::default(),
-        };
-        new_dst.relayout_bays();
-
-        self.facilities.push(new_src);
-        self.facilities.push(new_dst);
-
-        let route_id = self.routes.len();
-        let base_truck_cost = match new_commodity {
-            CommodityKind::Circle => 50,
-            CommodityKind::Square => 65,
-        };
-        let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
-        self.routes.push(LogisticsRoute {
-            id: route_id,
-            name: format!("{src_name} -> {dst_name}"),
-            source_id: new_src_id,
-            dest_id: new_dst_id,
-            commodity: new_commodity,
-            base_truck_cost,
-            trucks_purchased: 0,
-            to_dest_path: fwd,
-            to_source_path: rev,
-            to_dest_custom: false,
-            to_source_custom: false,
-        });
-
-        if new_commodity == CommodityKind::Square {
-            self.square_source_id.get_or_insert(new_src_id);
-            self.square_dest_id.get_or_insert(new_dst_id);
-        }
-
+        let new_nodes_count = graph.nodes.len().saturating_sub(old_node_count);
+        let new_roads_count = graph.edges.len().saturating_sub(edges_before) / 2;
         for fac in &mut self.facilities {
             fac.distances_to_host = graph.distances_to(fac.host_node);
         }
@@ -1569,9 +1887,27 @@ impl LogisticsWorld {
                 route.to_source_custom = false;
             }
         }
+
         self.expansion_count = self.expansion_count.saturating_add(1);
+        self.progression.advance_to_expansion(self.expansion_count);
         self.cached_graph_revision = graph.geometry_revision;
-        true
+
+        let new_level = self.world_level();
+        let new_goal_idx = (new_level as usize - 1).min(self.progression.goals.len() - 1);
+        let new_goal = self.progression.goals[new_goal_idx];
+
+        Some(LevelUnlockSummary {
+            previous_level: prev_level,
+            new_level,
+            previous_goal,
+            new_goal,
+            unlocked_intersections: prev_level == 1 && new_level == 2,
+            new_commodity,
+            added_facilities,
+            added_routes,
+            new_nodes_count,
+            new_roads_count,
+        })
     }
 
     /// Applies updated Cheats settings live to active facilities while preserving
@@ -1620,14 +1956,17 @@ impl LogisticsWorld {
         }
     }
 
-    /// Updates configured progression goal targets live without resetting completed tiers.
+    /// Updates configured progression goal targets live without resetting completed tiers,
+    /// mapping primary/secondary rates to the world's `starting_commodity`.
     pub fn apply_goal_settings(&mut self, goals: [ProgressionGoal; 4]) {
-        self.progression.set_goals(goals);
+        self.progression
+            .set_goals(goals_for_starting_commodity(goals, self.starting_commodity));
     }
 
-    /// Resets completed goal progress back to Goal 1.
+    /// Resets goal completion state for the current world level (re-locking expansion if unexpanded).
     pub fn reset_goal_progress(&mut self) {
-        self.progression.reset_progress();
+        self.progression
+            .reset_for_expansion_count(self.expansion_count);
     }
 
     /// Drains newly completed goal events for HUD notifications and future map expansion hooks.
@@ -2671,41 +3010,68 @@ mod tests {
     }
 
     #[test]
-    fn progression_goals_advance_through_four_tiers_and_emit_completion_events() {
+    fn progression_goals_gate_on_expansion_through_four_levels() {
         let mut prog = GoalProgression::default();
         assert_eq!(prog.active_goal(), Some((0, DEFAULT_PROGRESSION_GOALS[0])));
         assert_eq!(prog.completed_count(), 0);
         assert!(!prog.all_completed());
+        assert!(!prog.is_current_goal_completed());
 
         // Reaching 2.9 circles/min does not complete Goal 1 (3.0/min).
         prog.evaluate(2.9, 5.0);
         assert_eq!(prog.current_goal_index, 0);
+        assert!(!prog.completed[0]);
         assert!(prog.drain_events().is_empty());
 
-        // Reaching 3.1 circles/min completes Goal 1 and advances to Goal 2 (6.0/min).
-        prog.evaluate(3.1, 0.0);
+        // Reaching 3.1 circles/min marks Goal 1 complete & emits event, but stays on Goal 1
+        // until the map expands (even if rate already exceeds Goal 2).
+        prog.evaluate(9.5, 5.0);
         let ev1 = prog.drain_events();
         assert_eq!(ev1.len(), 1);
         assert_eq!(ev1[0].goal_index, 0);
         assert_eq!(ev1[0].goal_number, 1);
-        assert_eq!(prog.current_goal_index, 1);
+        assert_eq!(prog.current_goal_index, 0);
         assert!(prog.completed[0]);
+        assert!(!prog.completed[1]);
+        assert!(prog.is_current_goal_completed());
 
-        // Goal 3 requires both Circles (9.0) AND Squares (3.0): 9.5 circles with 1.0 squares waits at Goal 3.
+        // Repeated evaluations before expanding do not emit duplicate events or auto-advance.
+        prog.evaluate(9.5, 5.0);
+        assert!(prog.drain_events().is_empty());
+        assert_eq!(prog.current_goal_index, 0);
+
+        // Expanding to Level 2 advances active goal to Goal 2 (6.0 circles/min).
+        prog.advance_to_expansion(1);
+        assert_eq!(prog.current_goal_index, 1);
+        assert!(!prog.is_current_goal_completed());
+
         prog.evaluate(9.5, 1.0);
         let ev2 = prog.drain_events();
         assert_eq!(ev2.len(), 1);
         assert_eq!(ev2[0].goal_index, 1);
-        assert_eq!(prog.current_goal_index, 2);
+        assert!(prog.completed[1]);
+        assert_eq!(prog.current_goal_index, 1);
 
-        // Hitting 3.2 squares completes Goal 3 and stops at Goal 4 (12C / 6S).
+        // Expanding to Level 3 advances active goal to Goal 3 (9.0 circles + 3.0 squares).
+        prog.advance_to_expansion(2);
+        assert_eq!(prog.current_goal_index, 2);
+        prog.evaluate(9.5, 1.0);
+        assert!(!prog.completed[2]);
+        assert!(prog.drain_events().is_empty());
+
         prog.evaluate(9.5, 3.2);
         let ev3 = prog.drain_events();
         assert_eq!(ev3.len(), 1);
         assert_eq!(ev3[0].goal_index, 2);
-        assert_eq!(prog.current_goal_index, 3);
+        assert!(prog.completed[2]);
+        assert_eq!(prog.current_goal_index, 2);
 
-        // Live Cheats override lowers Goal 4 -> completes Goal 4 on next evaluation.
+        // Expanding to Level 4 advances active goal to Goal 4 (12C / 6S).
+        prog.advance_to_expansion(3);
+        assert_eq!(prog.current_goal_index, 3);
+        assert!(!prog.completed[3]);
+
+        // Live Cheats override lowers Goal 4 -> completes Goal 4 and marks all goals complete.
         let mut custom = prog.goals;
         custom[3] = ProgressionGoal {
             circles_per_minute: 8.0,
@@ -2837,15 +3203,18 @@ mod tests {
     }
 
     #[test]
-    fn city_world_places_level1_dual_sources_and_expands_into_second_chain() {
+    fn city_world_places_level1_dual_sources_and_expands_across_all_four_levels() {
         for seed_name in ["harbor-7", "tokyo-99", "river-42", "delta-1", "cedar-42"] {
             let mut graph = RoadGraph::new_organic(hash_seed(seed_name), 1);
             let mut world = LogisticsWorld::new_city(&graph);
+            assert_eq!(world.world_level(), 1);
             assert_eq!(world.facilities.len(), 3);
             assert_eq!(world.routes.len(), 2);
-            assert!(world.can_expand());
+            assert!(world.has_remaining_expansion());
+            assert!(!world.can_expand(), "Expand must remain locked until Goal 1 is met");
 
             let start_kind = world.starting_commodity;
+            let second_kind = start_kind.opposite();
             let srcs = world.sources_for(start_kind);
             assert_eq!(srcs.len(), 2);
             assert_eq!(srcs[0].name, source_facility_name(start_kind, 1));
@@ -2854,12 +3223,71 @@ mod tests {
             assert_eq!(dst.name, destination_facility_name(start_kind));
             assert_eq!(world.routes_for_facility(dst.id).len(), 2);
 
-            assert!(
-                world.expand_for_region(&mut graph),
-                "Seed {seed_name} failed to expand"
-            );
-            assert_eq!(world.facilities.len(), 5);
+            // Simulate reaching Goal 1 -> unlocks Expand Map to Level 2.
+            world.progression.completed[0] = true;
+            assert!(world.can_expand());
+
+            // Expansion 1 (Level 1 -> Level 2): adds Primary Farm 3 + unlocks intersections.
+            let sum1 = world
+                .expand_for_region_with_summary(&mut graph)
+                .unwrap_or_else(|| panic!("Seed {seed_name} failed Level 1 -> 2 expansion"));
+            assert_eq!(sum1.previous_level, 1);
+            assert_eq!(sum1.new_level, 2);
+            assert!(sum1.unlocked_intersections);
+            assert_eq!(sum1.new_commodity, None);
+            assert_eq!(world.world_level(), 2);
+            assert_eq!(world.facilities.len(), 4);
             assert_eq!(world.routes.len(), 3);
+            assert_eq!(world.sources_for(start_kind).len(), 3);
+            assert_eq!(
+                world.sources_for(start_kind)[2].name,
+                source_facility_name(start_kind, 3)
+            );
+            assert_eq!(world.progression.current_goal_index, 1);
+            assert!(!world.can_expand());
+
+            // Simulate reaching Goal 2 -> unlocks Expand Map to Level 3.
+            world.progression.completed[1] = true;
+            assert!(world.can_expand());
+
+            // Expansion 2 (Level 2 -> Level 3): introduces secondary commodity chain (Farm 1 + Dest).
+            let sum2 = world
+                .expand_for_region_with_summary(&mut graph)
+                .unwrap_or_else(|| panic!("Seed {seed_name} failed Level 2 -> 3 expansion"));
+            assert_eq!(sum2.previous_level, 2);
+            assert_eq!(sum2.new_level, 3);
+            assert!(!sum2.unlocked_intersections);
+            assert_eq!(sum2.new_commodity, Some(second_kind));
+            assert_eq!(world.world_level(), 3);
+            assert_eq!(world.facilities.len(), 6);
+            assert_eq!(world.routes.len(), 4);
+            assert!(world.has_commodity(second_kind));
+            assert_eq!(world.sources_for(second_kind).len(), 1);
+            assert_eq!(world.progression.current_goal_index, 2);
+            assert!(!world.can_expand());
+
+            // Simulate reaching Goal 3 -> unlocks Expand Map to Level 4.
+            world.progression.completed[2] = true;
+            assert!(world.can_expand());
+
+            // Expansion 3 (Level 3 -> Level 4): adds secondary Farm 2.
+            let sum3 = world
+                .expand_for_region_with_summary(&mut graph)
+                .unwrap_or_else(|| panic!("Seed {seed_name} failed Level 3 -> 4 expansion"));
+            assert_eq!(sum3.previous_level, 3);
+            assert_eq!(sum3.new_level, 4);
+            assert!(!sum3.unlocked_intersections);
+            assert_eq!(sum3.new_commodity, None);
+            assert_eq!(world.world_level(), 4);
+            assert_eq!(world.facilities.len(), 7);
+            assert_eq!(world.routes.len(), 5);
+            assert_eq!(world.sources_for(second_kind).len(), 2);
+            assert_eq!(
+                world.sources_for(second_kind)[1].name,
+                source_facility_name(second_kind, 2)
+            );
+            assert_eq!(world.progression.current_goal_index, 3);
+            assert!(!world.has_remaining_expansion());
             assert!(!world.can_expand());
             assert!(!world.expand_for_region(&mut graph));
 
@@ -2873,7 +3301,7 @@ mod tests {
             assert_eq!(station.commodity, CommodityKind::Square);
             assert_eq!(station.kind, FacilityKind::Destination);
 
-            // All 5 host nodes are distinct and mutually reachable; no two pads overlap.
+            // All 7 host nodes are distinct and mutually reachable; no two pads overlap.
             let mut hosts = Vec::new();
             for (i, fi) in world.facilities.iter().enumerate() {
                 assert!(!hosts.contains(&fi.host_node));
@@ -2902,7 +3330,6 @@ mod tests {
             assert_eq!(world.facilities[station_id].total_delivered, 1);
             assert_eq!(world.square_delivery_rate.total_recorded, 1);
             assert!(world.square_delivery_rate.fast_rate > 0.0);
-            assert_eq!(world.delivery_rate.total_recorded, 0);
 
             world.credits = 500;
             assert!(world.buy_upgrade(station_id, NodeUpgradeKind::SalePayout, &mut graph));
@@ -2911,7 +3338,7 @@ mod tests {
     }
 
     #[test]
-    fn level1_starting_chain_varies_across_seeds_and_expands_cleanly_on_many_maps() {
+    fn level1_starting_chain_varies_across_seeds_and_expands_three_times_on_many_maps() {
         let mut saw_circle_start = false;
         let mut saw_square_start = false;
         let mut cross_map_count = 0usize;
@@ -2923,14 +3350,32 @@ mod tests {
         for i in 0..80u64 {
             let seed = hash_seed(&format!("level-var-{i}"));
             let mut graph = RoadGraph::new_organic(seed, 1);
-            let orig_nodes = graph.nodes.len();
             let mut world = LogisticsWorld::new_city(&graph);
             match world.starting_commodity {
-                CommodityKind::Circle => saw_circle_start = true,
-                CommodityKind::Square => saw_square_start = true,
+                CommodityKind::Circle => {
+                    saw_circle_start = true;
+                    assert!((world.progression.goals[0].circles_per_minute - 3.0).abs() < 1e-5);
+                    assert!((world.progression.goals[0].squares_per_minute - 0.0).abs() < 1e-5);
+                }
+                CommodityKind::Square => {
+                    saw_square_start = true;
+                    assert!((world.progression.goals[0].squares_per_minute - 3.0).abs() < 1e-5);
+                    assert!((world.progression.goals[0].circles_per_minute - 0.0).abs() < 1e-5);
+                    assert!((world.progression.goals[2].squares_per_minute - 9.0).abs() < 1e-5);
+                    assert!((world.progression.goals[2].circles_per_minute - 3.0).abs() < 1e-5);
+                }
             }
 
-            let mut base_route_nodes = vec![false; orig_nodes];
+            assert!(
+                world.expand_for_region(&mut graph),
+                "Map seed index {i} failed expansion 1 (L1->L2)"
+            );
+            assert_eq!(world.facilities.len(), 4);
+            assert_eq!(world.routes.len(), 3);
+            assert_eq!(world.routes[2].trucks_purchased, 0);
+
+            let pre_exp2_nodes = graph.nodes.len();
+            let mut base_route_nodes = vec![false; pre_exp2_nodes];
             for r in &world.routes {
                 if let Some(p) = shortest_path_nodes(
                     &graph,
@@ -2945,14 +3390,20 @@ mod tests {
 
             assert!(
                 world.expand_for_region(&mut graph),
-                "Map seed index {i} failed to expand"
+                "Map seed index {i} failed expansion 2 (L2->L3)"
+            );
+            assert!(
+                world.expand_for_region(&mut graph),
+                "Map seed index {i} failed expansion 3 (L3->L4)"
             );
             assert!(world.has_commodity(CommodityKind::Circle));
             assert!(world.has_commodity(CommodityKind::Square));
-            assert_eq!(world.routes.len(), 3);
-            assert_eq!(world.routes[2].trucks_purchased, 0);
+            assert_eq!(world.facilities.len(), 7);
+            assert_eq!(world.routes.len(), 5);
+            assert_eq!(world.routes[3].trucks_purchased, 0);
+            assert_eq!(world.routes[4].trucks_purchased, 0);
 
-            // Check no overlapping pads or shared host nodes across all 5 facilities.
+            // Check no overlapping pads or shared host nodes across all 7 facilities.
             for a in 0..world.facilities.len() {
                 for b in (a + 1)..world.facilities.len() {
                     let fa = &world.facilities[a];
@@ -2970,11 +3421,12 @@ mod tests {
                 }
             }
 
-            let r2 = &world.routes[2];
-            let s_host = world.facilities[r2.source_id].host_node;
-            let d_host = world.facilities[r2.dest_id].host_node;
-            let s_old = s_host < orig_nodes;
-            let d_old = d_host < orig_nodes;
+            // Verify SecondaryChain route (`routes[3]`, added at L2->L3) bridges across new & existing map.
+            let r3 = &world.routes[3];
+            let s_host = world.facilities[r3.source_id].host_node;
+            let d_host = world.facilities[r3.dest_id].host_node;
+            let s_old = s_host < pre_exp2_nodes;
+            let d_old = d_host < pre_exp2_nodes;
             if s_old ^ d_old {
                 cross_map_count += 1;
                 if s_old {
@@ -2985,26 +3437,26 @@ mod tests {
             }
 
             let path = shortest_path_nodes(&graph, s_host, d_host).expect("expanded route path");
-            let crossed = path.iter().filter(|&&n| n < orig_nodes).count();
+            let crossed = path.iter().filter(|&&n| n < pre_exp2_nodes).count();
             assert!(
                 crossed >= 2 || !(s_old ^ d_old),
                 "Expected cross-map route to traverse >=2 existing nodes on seed {i}"
             );
             if path
                 .iter()
-                .any(|&n| n < orig_nodes && base_route_nodes[n])
+                .any(|&n| n < pre_exp2_nodes && base_route_nodes[n])
             {
                 shared_traffic_count += 1;
             }
 
-            let orig_centroid = graph.nodes[..orig_nodes]
+            let orig_centroid = graph.nodes[..pre_exp2_nodes]
                 .iter()
                 .map(|n| n.position)
                 .fold(Vec2::ZERO, |acc, p| acc + p)
-                / orig_nodes as f32;
-            for &fid in &[r2.source_id, r2.dest_id] {
+                / pre_exp2_nodes as f32;
+            for &fid in &[r3.source_id, r3.dest_id] {
                 let fac = &world.facilities[fid];
-                if fac.host_node < orig_nodes {
+                if fac.host_node < pre_exp2_nodes {
                     let outward = (fac.host_position - orig_centroid).normalize_or_zero();
                     let dir = (fac.block_center - fac.host_position).normalize_or_zero();
                     if dir.dot(outward) < -0.05 {

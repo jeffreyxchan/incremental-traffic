@@ -5383,10 +5383,12 @@ mod tests {
         assert_eq!(sim.vehicles.len(), 2);
         assert_eq!(sim.truck_summary_for_commodity(start_kind).total_trucks, 2);
 
-        // Expand into the second chain; expanded route starts with 0 trucks until purchased.
+        // Expansion 1 adds a 3rd primary Source (Level 2); Expansion 2 introduces the second chain (Level 3).
         assert!(logistics.expand_for_region(&mut graph));
         assert_eq!(logistics.routes.len(), 3);
-        let exp_route = &logistics.routes[2];
+        assert!(logistics.expand_for_region(&mut graph));
+        assert_eq!(logistics.routes.len(), 4);
+        let exp_route = &logistics.routes[3];
         let exp_kind = exp_route.commodity;
         assert_ne!(exp_kind, start_kind);
         assert_eq!(
@@ -5395,7 +5397,7 @@ mod tests {
         );
 
         logistics.credits = 500;
-        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 2));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 3));
         assert_eq!(sim.vehicles.len(), 3);
         assert_eq!(sim.truck_summary_for_commodity(exp_kind).total_trucks, 1);
 

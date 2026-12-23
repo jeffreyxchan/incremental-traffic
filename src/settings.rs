@@ -4,7 +4,7 @@ use macroquad::miniquad;
 use macroquad::prelude::*;
 
 use crate::logistics::{
-    ProgressionGoal, DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED,
+    CommodityKind, ProgressionGoal, DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED,
     DEFAULT_PRODUCTION_SPEEDS, DEFAULT_PROGRESSION_GOALS, DEFAULT_STORAGE_CAPACITIES,
     MAX_GOAL_RATE, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_GOAL_RATE,
     MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
@@ -890,6 +890,24 @@ impl SettingsMenu {
         show_hud_button: bool,
         can_return_to_menu: bool,
     ) {
+        self.draw_with_world_options(
+            settings,
+            current_credits,
+            show_hud_button,
+            can_return_to_menu,
+            CommodityKind::Circle,
+        );
+    }
+
+    /// Draws the Settings modal with world-aware commodity labels on Progression Goals in Cheats.
+    pub fn draw_with_world_options(
+        &self,
+        settings: &GameSettings,
+        current_credits: u64,
+        show_hud_button: bool,
+        can_return_to_menu: bool,
+        starting_commodity: CommodityKind,
+    ) {
         let sw = screen_width();
         let sh = screen_height();
         let layout = compute_layout(sw, sh, self.cheats_scroll);
@@ -1093,6 +1111,7 @@ impl SettingsMenu {
                     settings,
                     current_credits,
                     can_return_to_menu,
+                    starting_commodity,
                     mouse,
                     title_color,
                     accent_color,
@@ -1402,6 +1421,7 @@ impl SettingsMenu {
         settings: &GameSettings,
         current_credits: u64,
         allow_run_cheats: bool,
+        starting_commodity: CommodityKind,
         mouse: Vec2,
         title_color: Color,
         accent_color: Color,
@@ -2075,8 +2095,16 @@ impl SettingsMenu {
             muted_color,
         );
 
+        let goals_subtitle = match starting_commodity {
+            CommodityKind::Circle => {
+                "Configure Circles/min (Lv 1+) & Squares/min (Lv 3+) for Goals 1-4 (0 = off)."
+            }
+            CommodityKind::Square => {
+                "Configure Squares/min (Lv 1+) & Circles/min (Lv 3+) for Goals 1-4 (0 = off)."
+            }
+        };
         draw_text(
-            "Configure Circles/min & Squares/min targets for Goals 1-4 (0 = off).",
+            goals_subtitle,
             goals_card.x + 16.0,
             goals_card.y + 41.0,
             13.5,
@@ -2124,28 +2152,53 @@ impl SettingsMenu {
             );
 
             let cy = row.row.y + row.row.h * 0.5;
-            let c_icon_x = row.circles.sub5_button.x - 27.0;
-            draw_circle(c_icon_x, cy, 4.5, amber);
-            draw_text("C", c_icon_x + 8.0, row.row.y + 21.5, 13.5, amber);
+            let primary_col = match starting_commodity {
+                CommodityKind::Circle => amber,
+                CommodityKind::Square => sky,
+            };
+            let secondary_col = match starting_commodity {
+                CommodityKind::Circle => sky,
+                CommodityKind::Square => amber,
+            };
+
+            let p_icon_x = row.circles.sub5_button.x - 27.0;
+            match starting_commodity {
+                CommodityKind::Circle => {
+                    draw_circle(p_icon_x, cy, 4.5, amber);
+                    draw_text("C", p_icon_x + 8.0, row.row.y + 21.5, 13.5, amber);
+                }
+                CommodityKind::Square => {
+                    draw_rectangle(p_icon_x - 4.5, cy - 4.5, 9.0, 9.0, violet);
+                    draw_text("S", p_icon_x + 8.0, row.row.y + 21.5, 13.5, sky);
+                }
+            }
             draw_goal_stepper(
                 row.circles,
                 goal.circles_per_minute,
                 c_modified,
                 content_mouse,
-                amber,
+                primary_col,
                 title_color,
                 muted_color,
             );
 
             let s_icon_x = row.squares.sub5_button.x - 31.0;
-            draw_rectangle(s_icon_x, cy - 4.5, 9.0, 9.0, violet);
-            draw_text("S", s_icon_x + 12.0, row.row.y + 21.5, 13.5, sky);
+            match starting_commodity {
+                CommodityKind::Circle => {
+                    draw_rectangle(s_icon_x, cy - 4.5, 9.0, 9.0, violet);
+                    draw_text("S", s_icon_x + 12.0, row.row.y + 21.5, 13.5, sky);
+                }
+                CommodityKind::Square => {
+                    draw_circle(s_icon_x + 4.5, cy, 4.5, amber);
+                    draw_text("C", s_icon_x + 12.0, row.row.y + 21.5, 13.5, amber);
+                }
+            }
             draw_goal_stepper(
                 row.squares,
                 goal.squares_per_minute,
                 s_modified,
                 content_mouse,
-                sky,
+                secondary_col,
                 title_color,
                 muted_color,
             );

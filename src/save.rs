@@ -12,8 +12,8 @@ use macroquad::math::Vec2;
 use crate::logistics::{
     BayActivity, BaySlot, CommodityKind, DeliveryRateTracker, FacilityUpgrades, GoalProgression,
     LogisticsWorld, ProgressionGoal, DEFAULT_PRODUCTION_SPEEDS, DEFAULT_PROGRESSION_GOALS,
-    MAX_FACILITY_BAYS, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED,
-    MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
+    MAX_FACILITY_BAYS, MAX_MAP_EXPANSIONS, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY,
+    MAX_TRANSFER_SPEED, MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
 use crate::road_graph::{
     hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, RoadId, SignalAxis, TrafficLightState,
@@ -27,7 +27,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 4;
+pub const SAVE_FORMAT_VERSION: u32 = 5;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
 
@@ -276,6 +276,9 @@ impl GameSave {
     /// Returns `None` if the save is incompatible or contains invalid/corrupted values.
     pub fn restore_world(&self, lanes_per_direction: usize) -> Option<RestoredWorld> {
         if self.version != SAVE_FORMAT_VERSION {
+            return None;
+        }
+        if self.expansion_count > MAX_MAP_EXPANSIONS {
             return None;
         }
         if !self.camera_target[0].is_finite()
@@ -2359,7 +2362,7 @@ mod tests {
         }
         assert!(logistics.expand_for_region(&mut graph));
         assert_eq!(logistics.expansion_count, 1);
-        assert_eq!(logistics.facilities.len(), 5);
+        assert_eq!(logistics.facilities.len(), 4);
         logistics.credits = 500;
         assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 2));
 
@@ -2386,8 +2389,9 @@ mod tests {
 
         let mut restored = loaded.restore_world(1).expect("expanded world restores");
         assert_eq!(restored.graph.nodes.len(), graph.nodes.len());
-        assert_eq!(restored.logistics.facilities.len(), 5);
+        assert_eq!(restored.logistics.facilities.len(), 4);
         assert_eq!(restored.logistics.routes.len(), 3);
+        assert_eq!(restored.logistics.world_level(), 2);
         assert_eq!(restored.sim.vehicles.len(), sim.vehicles.len());
 
         for _ in 0..240 {
@@ -2402,6 +2406,48 @@ mod tests {
             assert_eq!(a.road_id, b.road_id);
             assert_eq!(a.distance_along_road.to_bits(), b.distance_along_road.to_bits());
         }
+
+        // Advance through expansions 2 and 3 (Level 4: 7 facilities, 5 routes) and round-trip again.
+        assert!(logistics.expand_for_region(&mut graph));
+        assert!(logistics.expand_for_region(&mut graph));
+        assert_eq!(logistics.expansion_count, 3);
+        assert_eq!(logistics.world_level(), 4);
+        assert_eq!(logistics.facilities.len(), 7);
+        assert_eq!(logistics.routes.len(), 5);
+        logistics.credits = 500;
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 3));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 4));
+        for _ in 0..120 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+        }
+
+        let lv4_save = GameSave::capture(
+            seed_text,
+            99.0,
+            Vec2::new(8.0, -3.0),
+            1.6,
+            false,
+            1.0,
+            &[],
+            &graph,
+            &logistics,
+            &sim,
+        );
+        assert!(save_game_to(&store, &lv4_save));
+        let loaded4 = load_valid_save_from(&store, 1).expect("lv4 save valid");
+        let mut restored4 = loaded4.restore_world(1).expect("lv4 world restores");
+        assert_eq!(restored4.logistics.expansion_count, 3);
+        assert_eq!(restored4.logistics.facilities.len(), 7);
+        assert_eq!(restored4.logistics.routes.len(), 5);
+        assert_eq!(restored4.sim.vehicles.len(), sim.vehicles.len());
+        for _ in 0..120 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+            restored4
+                .sim
+                .update(&mut restored4.graph, &mut restored4.logistics, 1.0 / 60.0);
+        }
+        assert_eq!(restored4.sim.rng_state(), sim.rng_state());
+        assert_eq!(restored4.logistics.credits, logistics.credits);
     }
 
     #[test]

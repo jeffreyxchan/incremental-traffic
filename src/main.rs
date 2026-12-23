@@ -19,6 +19,7 @@ mod road_graph;
 mod save;
 mod settings;
 mod storage;
+mod unlock_popup;
 mod vehicle;
 
 use macroquad::prelude::*;
@@ -26,9 +27,10 @@ use macroquad::prelude::*;
 use intersection_dialog::{
     IntersectionDialog, IntersectionDialogAction, IntersectionDialogOutcome,
 };
-use intersection_menu::IntersectionMenu;
+use intersection_menu::{is_rule_unlocked, IntersectionMenu};
 use logistics::{
-    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, ProgressionGoal, BAY_TIMEOUT_SECONDS,
+    CommodityKind, ExpansionStepKind, FacilityId, FacilityKind, LevelUnlockSummary, LogisticsWorld,
+    ProgressionGoal, BAY_TIMEOUT_SECONDS,
 };
 use menu::{
     draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
@@ -44,6 +46,7 @@ use save::{
 };
 use settings::{GameSettings, SettingsFrameOutcome, SettingsMenu, HUD_BUTTON_WIDTH};
 use storage::{default_storage, Storage};
+use unlock_popup::{LevelUnlockPopup, LevelUnlockPopupOutcome};
 use vehicle::{TrafficSimulation, TruckPhase, TRUCK_MAX_LOAD};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
@@ -752,13 +755,38 @@ fn draw_hud(
             Color::new(0.24, 0.34, 0.46, 0.85),
         );
 
-        // Header + Funds readout
+        // Header + World Level badge + Funds readout
         draw_text(
             "SUPPLY CHAINS",
             log_x + 12.0,
             log_y + 24.0,
             17.0,
             title_color,
+        );
+        let lv_badge = Rect::new(log_x + 146.0, log_y + 10.0, 50.0, 17.0);
+        draw_rectangle(
+            lv_badge.x,
+            lv_badge.y,
+            lv_badge.w,
+            lv_badge.h,
+            Color::new(0.11, 0.16, 0.24, 0.94),
+        );
+        draw_rectangle_lines(
+            lv_badge.x,
+            lv_badge.y,
+            lv_badge.w,
+            lv_badge.h,
+            1.0,
+            accent_color,
+        );
+        let lv_label = format!("LV {}/4", logistics.world_level());
+        let lvd = measure_text(&lv_label, None, 12, 1.0);
+        draw_text(
+            &lv_label,
+            lv_badge.x + (lv_badge.w - lvd.width) * 0.5,
+            lv_badge.y + 12.5,
+            12.0,
+            accent_color,
         );
         let funds_str = format!("${}", logistics.credits);
         let funds_dims = measure_text(&funds_str, None, 18, 1.0);
@@ -885,44 +913,54 @@ fn draw_hud(
 
         let (goal_title, goal_detail, goal_pct, bar_col) =
             if let Some((idx, goal)) = logistics.progression.active_goal() {
-                let pct = goal.progress(c_rate, s_rate);
-                let title = format!("GOAL {}/4: {}", idx + 1, format_goal_summary(goal));
-                let detail = if goal.circles_per_minute > 0.0 && goal.squares_per_minute > 0.0 {
-                    format!(
-                        "C {:.1}/{}   S {:.1}/{}   ({:.0}%)",
-                        c_rate,
-                        format_goal_num(goal.circles_per_minute),
-                        s_rate,
-                        format_goal_num(goal.squares_per_minute),
-                        pct * 100.0
-                    )
-                } else if goal.circles_per_minute > 0.0 {
-                    format!(
-                        "Progress: {:.1} / {} circles/min  ({:.0}%)",
-                        c_rate,
-                        format_goal_num(goal.circles_per_minute),
-                        pct * 100.0
-                    )
-                } else if goal.squares_per_minute > 0.0 {
-                    format!(
-                        "Progress: {:.1} / {} squares/min  ({:.0}%)",
-                        s_rate,
-                        format_goal_num(goal.squares_per_minute),
-                        pct * 100.0
+                if logistics.current_goal_reached() && logistics.has_remaining_expansion() {
+                    (
+                        format!("GOAL {}/4 MET! Expand Map", idx + 1),
+                        format!("Press Expand Map -> World Lv {}", logistics.world_level() + 1),
+                        1.0,
+                        farm_color,
                     )
                 } else {
-                    "Goal target is 0 (advancing...)".to_owned()
-                };
-                let col = if pct >= 0.999 {
-                    farm_color
-                } else {
-                    market_color
-                };
-                (title, detail, pct, col)
+                    let pct = goal.progress(c_rate, s_rate);
+                    let title = format!("GOAL {}/4: {}", idx + 1, format_goal_summary(goal));
+                    let detail = if goal.circles_per_minute > 0.0 && goal.squares_per_minute > 0.0
+                    {
+                        format!(
+                            "C {:.1}/{}   S {:.1}/{}   ({:.0}%)",
+                            c_rate,
+                            format_goal_num(goal.circles_per_minute),
+                            s_rate,
+                            format_goal_num(goal.squares_per_minute),
+                            pct * 100.0
+                        )
+                    } else if goal.circles_per_minute > 0.0 {
+                        format!(
+                            "Progress: {:.1} / {} circles/min  ({:.0}%)",
+                            c_rate,
+                            format_goal_num(goal.circles_per_minute),
+                            pct * 100.0
+                        )
+                    } else if goal.squares_per_minute > 0.0 {
+                        format!(
+                            "Progress: {:.1} / {} squares/min  ({:.0}%)",
+                            s_rate,
+                            format_goal_num(goal.squares_per_minute),
+                            pct * 100.0
+                        )
+                    } else {
+                        "Goal target is 0 (ready!)".to_owned()
+                    };
+                    let col = if pct >= 0.999 {
+                        farm_color
+                    } else {
+                        market_color
+                    };
+                    (title, detail, pct, col)
+                }
             } else {
                 (
                     "ALL GOALS COMPLETE (4/4)".to_owned(),
-                    "Expansion milestones reached!".to_owned(),
+                    "World Level 4 mastery reached!".to_owned(),
                     1.0,
                     farm_color,
                 )
@@ -933,7 +971,7 @@ fn draw_hud(
             rate_box.x + 10.0,
             rate_box.y + 46.0,
             13.5,
-            if logistics.progression.all_completed() {
+            if logistics.progression.all_completed() || logistics.can_expand() {
                 farm_color
             } else {
                 accent_color
@@ -1183,52 +1221,106 @@ fn draw_hud(
     } else {
         Vec2::from(mouse_position())
     };
-    if let Some(next_kind) = logistics.next_expansion_commodity() {
-        let hovered = expand_btn.contains(mouse);
-        let accent = match next_kind {
+    if let Some(step) = logistics.next_expansion_step() {
+        let unlocked = logistics.can_expand();
+        let next_lvl = logistics.world_level() + 1;
+        let step_kind = match step {
+            ExpansionStepKind::PrimaryThirdSource(k)
+            | ExpansionStepKind::SecondaryChain(k)
+            | ExpansionStepKind::SecondarySecondSource(k) => k,
+        };
+        let accent = match step_kind {
             CommodityKind::Circle => farm_color,
             CommodityKind::Square => square_farm_color,
         };
-        let subtitle = match next_kind {
-            CommodityKind::Circle => "+ Circle Farm & Circle Market",
-            CommodityKind::Square => "+ Square Farm & Train Station",
-        };
-        draw_rectangle(
-            expand_btn.x,
-            expand_btn.y,
-            expand_btn.w,
-            expand_btn.h,
-            if hovered {
-                Color::new(0.11, 0.19, 0.28, 0.96)
-            } else {
-                Color::new(0.06, 0.10, 0.15, 0.92)
-            },
-        );
-        draw_rectangle_lines(
-            expand_btn.x,
-            expand_btn.y,
-            expand_btn.w,
-            expand_btn.h,
-            if hovered { 1.8 } else { 1.3 },
-            accent,
-        );
-        let title_str = "EXPAND MAP";
-        let td = measure_text(title_str, None, 15, 1.0);
-        draw_text(
-            title_str,
-            expand_btn.x + (expand_btn.w - td.width) * 0.5,
-            expand_btn.y + 17.0,
-            15.0,
-            title_color,
-        );
-        let sd = measure_text(subtitle, None, 13, 1.0);
-        draw_text(
-            subtitle,
-            expand_btn.x + (expand_btn.w - sd.width) * 0.5,
-            expand_btn.y + 34.0,
-            13.0,
-            accent,
-        );
+        if unlocked {
+            let hovered = expand_btn.contains(mouse);
+            let title_str = format!("EXPAND MAP -> LV {next_lvl}");
+            let subtitle = match step {
+                ExpansionStepKind::PrimaryThirdSource(k) => {
+                    format!("+ {} Farm 3 & Rules", k.label())
+                }
+                ExpansionStepKind::SecondaryChain(CommodityKind::Circle) => {
+                    "+ Circle Farm & Market".to_owned()
+                }
+                ExpansionStepKind::SecondaryChain(CommodityKind::Square) => {
+                    "+ Square Farm & Station".to_owned()
+                }
+                ExpansionStepKind::SecondarySecondSource(k) => {
+                    format!("+ {} Farm 2 & Region", k.label())
+                }
+            };
+            draw_rectangle(
+                expand_btn.x,
+                expand_btn.y,
+                expand_btn.w,
+                expand_btn.h,
+                if hovered {
+                    Color::new(0.11, 0.22, 0.20, 0.96)
+                } else {
+                    Color::new(0.06, 0.13, 0.14, 0.94)
+                },
+            );
+            draw_rectangle_lines(
+                expand_btn.x,
+                expand_btn.y,
+                expand_btn.w,
+                expand_btn.h,
+                if hovered { 2.0 } else { 1.5 },
+                accent,
+            );
+            let td = measure_text(&title_str, None, 15, 1.0);
+            draw_text(
+                &title_str,
+                expand_btn.x + (expand_btn.w - td.width) * 0.5,
+                expand_btn.y + 17.0,
+                15.0,
+                title_color,
+            );
+            let sd = measure_text(&subtitle, None, 12, 1.0);
+            draw_text(
+                &subtitle,
+                expand_btn.x + (expand_btn.w - sd.width) * 0.5,
+                expand_btn.y + 34.0,
+                12.5,
+                accent,
+            );
+        } else {
+            let goal_num = (logistics.progression.current_goal_index + 1).min(4);
+            let title_str = format!("EXPAND LOCKED (LV {})", logistics.world_level());
+            let sub_str = format!("Meet Goal {goal_num}/4 -> Lv {next_lvl}");
+            draw_rectangle(
+                expand_btn.x,
+                expand_btn.y,
+                expand_btn.w,
+                expand_btn.h,
+                Color::new(0.05, 0.07, 0.10, 0.84),
+            );
+            draw_rectangle_lines(
+                expand_btn.x,
+                expand_btn.y,
+                expand_btn.w,
+                expand_btn.h,
+                1.0,
+                Color::new(0.24, 0.34, 0.46, 0.65),
+            );
+            let td = measure_text(&title_str, None, 14, 1.0);
+            draw_text(
+                &title_str,
+                expand_btn.x + (expand_btn.w - td.width) * 0.5,
+                expand_btn.y + 17.0,
+                14.0,
+                muted_color,
+            );
+            let sd = measure_text(&sub_str, None, 12, 1.0);
+            draw_text(
+                &sub_str,
+                expand_btn.x + (expand_btn.w - sd.width) * 0.5,
+                expand_btn.y + 33.5,
+                12.0,
+                Color::new(0.78, 0.66, 0.36, 0.90),
+            );
+        }
     } else {
         draw_rectangle(
             expand_btn.x,
@@ -1245,7 +1337,7 @@ fn draw_hud(
             1.0,
             Color::new(0.24, 0.34, 0.46, 0.55),
         );
-        let title_str = "MAP EXPANDED";
+        let title_str = "MAP EXPANDED (LV 4/4)";
         let sub_str = "All regions unlocked";
         let td = measure_text(title_str, None, 14, 1.0);
         draw_text(
@@ -1308,23 +1400,21 @@ fn handle_goal_completions(
 ) {
     let events = logistics.drain_goal_completions();
     for ev in events {
-        // Hook point for future map-expansion / feature-unlock triggers per goal tier (`ev.goal_index`).
         let msg = if logistics.progression.all_completed() {
             format!(
                 "GOAL {}/4 COMPLETE! All progression goals reached!",
                 ev.goal_number
             )
-        } else if let Some((next_idx, next_goal)) = logistics.progression.active_goal() {
+        } else if logistics.has_remaining_expansion() {
             format!(
-                "GOAL {} COMPLETE! Next (Goal {}): {}",
+                "GOAL {}/4 REACHED! Press Expand Map for World Level {}!",
                 ev.goal_number,
-                next_idx + 1,
-                format_goal_summary(next_goal)
+                logistics.world_level() + 1
             )
         } else {
-            format!("GOAL {} COMPLETE!", ev.goal_number)
+            format!("GOAL {}/4 COMPLETE!", ev.goal_number)
         };
-        *goal_banner = Some((msg, 5.0));
+        *goal_banner = Some((msg, 6.0));
     }
 }
 
@@ -1381,11 +1471,9 @@ fn perform_region_expansion(
     graph: &mut RoadGraph,
     logistics: &mut LogisticsWorld,
     paused_farm_rates: &mut Vec<(FacilityId, f32)>,
-) -> bool {
+) -> Option<LevelUnlockSummary> {
     let before_count = logistics.facilities.len();
-    if !logistics.expand_for_region(graph) {
-        return false;
-    }
+    let summary = logistics.expand_for_region_with_summary(graph)?;
     if !paused_farm_rates.is_empty() {
         for idx in before_count..logistics.facilities.len() {
             if logistics.facilities[idx].kind == FacilityKind::Source {
@@ -1394,7 +1482,7 @@ fn perform_region_expansion(
             }
         }
     }
-    true
+    Some(summary)
 }
 
 fn apply_settings_to_logistics(
@@ -1555,6 +1643,7 @@ async fn main() {
     let mut intersection_menu = IntersectionMenu::new();
     let mut path_editor = PathEditor::default();
     let mut intersection_dialog = IntersectionDialog::new();
+    let mut level_popup = LevelUnlockPopup::new();
     let mut accumulator = 0.0f32;
     let mut preview_accum = 0.0f32;
     let mut autosave_timer = 0.0f32;
@@ -1608,6 +1697,7 @@ async fn main() {
                             intersection_menu.dismiss();
                             path_editor.cancel();
                             intersection_dialog.dismiss();
+                            level_popup.dismiss();
                             escape_menu.dismiss();
                             settings_menu.dismiss();
                             accumulator = 0.0;
@@ -1717,6 +1807,7 @@ async fn main() {
                         intersection_menu.dismiss();
                         path_editor = PathEditor::default();
                         intersection_dialog.dismiss();
+                        level_popup.dismiss();
                         escape_menu.dismiss();
                         settings_menu.dismiss();
                         accumulator = 0.0;
@@ -1813,6 +1904,7 @@ async fn main() {
                         .is_some_and(|r| r.contains(mouse_screen));
                 let dialog_rect = if !settings_menu.is_open
                     && !escape_menu.is_open
+                    && !level_popup.is_open()
                     && !node_menu.is_open()
                     && !path_editor.is_active()
                 {
@@ -1841,6 +1933,7 @@ async fn main() {
                 // Coordinate Settings modal, Escape Menu (1: Main Menu, 2: Settings), Node Menu,
                 // Path Editor, left-side Intersection tool palette, and upgraded-intersection dialog.
                 let prev_settings = settings;
+                let mut level_popup_outcome = LevelUnlockPopupOutcome::default();
                 let mut node_outcome = NodeMenuOutcome::default();
                 let mut path_editor_outcome = PathEditorOutcome::default();
                 let mut escape_outcome = EscapeMenuOutcome::default();
@@ -1848,6 +1941,8 @@ async fn main() {
                 let mut intersection_outcome =
                     intersection_menu::IntersectionMenuOutcome::default();
                 let mut dialog_outcome = IntersectionDialogOutcome::default();
+
+                intersection_menu.sanitize_selection_for_level(logistics.world_level());
 
                 if settings_menu.is_open {
                     intersection_menu.clear_transient_state();
@@ -1870,6 +1965,14 @@ async fn main() {
                         }
                         EscapeMenuAction::None | EscapeMenuAction::Closed => {}
                     }
+                } else if level_popup.is_open() {
+                    intersection_menu.clear_transient_state();
+                    intersection_dialog.dismiss();
+                    level_popup_outcome = level_popup.update();
+                    settings_outcome = SettingsFrameOutcome {
+                        cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
+                        ..Default::default()
+                    };
                 } else if node_menu.is_open() {
                     intersection_menu.clear_transient_state();
                     intersection_dialog.dismiss();
@@ -1927,7 +2030,8 @@ async fn main() {
                     }
                 } else {
                     let _ = path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
-                    intersection_outcome = intersection_menu.update(false);
+                    intersection_outcome =
+                        intersection_menu.update(false, logistics.world_level());
                     if intersection_menu.selected_tool.is_some() {
                         intersection_dialog.dismiss();
                     }
@@ -2029,6 +2133,7 @@ async fn main() {
                     intersection_menu.dismiss();
                     path_editor = PathEditor::default();
                     intersection_dialog.dismiss();
+                    level_popup.dismiss();
                     escape_menu.dismiss();
                     settings_menu.dismiss();
                     camera_rig.cancel_drag();
@@ -2059,6 +2164,7 @@ async fn main() {
 
                 let ui_consumes_world = settings_outcome.consumes_world_input
                     || escape_outcome.consumes_world_input
+                    || level_popup_outcome.consumes_world_input
                     || node_outcome.consumes_world_input;
 
                 if !ui_consumes_world
@@ -2066,18 +2172,23 @@ async fn main() {
                     && !dialog_outcome.consumes_mouse
                     && !settings_menu.is_open
                     && !escape_menu.is_open
+                    && !level_popup.is_open()
                     && !node_menu.is_open()
                     && !path_editor.is_active()
                     && is_mouse_button_pressed(MouseButton::Left)
                     && expand_btn_rect.contains(mouse_screen)
                     && logistics.can_expand()
                 {
-                    if perform_region_expansion(&mut graph, &mut logistics, &mut paused_farm_rates) {
+                    if let Some(unlock_summary) =
+                        perform_region_expansion(&mut graph, &mut logistics, &mut paused_farm_rates)
+                    {
                         intersection_dialog.dismiss();
                         intersection_menu.pending_yield_node = None;
-                        renderer.invalidate_static_cache();
+                        intersection_menu.clear_transient_state();
                         camera_rig.reset(&graph, &logistics);
+                        renderer.invalidate_static_cache();
                         autosave_timer = 0.0;
+                        goal_banner = None;
                         let summary = save_current_game(
                             &store,
                             &active_seed,
@@ -2090,6 +2201,7 @@ async fn main() {
                             &sim,
                         );
                         front_page.set_save_summary(Some(summary));
+                        level_popup.open(unlock_summary);
                     }
                 }
 
@@ -2245,79 +2357,89 @@ async fn main() {
 
                     if let Some(click_pos) = cam_outcome.left_click_world {
                         if let Some(tool) = intersection_menu.selected_tool {
-                            if tool == TrafficRuleKind::Yield {
-                                if let Some(pending_id) = intersection_menu.pending_yield_node {
-                                    let click_arm = graph
-                                        .nodes
-                                        .get(pending_id)
-                                        .filter(|n| click_pos.distance(n.position) > n.radius * 0.55)
-                                        .and_then(|_| {
-                                            graph.pick_yield_arm_for_node(pending_id, click_pos)
-                                        });
-                                    if let Some(arm) = click_arm {
-                                        apply_yield_rule_and_clear_claims(
-                                            &mut graph,
-                                            &mut sim,
-                                            pending_id,
-                                            arm,
-                                        );
-                                        intersection_menu.pending_yield_node = None;
-                                    } else if let Some(WorldTarget::Intersection(other_id)) =
-                                        pick_world_target(&graph, &logistics, click_pos)
-                                    {
-                                        if graph.is_three_way_intersection(other_id)
-                                            && other_id != pending_id
+                            if is_rule_unlocked(tool, logistics.world_level()) {
+                                if tool == TrafficRuleKind::Yield {
+                                    if let Some(pending_id) = intersection_menu.pending_yield_node {
+                                        let click_arm = graph
+                                            .nodes
+                                            .get(pending_id)
+                                            .filter(|n| {
+                                                click_pos.distance(n.position) > n.radius * 0.55
+                                            })
+                                            .and_then(|_| {
+                                                graph.pick_yield_arm_for_node(pending_id, click_pos)
+                                            });
+                                        if let Some(arm) = click_arm {
+                                            apply_yield_rule_and_clear_claims(
+                                                &mut graph,
+                                                &mut sim,
+                                                pending_id,
+                                                arm,
+                                            );
+                                            intersection_menu.pending_yield_node = None;
+                                        } else if let Some(WorldTarget::Intersection(other_id)) =
+                                            pick_world_target(&graph, &logistics, click_pos)
                                         {
-                                            intersection_menu.pending_yield_node = Some(other_id);
+                                            if graph.is_three_way_intersection(other_id)
+                                                && other_id != pending_id
+                                            {
+                                                intersection_menu.pending_yield_node =
+                                                    Some(other_id);
+                                            } else {
+                                                intersection_menu.pending_yield_node = None;
+                                            }
                                         } else {
                                             intersection_menu.pending_yield_node = None;
                                         }
                                     } else {
-                                        intersection_menu.pending_yield_node = None;
+                                        let picked =
+                                            pick_world_target(&graph, &logistics, click_pos);
+                                        let direct_arm = match picked {
+                                            Some(WorldTarget::Intersection(nid)) => graph
+                                                .nodes
+                                                .get(nid)
+                                                .filter(|n| {
+                                                    click_pos.distance(n.position)
+                                                        > n.radius * 0.65
+                                                })
+                                                .and_then(|_| {
+                                                    graph.pick_yield_arm_for_node(nid, click_pos)
+                                                })
+                                                .map(|arm| (nid, arm)),
+                                            _ => graph.pick_three_way_yield_approach(click_pos),
+                                        };
+                                        if let Some((nid, arm)) = direct_arm {
+                                            apply_yield_rule_and_clear_claims(
+                                                &mut graph,
+                                                &mut sim,
+                                                nid,
+                                                arm,
+                                            );
+                                        } else if let Some(WorldTarget::Intersection(nid)) = picked
+                                        {
+                                            if graph.is_three_way_intersection(nid) {
+                                                intersection_menu.pending_yield_node = Some(nid);
+                                            }
+                                        } else if let Some(WorldTarget::Facility(fid)) = picked {
+                                            intersection_dialog.dismiss();
+                                            camera_rig.cancel_drag();
+                                            node_menu.open(fid);
+                                        }
                                     }
                                 } else {
-                                    let picked = pick_world_target(&graph, &logistics, click_pos);
-                                    let direct_arm = match picked {
-                                        Some(WorldTarget::Intersection(nid)) => graph
-                                            .nodes
-                                            .get(nid)
-                                            .filter(|n| {
-                                                click_pos.distance(n.position) > n.radius * 0.65
-                                            })
-                                            .and_then(|_| graph.pick_yield_arm_for_node(nid, click_pos))
-                                            .map(|arm| (nid, arm)),
-                                        _ => graph.pick_three_way_yield_approach(click_pos),
-                                    };
-                                    if let Some((nid, arm)) = direct_arm {
-                                        apply_yield_rule_and_clear_claims(
-                                            &mut graph,
-                                            &mut sim,
-                                            nid,
-                                            arm,
-                                        );
-                                    } else if let Some(WorldTarget::Intersection(nid)) = picked {
-                                        if graph.is_three_way_intersection(nid) {
-                                            intersection_menu.pending_yield_node = Some(nid);
+                                    match pick_world_target(&graph, &logistics, click_pos) {
+                                        Some(WorldTarget::Intersection(node_id)) => {
+                                            apply_intersection_rule_and_clear_claims(
+                                                &mut graph, &mut sim, node_id, tool,
+                                            );
                                         }
-                                    } else if let Some(WorldTarget::Facility(fid)) = picked {
-                                        intersection_dialog.dismiss();
-                                        camera_rig.cancel_drag();
-                                        node_menu.open(fid);
+                                        Some(WorldTarget::Facility(fid)) => {
+                                            intersection_dialog.dismiss();
+                                            camera_rig.cancel_drag();
+                                            node_menu.open(fid);
+                                        }
+                                        None => {}
                                     }
-                                }
-                            } else {
-                                match pick_world_target(&graph, &logistics, click_pos) {
-                                    Some(WorldTarget::Intersection(node_id)) => {
-                                        apply_intersection_rule_and_clear_claims(
-                                            &mut graph, &mut sim, node_id, tool,
-                                        );
-                                    }
-                                    Some(WorldTarget::Facility(fid)) => {
-                                        intersection_dialog.dismiss();
-                                        camera_rig.cancel_drag();
-                                        node_menu.open(fid);
-                                    }
-                                    None => {}
                                 }
                             }
                         } else {
@@ -2348,12 +2470,16 @@ async fn main() {
                 prev_has_hover_hint =
                     hovered_facility.is_some() || hud_hovered_node.is_some();
 
-                let effective_paused =
-                    user_paused || settings_outcome.is_open || escape_outcome.is_open;
+                let effective_paused = user_paused
+                    || settings_outcome.is_open
+                    || escape_outcome.is_open
+                    || level_popup.is_open();
                 let camera = camera_rig.to_camera2d();
                 let highlighted_facility = node_menu.open_facility.or(hovered_facility);
-                let any_modal_open =
-                    settings_menu.is_open || escape_menu.is_open || node_menu.is_open();
+                let any_modal_open = settings_menu.is_open
+                    || escape_menu.is_open
+                    || node_menu.is_open()
+                    || level_popup.is_open();
 
                 // Deterministic fixed-timestep traffic & logistics simulation update
                 if !effective_paused {
@@ -2418,7 +2544,7 @@ async fn main() {
                 }
 
                 // Screen-space facility badges, HUD telemetry, left intersection menu, path editor,
-                // node popup, Escape menu, & settings modal.
+                // node popup, level unlock popup, Escape menu, & settings modal.
                 set_default_camera();
                 draw_world_labels(&camera, &logistics);
                 draw_hud(
@@ -2435,7 +2561,10 @@ async fn main() {
                     any_modal_open,
                 );
                 draw_goal_completion_banner(&goal_banner);
-                intersection_menu.draw(any_modal_open || path_editor.is_active());
+                intersection_menu.draw(
+                    any_modal_open || path_editor.is_active(),
+                    logistics.world_level(),
+                );
                 intersection_dialog.draw(&camera, &graph, any_modal_open || path_editor.is_active());
                 intersection_menu.draw_cursor_badge(
                     hud_hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
@@ -2450,11 +2579,24 @@ async fn main() {
                 );
                 node_menu.draw(&graph, &logistics, &sim);
                 path_editor.draw_ui(&graph, &logistics);
+                level_popup.draw();
                 if settings_menu.is_open {
                     escape_menu.draw();
-                    settings_menu.draw_with_options(&settings, logistics.credits, true, true);
+                    settings_menu.draw_with_world_options(
+                        &settings,
+                        logistics.credits,
+                        true,
+                        true,
+                        logistics.starting_commodity,
+                    );
                 } else {
-                    settings_menu.draw_with_options(&settings, logistics.credits, true, true);
+                    settings_menu.draw_with_world_options(
+                        &settings,
+                        logistics.credits,
+                        true,
+                        true,
+                        logistics.starting_commodity,
+                    );
                     escape_menu.draw();
                 }
             }
@@ -2533,14 +2675,28 @@ mod tests {
         let mut l2_exp = l2.clone();
         assert!(l1_exp.expand_for_region(&mut g1_exp));
         assert!(l2_exp.expand_for_region(&mut g2_exp));
-        assert_eq!(l1_exp.facilities.len(), 5);
+        assert_eq!(l1_exp.facilities.len(), 4);
         assert_eq!(
             l1_exp.facilities[3].host_node,
             l2_exp.facilities[3].host_node
         );
+        assert!(l1_exp.expand_for_region(&mut g1_exp));
+        assert!(l2_exp.expand_for_region(&mut g2_exp));
+        assert_eq!(l1_exp.facilities.len(), 6);
         assert_eq!(
             l1_exp.facilities[4].host_node,
             l2_exp.facilities[4].host_node
+        );
+        assert_eq!(
+            l1_exp.facilities[5].host_node,
+            l2_exp.facilities[5].host_node
+        );
+        assert!(l1_exp.expand_for_region(&mut g1_exp));
+        assert!(l2_exp.expand_for_region(&mut g2_exp));
+        assert_eq!(l1_exp.facilities.len(), 7);
+        assert_eq!(
+            l1_exp.facilities[6].host_node,
+            l2_exp.facilities[6].host_node
         );
         assert_eq!(l1.world_bounds(), l2.world_bounds());
         assert_eq!(s1.vehicles.len(), 2);
@@ -2561,10 +2717,11 @@ mod tests {
         let top_left = top_left_hud_rect(true);
         let (mut graph, mut logistics, _) = generate_world(DEFAULT_SEED);
 
-        for expanded in [false, true] {
-            if expanded {
+        for level in 1..=4_u32 {
+            if level > 1 {
                 assert!(logistics.expand_for_region(&mut graph));
             }
+            assert_eq!(logistics.world_level(), level);
             let top_right_desktop =
                 top_right_hud_rect_for_width(1280.0, top_left, &logistics).unwrap();
             assert!(!rects_overlap(top_left, top_right_desktop));
@@ -2816,7 +2973,8 @@ mod tests {
             &mut graph,
             &mut logistics,
             &mut paused
-        ));
+        )
+        .is_some());
         assert_eq!(paused.len(), 3);
         let expanded_src_id = paused[2].0;
         assert_eq!(logistics.facilities[expanded_src_id].production_rate, 0.0);
@@ -2918,7 +3076,19 @@ mod tests {
             sim.truck_summary()
         );
         assert!(logistics.progression.completed[0]);
-        assert!(logistics.progression.current_goal_index >= 1);
+        assert_eq!(
+            logistics.progression.current_goal_index, 0,
+            "Goal 1 must not auto-advance until Expand Map is pressed"
+        );
+        assert!(logistics.can_expand());
+        assert_eq!(logistics.world_level(), 1);
+        assert!(
+            goal_banner
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("Expand Map") && m.contains("Level 2")),
+            "expected Expand Map prompt in banner, got {:?}",
+            goal_banner
+        );
 
         save_current_game(
             &store,
@@ -2941,6 +3111,7 @@ mod tests {
             restored.logistics.progression.current_goal_index,
             logistics.progression.current_goal_index
         );
+        assert!(restored.logistics.can_expand());
         for i in 0..4 {
             assert!(
                 (restored.logistics.progression.goals[i].circles_per_minute
@@ -2956,11 +3127,96 @@ mod tests {
             );
         }
 
-        // Verify draining after handle_goal_completions is empty and reset clears progress.
+        // Expanding the map unlocks Level 2, advances current_goal_index to 1, and feeds LevelUnlockPopup.
+        let summary = perform_region_expansion(&mut graph, &mut logistics, &mut paused)
+            .expect("Level 1->2 expansion succeeds");
+        assert_eq!(summary.previous_level, 1);
+        assert_eq!(summary.new_level, 2);
+        assert!(summary.unlocked_intersections);
+        assert_eq!(summary.new_commodity, None);
+        assert_eq!(logistics.world_level(), 2);
+        assert_eq!(logistics.progression.current_goal_index, 1);
+        assert!(!logistics.can_expand());
+
+        let mut popup = LevelUnlockPopup::new();
+        popup.open(summary);
+        assert!(popup.is_open());
+        popup.dismiss();
+        assert!(!popup.is_open());
+
+        // Verify draining after handle_goal_completions is empty and reset clears progress for current level.
         assert!(logistics.drain_goal_completions().is_empty());
         logistics.reset_goal_progress();
-        assert_eq!(logistics.progression.completed, [false; 4]);
+        assert!(!logistics.progression.completed[1]);
+        assert_eq!(logistics.progression.current_goal_index, 1);
+    }
+
+    #[test]
+    fn world_progression_gates_four_levels_and_unlocks_intersections_on_expand() {
+        let (mut graph, mut logistics, _) = generate_world(DEFAULT_SEED);
+        let mut paused = Vec::new();
+        let mut settings = GameSettings::default();
+        settings.set_goal_circles(0, 0.0);
+        settings.set_goal_circles(1, 0.0);
+        settings.set_goal_circles(2, 0.0);
+        settings.set_goal_squares(2, 0.0);
+        settings.set_goal_circles(3, 0.0);
+        settings.set_goal_squares(3, 0.0);
+        apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
+
+        // Level 1: only Yield is unlocked, starting map nodes default to StopSign.
+        assert_eq!(logistics.world_level(), 1);
+        assert!(graph
+            .nodes
+            .iter()
+            .all(|n| n.rule.kind() == TrafficRuleKind::StopSign));
+        assert!(is_rule_unlocked(TrafficRuleKind::Yield, logistics.world_level()));
+        assert!(!is_rule_unlocked(TrafficRuleKind::StopSign, logistics.world_level()));
+        assert!(!is_rule_unlocked(TrafficRuleKind::TrafficLight, logistics.world_level()));
+        assert!(!is_rule_unlocked(TrafficRuleKind::Roundabout, logistics.world_level()));
+
+        let mut menu = IntersectionMenu::new();
+        assert!(!menu.select_or_toggle_for_level(TrafficRuleKind::Roundabout, logistics.world_level()));
+        assert!(menu.select_or_toggle_for_level(TrafficRuleKind::Yield, logistics.world_level()));
+
+        // Goal 1 (0/min cheat) becomes ready immediately, unlocks Expand Map, and waits on player.
+        assert!(!logistics.progression.completed[0]);
+        logistics.progression.evaluate(0.0, 0.0);
+        assert!(logistics.progression.completed[0]);
         assert_eq!(logistics.progression.current_goal_index, 0);
+        assert!(logistics.can_expand());
+
+        // Level 1 -> Level 2 unlocks intersections & adds 3rd primary source.
+        let s2 = perform_region_expansion(&mut graph, &mut logistics, &mut paused).unwrap();
+        assert_eq!(s2.new_level, 2);
+        assert!(s2.unlocked_intersections);
+        assert_eq!(s2.new_commodity, None);
+        assert_eq!(logistics.world_level(), 2);
+        assert!(TrafficRuleKind::ALL
+            .iter()
+            .all(|&k| is_rule_unlocked(k, logistics.world_level())));
+
+        // Goal 2 -> Level 3 unlocks secondary commodity.
+        logistics.progression.evaluate(0.0, 0.0);
+        assert!(logistics.can_expand());
+        let s3 = perform_region_expansion(&mut graph, &mut logistics, &mut paused).unwrap();
+        assert_eq!(s3.new_level, 3);
+        assert!(!s3.unlocked_intersections);
+        assert_eq!(s3.new_commodity, Some(logistics.starting_commodity.opposite()));
+
+        // Goal 3 -> Level 4 adds secondary second source.
+        logistics.progression.evaluate(0.0, 0.0);
+        assert!(logistics.can_expand());
+        let s4 = perform_region_expansion(&mut graph, &mut logistics, &mut paused).unwrap();
+        assert_eq!(s4.new_level, 4);
+        assert!(!s4.unlocked_intersections);
+        assert_eq!(s4.new_commodity, None);
+        assert!(!logistics.has_remaining_expansion());
+
+        // Goal 4 completes all tiers.
+        logistics.progression.evaluate(0.0, 0.0);
+        assert!(logistics.progression.all_completed());
+        assert!(!logistics.can_expand());
     }
 
     #[test]

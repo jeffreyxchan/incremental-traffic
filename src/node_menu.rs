@@ -594,11 +594,12 @@ impl NodeMenu {
             );
 
             let compact_card = card_rect.h < 110.0;
+            let tight_card = card_rect.h < 94.0;
             draw_text(
                 &route.name,
                 card_rect.x + 12.0,
-                card_rect.y + if compact_card { 17.0 } else { 20.0 },
-                if compact_card { 15.0 } else { 16.0 },
+                card_rect.y + if tight_card { 15.5 } else if compact_card { 17.0 } else { 20.0 },
+                if tight_card { 14.5 } else if compact_card { 15.0 } else { 16.0 },
                 title_color,
             );
             let route_col = match route.commodity {
@@ -615,8 +616,8 @@ impl NodeMenu {
                         BAY_TIMEOUT_SECONDS
                     ),
                     card_rect.x + 12.0,
-                    card_rect.y + 34.0,
-                    12.5,
+                    card_rect.y + if tight_card { 31.5 } else { 34.0 },
+                    if tight_card { 12.0 } else { 12.5 },
                     route_col,
                 );
             } else {
@@ -666,11 +667,11 @@ impl NodeMenu {
             draw_centered_text(
                 &format!("+ Add Truck (${})", cost),
                 *add_btn,
-                if compact_card { 14.0 } else { 15.0 },
+                if tight_card { 13.5 } else if compact_card { 14.0 } else { 15.0 },
                 btn_fg,
             );
 
-            let div_y = card_rect.y + if compact_card { 41.0 } else { 63.0 };
+            let div_y = card_rect.y + if tight_card { 38.5 } else if compact_card { 41.0 } else { 63.0 };
             draw_line(
                 card_rect.x + 10.0,
                 div_y,
@@ -698,8 +699,8 @@ impl NodeMenu {
                 draw_text(
                     &leg_text,
                     leg.row_rect.x + 12.0,
-                    leg.row_rect.y + 17.5,
-                    13.0,
+                    leg.row_rect.y + if tight_card { 14.5 } else { 17.5 },
+                    if tight_card { 12.5 } else { 13.0 },
                     leg_color,
                 );
 
@@ -843,7 +844,12 @@ fn compute_layout(
 
     let full_gaps = (10.0, 22.0, 8.0, 5.0, 20.0, 8.0, 14.0);
     let full_desired = calc_desired(46.0, 30.0, 44.0, 7.0, 126.0, 44.0, full_gaps);
+    let compact_gaps = (8.0, 18.0, 6.0, 3.0, 16.0, 6.0, 10.0);
+    let compact_desired = calc_desired(40.0, 26.0, 36.0, 5.0, 98.0, 40.0, compact_gaps);
+    let tight_gaps = (6.0, 16.0, 5.0, 3.0, 14.0, 5.0, 8.0);
+
     let compact = full_desired > max_h;
+    let tight = compact_desired > max_h;
 
     let (
         header_h,
@@ -853,16 +859,10 @@ fn compute_layout(
         route_h,
         footer_h,
         (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad),
-    ) = if compact {
-        (
-            40.0,
-            26.0,
-            36.0,
-            5.0,
-            98.0,
-            40.0,
-            (8.0, 18.0, 6.0, 3.0, 16.0, 6.0, 10.0),
-        )
+    ) = if tight {
+        (38.0, 24.0, 33.0, 4.0, 87.0, 36.0, tight_gaps)
+    } else if compact {
+        (40.0, 26.0, 36.0, 5.0, 98.0, 40.0, compact_gaps)
     } else {
         (46.0, 30.0, 44.0, 7.0, 126.0, 44.0, full_gaps)
     };
@@ -899,7 +899,13 @@ fn compute_layout(
     let upgrades_title_y = stats_bar.y + stats_bar.h + up_title;
     let mut y = upgrades_title_y + up_list;
     let buy_w = 96.0;
-    let btn_pad = if compact { 5.0 } else { 7.0 };
+    let btn_pad = if tight {
+        4.0
+    } else if compact {
+        5.0
+    } else {
+        7.0
+    };
     let mut upgrade_rows = Vec::with_capacity(offers.len());
     for offer in offers {
         let row_rect = Rect::new(popup.x + 16.0, y, popup.w - 32.0, row_h);
@@ -925,9 +931,22 @@ fn compute_layout(
         let card_rect = Rect::new(popup.x + 16.0, ry, popup.w - 32.0, route_h);
         let add_truck_button = Rect::new(
             card_rect.x + card_rect.w - add_w - 10.0,
-            card_rect.y + if compact { 7.0 } else { 14.0 },
+            card_rect.y
+                + if tight {
+                    6.0
+                } else if compact {
+                    7.0
+                } else {
+                    14.0
+                },
             add_w,
-            if compact { 28.0 } else { 34.0 },
+            if tight {
+                27.0
+            } else if compact {
+                28.0
+            } else {
+                34.0
+            },
         );
 
         let is_source = logistics
@@ -941,10 +960,12 @@ fn compute_layout(
         };
 
         let make_leg = |idx: usize, direction: RouteDirection| {
-            let (leg_start, leg_step, leg_h, btn_h) = if compact {
-                (44.0, 26.0, 24.0, 20.0)
+            let (leg_start, leg_step, leg_h, btn_h, btn_y_off) = if tight {
+                (43.0, 21.0, 20.0, 18.0, 1.0)
+            } else if compact {
+                (44.0, 26.0, 24.0, 20.0, 2.0)
             } else {
-                (66.0, 28.0, 26.0, 22.0)
+                (66.0, 28.0, 26.0, 22.0, 2.0)
             };
             let row_y = card_rect.y + leg_start + idx as f32 * leg_step;
             let row_rect = Rect::new(card_rect.x, row_y, card_rect.w, leg_h);
@@ -953,8 +974,8 @@ fn compute_layout(
             RouteLegRowLayout {
                 direction,
                 row_rect,
-                edit_button: Rect::new(edit_x, row_y + 2.0, edit_w, btn_h),
-                reset_button: Rect::new(reset_x, row_y + 2.0, reset_w, btn_h),
+                edit_button: Rect::new(edit_x, row_y + btn_y_off, edit_w, btn_h),
+                reset_button: Rect::new(reset_x, row_y + btn_y_off, reset_w, btn_h),
             }
         };
 
@@ -1008,57 +1029,69 @@ mod tests {
         let mut graph = RoadGraph::new_organic(crate::road_graph::hash_seed("tokyo-99"), 1);
         let mut logistics = LogisticsWorld::new_city(&graph);
         assert_eq!(logistics.facilities.len(), 3);
-        assert!(logistics.expand_for_region(&mut graph));
-        assert_eq!(logistics.facilities.len(), 5);
 
-        for (sw, sh) in [(1280.0_f32, 800.0_f32), (800.0_f32, 600.0_f32)] {
-            for fid in 0..logistics.facilities.len() {
-                let offers = logistics.upgrade_offers(fid);
-                let route_ids: Vec<RouteId> = logistics
-                    .routes_for_facility(fid)
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                assert!(!offers.is_empty());
-                if fid == logistics.dest_id {
-                    assert_eq!(
-                        route_ids.len(),
-                        2,
-                        "Level 1 destination should list both incoming routes"
-                    );
-                } else {
-                    assert_eq!(route_ids.len(), 1);
-                }
+        for (step, expected_facs, expected_dest_routes) in
+            [(0_u32, 3_usize, 2_usize), (1, 4, 3), (2, 6, 3), (3, 7, 3)]
+        {
+            if step > 0 {
+                assert!(logistics.expand_for_region(&mut graph));
+            }
+            assert_eq!(logistics.facilities.len(), expected_facs);
 
-                let layout = compute_layout(sw, sh, &offers, &route_ids, &logistics, fid);
-                assert!(layout.popup.x >= 0.0 && layout.popup.y >= 0.0);
-                for (_, row, btn) in &layout.upgrade_rows {
-                    assert!(layout.popup.contains(Vec2::new(row.x + 1.0, row.y + 1.0)));
-                    assert!(row.contains(Vec2::new(btn.x + 1.0, btn.y + 1.0)));
-                }
-                for row in &layout.route_rows {
-                    assert!(row.card_rect.y + row.card_rect.h <= layout.footer.y + 1.0);
-                    assert!(row
-                        .card_rect
-                        .contains(Vec2::new(row.add_truck_button.x + 1.0, row.add_truck_button.y + 1.0)));
-                    let expected_first_dir = if logistics.facilities[fid].kind == FacilityKind::Source {
-                        RouteDirection::ToDestination
-                    } else {
-                        RouteDirection::ToSource
-                    };
-                    assert_eq!(row.legs[0].direction, expected_first_dir);
-                    for leg in &row.legs {
-                        assert!(row.card_rect.contains(Vec2::new(
-                            leg.edit_button.x + 1.0,
-                            leg.edit_button.y + 1.0
-                        )));
-                        assert!(row.card_rect.contains(Vec2::new(
-                            leg.reset_button.x + 1.0,
-                            leg.reset_button.y + 1.0
-                        )));
-                        assert!(leg.reset_button.right() < leg.edit_button.x);
+            for (sw, sh) in [(1280.0_f32, 800.0_f32), (800.0_f32, 600.0_f32)] {
+                for fid in 0..logistics.facilities.len() {
+                    let offers = logistics.upgrade_offers(fid);
+                    let route_ids: Vec<RouteId> = logistics
+                        .routes_for_facility(fid)
+                        .into_iter()
+                        .map(|r| r.id)
+                        .collect();
+                    assert!(!offers.is_empty());
+                    if fid == logistics.dest_id {
+                        assert_eq!(
+                            route_ids.len(),
+                            expected_dest_routes,
+                            "Primary destination route count mismatch at expansion {step}"
+                        );
                     }
-                    assert!(row.add_truck_button.bottom() < row.legs[0].row_rect.y);
+
+                    let layout = compute_layout(sw, sh, &offers, &route_ids, &logistics, fid);
+                    assert!(layout.popup.x >= 0.0 && layout.popup.y >= 0.0);
+                    for (_, row, btn) in &layout.upgrade_rows {
+                        assert!(layout.popup.contains(Vec2::new(row.x + 1.0, row.y + 1.0)));
+                        assert!(row.contains(Vec2::new(btn.x + 1.0, btn.y + 1.0)));
+                    }
+                    for row in &layout.route_rows {
+                        assert!(
+                            row.card_rect.y + row.card_rect.h <= layout.footer.y + 1.0,
+                            "route card overflowed footer for fac {fid} (exp {step}) at {sw}x{sh}: {} vs {}",
+                            row.card_rect.y + row.card_rect.h,
+                            layout.footer.y
+                        );
+                        assert!(row.card_rect.contains(Vec2::new(
+                            row.add_truck_button.x + 1.0,
+                            row.add_truck_button.y + 1.0
+                        )));
+                        let expected_first_dir =
+                            if logistics.facilities[fid].kind == FacilityKind::Source {
+                                RouteDirection::ToDestination
+                            } else {
+                                RouteDirection::ToSource
+                            };
+                        assert_eq!(row.legs[0].direction, expected_first_dir);
+                        for leg in &row.legs {
+                            assert!(row.card_rect.contains(Vec2::new(
+                                leg.edit_button.x + 1.0,
+                                leg.edit_button.y + 1.0
+                            )));
+                            assert!(row.card_rect.contains(Vec2::new(
+                                leg.reset_button.x + 1.0,
+                                leg.reset_button.y + 1.0
+                            )));
+                            assert!(leg.reset_button.right() < leg.edit_button.x);
+                        }
+                        assert!(row.add_truck_button.bottom() < row.legs[0].row_rect.y);
+                    }
                 }
             }
         }
