@@ -596,7 +596,7 @@ impl InstancedWorldRenderer {
         }
 
         for node in &graph.nodes {
-            if graph.is_procedural {
+            if graph.is_procedural || matches!(node.rule, TrafficRule::Roundabout { .. }) {
                 self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
                     node.position,
                     node.radius * 2.0 + 3.4,
@@ -651,6 +651,12 @@ impl InstancedWorldRenderer {
                     node.position,
                     node.radius * 2.0 + 0.8,
                     asphalt_color,
+                ));
+            } else if matches!(node.rule, TrafficRule::Roundabout { .. }) {
+                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                    node.position,
+                    node.radius * 2.0 + 0.6,
+                    junction_asphalt_color,
                 ));
             } else {
                 let box_size = node.radius * 2.0 + 0.6;
@@ -745,20 +751,51 @@ impl InstancedWorldRenderer {
 
         // 2d. Static intersection rule hardware (signal housings, stop markers, roundabout islands).
         for node in &graph.nodes {
-            if graph.is_procedural {
-                match node.rule {
-                    TrafficRule::Roundabout { inner_radius } => {
-                        self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                            node.position,
-                            inner_radius * 2.0 + 1.6,
-                            [0.54, 0.60, 0.68, 1.0],
-                        ));
-                        self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                            node.position,
-                            inner_radius * 2.0,
-                            [0.19, 0.42, 0.34, 1.0],
+            if let TrafficRule::Roundabout { inner_radius } = node.rule {
+                let max_lanes = node
+                    .incoming_roads
+                    .iter()
+                    .chain(node.outgoing_roads.iter())
+                    .map(|&rid| graph.edges[rid].lanes.len())
+                    .max()
+                    .unwrap_or(1);
+                if max_lanes > 1 {
+                    let mid_r = 0.5 * ((inner_radius + 0.8 + 1.1) + (node.radius - 1.1));
+                    let dash_count = 16usize;
+                    for i in 0..dash_count {
+                        let theta = (i as f32 / dash_count as f32) * std::f32::consts::TAU;
+                        let radial = Vec2::new(theta.cos(), theta.sin());
+                        let tangent = Vec2::new(theta.sin(), -theta.cos());
+                        self.road_layer.cpu_staging.push(QuadInstance::rect(
+                            node.position + radial * mid_r,
+                            Vec2::new(1.8, 0.22),
+                            tangent,
+                            lane_dash_color,
                         ));
                     }
+                }
+
+                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                    node.position,
+                    inner_radius * 2.0 + 1.6,
+                    [0.54, 0.60, 0.68, 1.0],
+                ));
+                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                    node.position,
+                    inner_radius * 2.0,
+                    [0.19, 0.42, 0.34, 1.0],
+                ));
+                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                    node.position,
+                    inner_radius * 1.15,
+                    [0.23, 0.49, 0.39, 1.0],
+                ));
+                continue;
+            }
+
+            if graph.is_procedural {
+                match node.rule {
+                    TrafficRule::Roundabout { .. } => unreachable!(),
                     TrafficRule::TrafficLight(_) => {
                         for &road_id in &node.incoming_roads {
                             let p = approach_marker_pos(graph, node, road_id);
@@ -800,6 +837,7 @@ impl InstancedWorldRenderer {
             } else {
                 let corner_offset = node.radius + 1.4;
                 match node.rule {
+                    TrafficRule::Roundabout { .. } => unreachable!(),
                     TrafficRule::TrafficLight(_) => {
                         for &(sx, sy) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                             let p = node.position + Vec2::new(sx * corner_offset, sy * corner_offset);
@@ -824,18 +862,6 @@ impl InstancedWorldRenderer {
                                 [0.95, 0.96, 0.98, 0.95],
                             ));
                         }
-                    }
-                    TrafficRule::Roundabout { inner_radius } => {
-                        self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                            node.position,
-                            inner_radius * 2.0 + 1.6,
-                            [0.54, 0.60, 0.68, 1.0],
-                        ));
-                        self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                            node.position,
-                            inner_radius * 2.0,
-                            [0.19, 0.42, 0.34, 1.0],
-                        ));
                     }
                     TrafficRule::Yield => {
                         for &(sx, sy) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

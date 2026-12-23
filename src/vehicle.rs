@@ -12,7 +12,8 @@ use crate::logistics::{
 };
 pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
-    sample_hermite_turn, ApproachClearance, LaneIndex, NodeId, RoadGraph, RoadId,
+    roundabout_turn_length, sample_hermite_turn, sample_roundabout_turn, ApproachClearance,
+    LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutTurnParams, TrafficRule,
 };
 
 /// Parameters governing the Intelligent Driver Model (IDM) car-following behavior.
@@ -590,9 +591,49 @@ impl TrafficSimulation {
             let next_route = self.vehicles[idx].next_route;
 
             let edge = &graph.edges[road_id];
+            let start_node_id = edge.start_node;
+            let start_node_radius = graph.nodes[start_node_id].radius;
             let end_node_radius = graph.nodes[end_node_id].radius;
             let lane_speed_limit = edge.lanes[lane_index].speed_limit;
-            let desired_speed = target_speed.min(lane_speed_limit);
+            let base_desired_speed = target_speed.min(lane_speed_limit);
+            let mut desired_speed = base_desired_speed;
+
+            const ROUNDABOUT_SPEED_2D: f32 = 10.5;
+            const ROUNDABOUT_APPROACH_DECEL_DIST: f32 = 20.0;
+
+            if dist < start_node_radius {
+                if let Some((prev_road, prev_lane)) = self.vehicles[idx].prev_route {
+                    if let Some(params) = Self::roundabout_params_for_transition(
+                        graph, prev_road, prev_lane, road_id, lane_index,
+                    ) {
+                        let path_len = roundabout_turn_length(params);
+                        let span_1d = 2.0 * start_node_radius;
+                        let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
+                            .clamp(3.2, base_desired_speed);
+                        desired_speed = desired_speed.min(v_1d);
+                    }
+                }
+            }
+
+            let entry_d = (edge.length() - end_node_radius).max(0.0);
+            if dist > entry_d - ROUNDABOUT_APPROACH_DECEL_DIST {
+                if let Some((next_road, next_lane)) = next_route {
+                    if let Some(params) = Self::roundabout_params_for_transition(
+                        graph, road_id, lane_index, next_road, next_lane,
+                    ) {
+                        let path_len = roundabout_turn_length(params);
+                        let span_1d = 2.0 * end_node_radius;
+                        let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
+                            .clamp(3.2, base_desired_speed);
+                        let blend = ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST))
+                            / ROUNDABOUT_APPROACH_DECEL_DIST)
+                            .clamp(0.0, 1.0);
+                        let ramped = base_desired_speed + (v_1d - base_desired_speed) * blend;
+                        desired_speed = desired_speed.min(ramped);
+                    }
+                }
+            }
+
             let stop_line_d = edge.stop_line_distance(end_node_radius);
             let front_bumper = dist + length * 0.5;
             let dist_to_stop = stop_line_d - front_bumper;
@@ -1089,8 +1130,39 @@ impl TrafficSimulation {
         }
     }
 
+    fn roundabout_params_for_transition(
+        graph: &RoadGraph,
+        in_road_id: RoadId,
+        in_lane: LaneIndex,
+        out_road_id: RoadId,
+        out_lane: LaneIndex,
+    ) -> Option<RoundaboutTurnParams> {
+        let in_edge = &graph.edges[in_road_id];
+        let out_edge = &graph.edges[out_road_id];
+        let junction = &graph.nodes[in_edge.end_node];
+        let TrafficRule::Roundabout { inner_radius } = junction.rule else {
+            return None;
+        };
+        let r = junction.radius;
+        let p_start = in_edge.sample_lane((in_edge.length() - r).max(0.0), in_lane);
+        let p_end = out_edge.sample_lane(r.min(out_edge.length()), out_lane);
+        Some(RoundaboutTurnParams {
+            center: junction.position,
+            outer_radius: r,
+            inner_radius,
+            start_pos: p_start.position,
+            start_dir: p_start.tangent,
+            start_lane_index: in_lane,
+            start_lane_count: in_edge.lanes.len(),
+            end_pos: p_end.position,
+            end_dir: p_end.tangent,
+            end_lane_index: out_lane,
+            end_lane_count: out_edge.lanes.len(),
+        })
+    }
+
     /// Computes a vehicle's 2D world position and unit heading from either its docked bay stall
-    /// or its 1D spline position (with C1-continuous intersection turn blending).
+    /// or its 1D spline position (with C1-continuous intersection and roundabout turn blending).
     pub fn vehicle_pose(
         &self,
         graph: &RoadGraph,
@@ -1120,17 +1192,27 @@ impl TrafficSimulation {
 
         if d > edge_len - end_r {
             if let Some((next_road_id, next_lane)) = vehicle.next_route {
-                let next_edge = &graph.edges[next_road_id];
-                let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
-                let p_end = next_edge.sample_lane(end_r.min(next_edge.length()), next_lane);
                 let u = (0.5 * (d - (edge_len - end_r)) / end_r.max(0.1)).clamp(0.0, 0.5);
-                let sample = sample_hermite_turn(
-                    p_start.position,
-                    p_start.tangent,
-                    p_end.position,
-                    p_end.tangent,
-                    u,
-                );
+                let sample = if let Some(params) = Self::roundabout_params_for_transition(
+                    graph,
+                    vehicle.road_id,
+                    vehicle.lane_index,
+                    next_road_id,
+                    next_lane,
+                ) {
+                    sample_roundabout_turn(params, u)
+                } else {
+                    let next_edge = &graph.edges[next_road_id];
+                    let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
+                    let p_end = next_edge.sample_lane(end_r.min(next_edge.length()), next_lane);
+                    sample_hermite_turn(
+                        p_start.position,
+                        p_start.tangent,
+                        p_end.position,
+                        p_end.tangent,
+                        u,
+                    )
+                };
                 return VehiclePose {
                     position: sample.position,
                     heading: sample.tangent,
@@ -1140,18 +1222,28 @@ impl TrafficSimulation {
 
         if d < start_r {
             if let Some((prev_road_id, prev_lane)) = vehicle.prev_route {
-                let prev_edge = &graph.edges[prev_road_id];
-                let p_start =
-                    prev_edge.sample_lane((prev_edge.length() - start_r).max(0.0), prev_lane);
-                let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
                 let u = (0.5 + 0.5 * (d / start_r.max(0.1))).clamp(0.5, 1.0);
-                let sample = sample_hermite_turn(
-                    p_start.position,
-                    p_start.tangent,
-                    p_end.position,
-                    p_end.tangent,
-                    u,
-                );
+                let sample = if let Some(params) = Self::roundabout_params_for_transition(
+                    graph,
+                    prev_road_id,
+                    prev_lane,
+                    vehicle.road_id,
+                    vehicle.lane_index,
+                ) {
+                    sample_roundabout_turn(params, u)
+                } else {
+                    let prev_edge = &graph.edges[prev_road_id];
+                    let p_start =
+                        prev_edge.sample_lane((prev_edge.length() - start_r).max(0.0), prev_lane);
+                    let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
+                    sample_hermite_turn(
+                        p_start.position,
+                        p_start.tangent,
+                        p_end.position,
+                        p_end.tangent,
+                        u,
+                    )
+                };
                 return VehiclePose {
                     position: sample.position,
                     heading: sample.tangent,
@@ -2120,6 +2212,191 @@ mod tests {
             );
             let pose = sim_a.vehicle_pose(&graph_a, &logistics_a, va);
             assert!(pose.position.x.is_finite() && pose.position.y.is_finite());
+        }
+    }
+
+    #[test]
+    fn vehicle_animation_circles_around_roundabout_without_crossing_center_island() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        // Convert interior node #5 from StopSign -> TrafficLight -> Roundabout
+        graph.cycle_intersection_rule(5);
+        let rule = graph.cycle_intersection_rule(5).unwrap();
+        let inner_r = match rule {
+            TrafficRule::Roundabout { inner_radius } => inner_radius,
+            other => panic!("Expected Roundabout on node 5, got {other:?}"),
+        };
+        let node5_pos = graph.nodes[5].position;
+        let node5_r = graph.nodes[5].radius;
+        assert!(node5_r > graph.nodes[0].radius + 2.0);
+
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+
+        let in_road = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 4 && e.end_node == 5)
+            .unwrap()
+            .id;
+        let left_road = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 5 && e.end_node == 6)
+            .unwrap()
+            .id;
+        let straight_road = graph
+            .edges
+            .iter()
+            .find(|e| e.start_node == 5 && e.end_node == 9)
+            .unwrap()
+            .id;
+
+        for (label, out_road) in [("LeftTurn", left_road), ("Straight", straight_road)] {
+            graph.nodes[5].occupancy = crate::road_graph::IntersectionOccupancy::default();
+            let mut sim = TrafficSimulation::new(99);
+            let mut veh = make_test_vehicle(0, in_road, 45.0, 14.0, VehicleRole::Ambient);
+            veh.next_route = Some((out_road, 0));
+            sim.vehicles.push(veh);
+
+            let dt = 1.0 / 60.0;
+            let mut prev_pose = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[0]);
+            let mut min_dist_to_center = f32::INFINITY;
+            let mut entered_roundabout = false;
+            let mut exited_roundabout = false;
+            let mut max_frame_step = 0.0f32;
+            let mut max_heading_step_deg = 0.0f32;
+
+            for _ in 0..360 {
+                sim.update(&mut graph, &mut logistics, dt);
+                let v = &sim.vehicles[0];
+                let pose = sim.vehicle_pose(&graph, &logistics, v);
+                let dist_c = pose.position.distance(node5_pos);
+
+                if dist_c <= node5_r + 0.5 {
+                    entered_roundabout = true;
+                    min_dist_to_center = min_dist_to_center.min(dist_c);
+                    assert!(
+                        dist_c > inner_r + 0.8 + 0.5,
+                        "{label}: car clipped roundabout center island! dist={dist_c}, island_curb={}",
+                        inner_r + 0.8
+                    );
+                } else if entered_roundabout
+                    && v.road_id == out_road
+                    && v.distance_along_road > node5_r + 2.0
+                {
+                    exited_roundabout = true;
+                }
+
+                let step = pose.position.distance(prev_pose.position);
+                max_frame_step = max_frame_step.max(step);
+                let dot = prev_pose.heading.dot(pose.heading).clamp(-1.0, 1.0);
+                let angle_deg = dot.acos().to_degrees();
+                max_heading_step_deg = max_heading_step_deg.max(angle_deg);
+
+                prev_pose = pose;
+                if exited_roundabout {
+                    break;
+                }
+            }
+
+            assert!(entered_roundabout, "{label}: vehicle never entered roundabout");
+            assert!(exited_roundabout, "{label}: vehicle never exited roundabout");
+            assert!(
+                min_dist_to_center > inner_r + 1.3 && min_dist_to_center < node5_r,
+                "{label}: unexpected radial track min={min_dist_to_center}, outer={node5_r}"
+            );
+            assert!(
+                max_frame_step < 0.35,
+                "{label}: position jump detected: {max_frame_step} m/frame"
+            );
+            assert!(
+                max_heading_step_deg < 4.5,
+                "{label}: heading snap detected: {max_heading_step_deg} deg/frame"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_fleet_and_trucks_navigate_multiple_roundabouts_without_deadlock() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        // Cycle StopSign -> TrafficLight -> Roundabout on all 4 interior nodes.
+        for node_id in [5usize, 6, 9, 10] {
+            graph.cycle_intersection_rule(node_id);
+            graph.cycle_intersection_rule(node_id);
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(0x5452_4146_4649_4331);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 8, 40);
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..(45 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            for v in &sim.vehicles {
+                if v.is_on_road() {
+                    let pose = sim.vehicle_pose(&graph, &logistics, v);
+                    for node_id in [5usize, 6, 9, 10] {
+                        let node = &graph.nodes[node_id];
+                        let TrafficRule::Roundabout { inner_radius } = node.rule else {
+                            unreachable!();
+                        };
+                        let dist_c = pose.position.distance(node.position);
+                        assert!(
+                            dist_c > inner_radius + 0.8 + 0.3,
+                            "Vehicle {} penetrated roundabout #{node_id} center island: dist={dist_c}",
+                            v.id
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            logistics.destination().total_delivered > 0,
+            "Expected deliveries through roundabout network"
+        );
+    }
+
+    #[test]
+    fn organic_map_vehicles_clear_roundabout_islands_across_all_roundabout_nodes() {
+        let seed = crate::road_graph::hash_seed("riverbend-12");
+        let mut graph = RoadGraph::new_organic(seed, 1);
+        // Ensure at least one roundabout exists and verify no vehicle cuts across any roundabout island.
+        if !graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n.rule, TrafficRule::Roundabout { .. }))
+        {
+            while !matches!(graph.nodes[0].rule, TrafficRule::Roundabout { .. }) {
+                graph.cycle_intersection_rule(0);
+            }
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(seed ^ 0x1234_5678);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 4, 24);
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..(45 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            for v in &sim.vehicles {
+                if v.is_on_road() {
+                    let pose = sim.vehicle_pose(&graph, &logistics, v);
+                    for node in &graph.nodes {
+                        if let TrafficRule::Roundabout { inner_radius } = node.rule {
+                            assert!(
+                                node.radius > node.base_radius + 2.0,
+                                "Organic roundabout node {} not enlarged",
+                                node.id
+                            );
+                            let dist_c = pose.position.distance(node.position);
+                            assert!(
+                                dist_c > inner_radius + 0.8 + 0.3,
+                                "Vehicle {} clipped organic roundabout #{} island: dist={dist_c}",
+                                v.id,
+                                node.id
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

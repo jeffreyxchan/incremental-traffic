@@ -233,12 +233,25 @@ pub struct IntersectionOccupancy {
     pub hold_timer: f32,
 }
 
+/// Computes the enlarged outer junction radius when an intersection becomes a roundabout.
+#[inline]
+pub fn roundabout_outer_radius(base_radius: f32) -> f32 {
+    base_radius + 3.6
+}
+
+/// Computes the landscaped center island radius for a roundabout of outer radius `outer_radius`.
+#[inline]
+pub fn roundabout_inner_radius(outer_radius: f32) -> f32 {
+    (outer_radius * 0.36).clamp(2.8, 5.2)
+}
+
 /// A graph vertex connecting incoming and outgoing [`RoadEdge`]s.
 #[derive(Clone, Debug)]
 pub struct IntersectionNode {
     pub id: NodeId,
     pub position: Vec2,
     pub radius: f32,
+    pub base_radius: f32,
     pub rule: TrafficRule,
     /// Unit vector defining the node's local "East-West" signal axis for angled/organic intersections.
     pub signal_basis: Vec2,
@@ -249,16 +262,49 @@ pub struct IntersectionNode {
 
 impl IntersectionNode {
     pub fn new(id: NodeId, position: Vec2, radius: f32, rule: TrafficRule) -> Self {
-        Self {
+        let mut node = Self {
             id,
             position,
             radius,
+            base_radius: radius,
             rule,
             signal_basis: Vec2::X,
             occupancy: IntersectionOccupancy::default(),
             incoming_roads: Vec::new(),
             outgoing_roads: Vec::new(),
+        };
+        node.sync_radius_for_rule();
+        node
+    }
+
+    /// Synchronizes `radius` (and roundabout `inner_radius`) from `base_radius` and `rule`.
+    pub fn sync_radius_for_rule(&mut self) {
+        match self.rule {
+            TrafficRule::Roundabout {
+                ref mut inner_radius,
+            } => {
+                self.radius = roundabout_outer_radius(self.base_radius);
+                *inner_radius = roundabout_inner_radius(self.radius);
+            }
+            _ => {
+                self.radius = self.base_radius;
+            }
         }
+    }
+
+    /// Sets a new traffic rule, updates node sizing, and clears occupancy locks.
+    pub fn set_rule(&mut self, rule: TrafficRule) {
+        self.rule = rule;
+        self.sync_radius_for_rule();
+        self.occupancy = IntersectionOccupancy::default();
+    }
+
+    /// Expands `base_radius` if newly attached roads require a wider junction footprint.
+    pub fn ensure_min_base_radius(&mut self, required_base_radius: f32) {
+        if required_base_radius > self.base_radius {
+            self.base_radius = required_base_radius;
+        }
+        self.sync_radius_for_rule();
     }
 
     /// Maps a world-space `approach_dir` onto this intersection's local [`SignalAxis`].
@@ -283,8 +329,12 @@ impl IntersectionNode {
 
         if self.occupancy.occupants > 0 || self.occupancy.active_vehicle.is_some() {
             self.occupancy.hold_timer += dt;
-            // Safety valve: release stale reservations after 4 seconds.
-            if self.occupancy.hold_timer > 4.0 {
+            let fail_safe_timeout = match self.rule {
+                TrafficRule::Roundabout { .. } => 10.0,
+                _ => 4.0,
+            };
+            // Safety valve: release stale reservations if a vehicle takes abnormally long.
+            if self.occupancy.hold_timer > fail_safe_timeout {
                 self.occupancy = IntersectionOccupancy::default();
             }
         }
@@ -525,6 +575,222 @@ pub fn sample_hermite_turn(
         tangent,
         right,
     }
+}
+
+/// Geometry and lane parameters describing a traversal through a roundabout intersection.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundaboutTurnParams {
+    pub center: Vec2,
+    pub outer_radius: f32,
+    pub inner_radius: f32,
+    pub start_pos: Vec2,
+    pub start_dir: Vec2,
+    pub start_lane_index: LaneIndex,
+    pub start_lane_count: usize,
+    pub end_pos: Vec2,
+    pub end_dir: Vec2,
+    pub end_lane_index: LaneIndex,
+    pub end_lane_count: usize,
+}
+
+const ROUNDABOUT_ARC_SAMPLES: usize = 16;
+
+struct RoundaboutCurve {
+    center: Vec2,
+    r_start: f32,
+    r_end: f32,
+    theta_enter: f32,
+    arc_sweep: f32,
+    arc_table: [f32; ROUNDABOUT_ARC_SAMPLES + 1],
+    arc_len: f32,
+    entry_spline: Spline1D,
+    exit_spline: Spline1D,
+}
+
+impl RoundaboutCurve {
+    fn new(params: RoundaboutTurnParams) -> Self {
+        let start_dir = params.start_dir.normalize_or_zero();
+        let end_dir = params.end_dir.normalize_or_zero();
+        let start_dir = if start_dir.length_squared() > 1e-6 {
+            start_dir
+        } else {
+            Vec2::X
+        };
+        let end_dir = if end_dir.length_squared() > 1e-6 {
+            end_dir
+        } else {
+            Vec2::X
+        };
+
+        let island_curb_r = params.inner_radius + 0.8;
+        let min_r = (island_curb_r + 1.1).min((params.outer_radius - 0.5).max(1.0));
+        let max_r = (params.outer_radius - 1.1).max(min_r);
+
+        let lane_ring_radius = |lane_idx: LaneIndex, lane_count: usize| -> f32 {
+            let count = lane_count.max(1);
+            let idx = lane_idx.min(count - 1);
+            let frac = (idx as f32 + 0.5) / count as f32;
+            min_r + (max_r - min_r) * frac
+        };
+
+        let r_start = lane_ring_radius(params.start_lane_index, params.start_lane_count);
+        let r_end = lane_ring_radius(params.end_lane_index, params.end_lane_count);
+
+        let v_in = params.start_pos - params.center;
+        let v_out = params.end_pos - params.center;
+        let theta_in_pt = v_in.y.atan2(v_in.x);
+        let theta_out_pt = v_out.y.atan2(v_out.x);
+
+        // In screen coordinates (+X right, +Y down), right-hand traffic circulates
+        // counter-clockwise around the center island, which decreases polar angle `theta`.
+        let mut pt_sweep = (theta_in_pt - theta_out_pt).rem_euclid(std::f32::consts::TAU);
+        if pt_sweep < 0.05 {
+            pt_sweep += std::f32::consts::TAU;
+        }
+
+        let delta = 0.42f32.min(pt_sweep * 0.44);
+        let theta_enter = theta_in_pt - delta;
+        let arc_sweep = (pt_sweep - 2.0 * delta).max(0.0);
+        let theta_exit = theta_enter - arc_sweep;
+
+        let p_enter =
+            params.center + Vec2::new(theta_enter.cos(), theta_enter.sin()) * r_start;
+        let t_enter = Vec2::new(theta_enter.sin(), -theta_enter.cos());
+
+        let p_exit = params.center + Vec2::new(theta_exit.cos(), theta_exit.sin()) * r_end;
+        let t_exit = Vec2::new(theta_exit.sin(), -theta_exit.cos());
+
+        let chord_in = params.start_pos.distance(p_enter);
+        let h_in = (chord_in * 0.36).clamp(0.4, 8.0);
+        let entry_spline = Spline1D::cubic(
+            params.start_pos,
+            params.start_pos + start_dir * h_in,
+            p_enter - t_enter * h_in,
+            p_enter,
+        );
+
+        let chord_out = p_exit.distance(params.end_pos);
+        let h_out = (chord_out * 0.36).clamp(0.4, 8.0);
+        let exit_spline = Spline1D::cubic(
+            p_exit,
+            p_exit + t_exit * h_out,
+            params.end_pos - end_dir * h_out,
+            params.end_pos,
+        );
+
+        let mut arc_table = [0.0f32; ROUNDABOUT_ARC_SAMPLES + 1];
+        let arc_len = if arc_sweep <= 1e-4 {
+            0.0
+        } else if (r_start - r_end).abs() < 1e-3 {
+            let len = 0.5 * (r_start + r_end) * arc_sweep;
+            for (i, slot) in arc_table.iter_mut().enumerate() {
+                *slot = len * (i as f32 / ROUNDABOUT_ARC_SAMPLES as f32);
+            }
+            len
+        } else {
+            let mut prev = p_enter;
+            let mut accum = 0.0f32;
+            for (i, slot) in arc_table.iter_mut().enumerate().skip(1) {
+                let tau = i as f32 / ROUNDABOUT_ARC_SAMPLES as f32;
+                let r = eval_smooth_radius(r_start, r_end, tau);
+                let theta = theta_enter - tau * arc_sweep;
+                let pt = params.center + Vec2::new(theta.cos(), theta.sin()) * r;
+                accum += pt.distance(prev);
+                *slot = accum;
+                prev = pt;
+            }
+            accum
+        };
+
+        Self {
+            center: params.center,
+            r_start,
+            r_end,
+            theta_enter,
+            arc_sweep,
+            arc_table,
+            arc_len,
+            entry_spline,
+            exit_spline,
+        }
+    }
+
+    #[inline]
+    fn total_length(&self) -> f32 {
+        (self.entry_spline.length() + self.arc_len + self.exit_spline.length()).max(0.001)
+    }
+
+    fn sample_arc_at_distance(&self, s_arc: f32) -> SplineSample {
+        let tau = if (self.r_start - self.r_end).abs() < 1e-3 || self.arc_len <= 1e-5 {
+            (s_arc / self.arc_len.max(1e-6)).clamp(0.0, 1.0)
+        } else {
+            let d = s_arc.clamp(0.0, self.arc_len);
+            let mut lo = 0usize;
+            let mut hi = ROUNDABOUT_ARC_SAMPLES;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if self.arc_table[mid] <= d {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let seg_start = self.arc_table[lo];
+            let seg_end = self.arc_table[hi];
+            let frac = ((d - seg_start) / (seg_end - seg_start).max(1e-6)).clamp(0.0, 1.0);
+            (lo as f32 + frac) / ROUNDABOUT_ARC_SAMPLES as f32
+        };
+
+        let r = eval_smooth_radius(self.r_start, self.r_end, tau);
+        let dr_dtau = (self.r_end - self.r_start) * (6.0 * tau * (1.0 - tau));
+        let theta = self.theta_enter - tau * self.arc_sweep;
+        let radial = Vec2::new(theta.cos(), theta.sin());
+        let ccw_tangent = Vec2::new(theta.sin(), -theta.cos());
+        let deriv = radial * dr_dtau + ccw_tangent * (r * self.arc_sweep);
+        let tangent = if deriv.length_squared() > 1e-6 {
+            deriv.normalize()
+        } else {
+            ccw_tangent
+        };
+        let right = Vec2::new(-tangent.y, tangent.x);
+        SplineSample {
+            position: self.center + radial * r,
+            tangent,
+            right,
+        }
+    }
+
+    fn sample(&self, u: f32) -> SplineSample {
+        let total = self.total_length();
+        let s = u.clamp(0.0, 1.0) * total;
+        let entry_len = self.entry_spline.length();
+
+        if s <= entry_len {
+            self.entry_spline.sample_at_distance(s)
+        } else if s <= entry_len + self.arc_len && self.arc_len > 1e-5 {
+            self.sample_arc_at_distance(s - entry_len)
+        } else {
+            let exit_s = (s - entry_len - self.arc_len).clamp(0.0, self.exit_spline.length());
+            self.exit_spline.sample_at_distance(exit_s)
+        }
+    }
+}
+
+#[inline]
+fn eval_smooth_radius(r0: f32, r1: f32, tau: f32) -> f32 {
+    let t = tau.clamp(0.0, 1.0);
+    r0 + (r1 - r0) * (t * t * (3.0 - 2.0 * t))
+}
+
+/// Returns the total 2D arc length (meters) of a roundabout traversal curve.
+pub fn roundabout_turn_length(params: RoundaboutTurnParams) -> f32 {
+    RoundaboutCurve::new(params).total_length()
+}
+
+/// Evaluates a smooth C1-continuous, arc-length parameterized roundabout traversal
+/// at normalized parameter `u ∈ [0, 1]`, circling counter-clockwise around the center island.
+pub fn sample_roundabout_turn(params: RoundaboutTurnParams, u: f32) -> SplineSample {
+    RoundaboutCurve::new(params).sample(u)
 }
 
 #[inline]
@@ -1404,8 +1670,8 @@ impl RoadGraph {
             .collect();
 
         let required_radius = lane_count as f32 * lane_width + 2.4;
-        self.nodes[start_node].radius = self.nodes[start_node].radius.max(required_radius);
-        self.nodes[end_node].radius = self.nodes[end_node].radius.max(required_radius);
+        self.nodes[start_node].ensure_min_base_radius(required_radius);
+        self.nodes[end_node].ensure_min_base_radius(required_radius);
 
         let edge = RoadEdge {
             id,
@@ -1440,14 +1706,8 @@ impl RoadGraph {
     /// Cycles the traffic rule on `node_id` and resets its occupancy lock cleanly.
     pub fn cycle_intersection_rule(&mut self, node_id: NodeId) -> Option<TrafficRule> {
         let node = self.nodes.get_mut(node_id)?;
-        node.rule = node.rule.cycle_next();
-        if let TrafficRule::Roundabout {
-            ref mut inner_radius,
-        } = node.rule
-        {
-            *inner_radius = (node.radius * 0.45).clamp(2.0, 5.0);
-        }
-        node.occupancy = IntersectionOccupancy::default();
+        let next_rule = node.rule.cycle_next();
+        node.set_rule(next_rule);
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         Some(node.rule)
     }
@@ -1784,6 +2044,143 @@ mod tests {
                 "Expected curvy roads on seed {i}, got {curvy_count}/{}",
                 g.edges.len()
             );
+        }
+    }
+
+    #[test]
+    fn roundabout_node_enlarges_when_active_and_restores_base_radius_on_exit() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let node_id = 5;
+        let base_r = graph.nodes[node_id].radius;
+        assert!((base_r - (graph.lane_width + 2.4)).abs() < 1e-4);
+
+        // Cycle StopSign -> TrafficLight -> Roundabout
+        assert!(matches!(
+            graph.cycle_intersection_rule(node_id),
+            Some(TrafficRule::TrafficLight(_))
+        ));
+        let rule = graph.cycle_intersection_rule(node_id).unwrap();
+        let inner_r = match rule {
+            TrafficRule::Roundabout { inner_radius } => inner_radius,
+            other => panic!("Expected Roundabout, got {other:?}"),
+        };
+        let roundabout_r = graph.nodes[node_id].radius;
+        assert!(
+            roundabout_r > base_r + 2.0,
+            "Roundabout node should be enlarged beyond normal radius: base={base_r}, roundabout={roundabout_r}"
+        );
+        assert!(inner_r >= 2.8 && inner_r < roundabout_r - 3.5);
+
+        // Upgrading an attached edge while in Roundabout keeps enlarged scaling.
+        graph.add_directed_road(node_id, 6, 2, graph.lane_width);
+        let multi_base = 2.0 * graph.lane_width + 2.4;
+        assert!(graph.nodes[node_id].radius > multi_base + 2.0);
+
+        // Cycle Roundabout -> Yield: radius returns to the multi-lane base_radius.
+        let next_rule = graph.cycle_intersection_rule(node_id).unwrap();
+        assert!(matches!(next_rule, TrafficRule::Yield));
+        assert!((graph.nodes[node_id].radius - multi_base).abs() < 1e-4);
+    }
+
+    #[test]
+    fn roundabout_curve_circles_counter_clockwise_around_island_with_c1_continuity() {
+        let center = Vec2::ZERO;
+        let outer_r = roundabout_outer_radius(6.2);
+        let inner_r = roundabout_inner_radius(outer_r);
+        let island_curb_r = inner_r + 0.8;
+        let lane_offset = 1.9;
+
+        // Incoming Eastbound lane on West leg: (-outer_r, +lane_offset), heading East (+1, 0)
+        let start_pos = Vec2::new(-outer_r, lane_offset);
+        let start_dir = Vec2::X;
+
+        // Test all 4 exit legs: Right (South), Straight (East), Left (North), U-Turn (West)
+        let exits = [
+            ("Right", Vec2::new(-lane_offset, outer_r), Vec2::Y),
+            ("Straight", Vec2::new(outer_r, lane_offset), Vec2::X),
+            ("Left", Vec2::new(lane_offset, -outer_r), -Vec2::Y),
+            ("U-Turn", Vec2::new(-outer_r, -lane_offset), -Vec2::X),
+        ];
+
+        for (label, end_pos, end_dir) in exits {
+            let params = RoundaboutTurnParams {
+                center,
+                outer_radius: outer_r,
+                inner_radius: inner_r,
+                start_pos,
+                start_dir,
+                start_lane_index: 0,
+                start_lane_count: 1,
+                end_pos,
+                end_dir,
+                end_lane_index: 0,
+                end_lane_count: 1,
+            };
+
+            let s0 = sample_roundabout_turn(params, 0.0);
+            let s1 = sample_roundabout_turn(params, 1.0);
+            assert!(s0.position.distance(start_pos) < 1e-3, "{label}: bad start pos");
+            assert!(s0.tangent.dot(start_dir) > 0.999, "{label}: bad start dir");
+            assert!(s1.position.distance(end_pos) < 1e-3, "{label}: bad end pos");
+            assert!(s1.tangent.dot(end_dir) > 0.999, "{label}: bad end dir");
+
+            // Check C1 continuity across the u = 0.5 edge handoff and across the whole curve.
+            let left_mid = sample_roundabout_turn(params, 0.499);
+            let right_mid = sample_roundabout_turn(params, 0.501);
+            assert!(
+                left_mid.position.distance(right_mid.position) < 0.25,
+                "{label}: discontinuity at u=0.5"
+            );
+            assert!(
+                left_mid.tangent.dot(right_mid.tangent) > 0.995,
+                "{label}: tangent jump at u=0.5"
+            );
+
+            // Check island clearance, outer curb containment, and uniform arc-length steps.
+            let total_len = roundabout_turn_length(params);
+            let steps = 40;
+            let expected_step = total_len / steps as f32;
+            let mut prev_pos = s0.position;
+            let mut min_radial = f32::INFINITY;
+            let mut saw_southern_arc = false;
+
+            for i in 1..=steps {
+                let u = i as f32 / steps as f32;
+                let s = sample_roundabout_turn(params, u);
+                let dist_center = s.position.distance(center);
+                min_radial = min_radial.min(dist_center);
+                assert!(
+                    dist_center > island_curb_r + 0.5,
+                    "{label}: clipped center island at u={u}: r={dist_center}, curb={island_curb_r}"
+                );
+                assert!(
+                    dist_center <= outer_r + 0.25,
+                    "{label}: left outer roadway at u={u}: r={dist_center}, outer={outer_r}"
+                );
+
+                if s.position.y > 3.0 {
+                    saw_southern_arc = true;
+                }
+
+                if u > 0.25 && u < 0.75 {
+                    let rel = s.position - center;
+                    let cross = rel.x * s.tangent.y - rel.y * s.tangent.x;
+                    assert!(
+                        cross < -0.5,
+                        "{label}: expected counter-clockwise circulation around island at u={u}, cross={cross}"
+                    );
+                }
+
+                let step_len = s.position.distance(prev_pos);
+                assert!(
+                    (step_len - expected_step).abs() < 0.35,
+                    "{label}: non-uniform step at u={u}: got {step_len}, expected ~{expected_step}"
+                );
+                prev_pos = s.position;
+            }
+
+            assert!(saw_southern_arc, "{label}: did not route around southern arc");
+            assert!(min_radial > island_curb_r + 0.5);
         }
     }
 }

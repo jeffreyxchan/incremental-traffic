@@ -1459,7 +1459,13 @@ async fn main() {
                     camera_rig.cancel_drag();
                     node_menu.open(fid);
                 } else if let Some(node_id) = graph.pick_intersection(click_pos) {
-                    graph.cycle_intersection_rule(node_id);
+                    if graph.cycle_intersection_rule(node_id).is_some() {
+                        for vehicle in &mut sim.vehicles {
+                            if vehicle.claimed_node == Some(node_id) {
+                                vehicle.claimed_node = None;
+                            }
+                        }
+                    }
                 }
             }
         }
