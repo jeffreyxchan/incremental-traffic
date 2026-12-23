@@ -4,8 +4,9 @@ use macroquad::miniquad;
 use macroquad::prelude::*;
 
 use crate::logistics::{
-    DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED, DEFAULT_PRODUCTION_SPEEDS,
-    DEFAULT_STORAGE_CAPACITIES, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED,
+    ProgressionGoal, DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED,
+    DEFAULT_PRODUCTION_SPEEDS, DEFAULT_PROGRESSION_GOALS, DEFAULT_STORAGE_CAPACITIES,
+    MAX_GOAL_RATE, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_GOAL_RATE,
     MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
 use crate::vehicle::{clamp_truck_speed, DEFAULT_TRUCK_SPEED, MAX_TRUCK_SPEED, MIN_TRUCK_SPEED};
@@ -51,6 +52,8 @@ pub struct GameSettings {
     pub base_unloading_speed: f32,
     /// Configurable travel speed for delivery trucks (meters/second).
     pub truck_speed: f32,
+    /// Configurable progression goals (Goals 1-4) in items/minute.
+    pub goals: [ProgressionGoal; 4],
 }
 
 impl Default for GameSettings {
@@ -63,6 +66,7 @@ impl Default for GameSettings {
             base_loading_speed: DEFAULT_BASE_LOADING_SPEED,
             base_unloading_speed: DEFAULT_BASE_UNLOADING_SPEED,
             truck_speed: DEFAULT_TRUCK_SPEED,
+            goals: DEFAULT_PROGRESSION_GOALS,
         }
     }
 }
@@ -156,6 +160,44 @@ impl GameSettings {
         self.set_truck_speed(snapped);
     }
 
+    pub fn set_goal_circles(&mut self, goal_idx: usize, value: f32) {
+        if let Some(goal) = self.goals.get_mut(goal_idx) {
+            let safe = if value.is_finite() {
+                value
+            } else {
+                MIN_GOAL_RATE
+            };
+            goal.circles_per_minute = safe.clamp(MIN_GOAL_RATE, MAX_GOAL_RATE);
+        }
+    }
+
+    pub fn adjust_goal_circles(&mut self, goal_idx: usize, delta: f32) {
+        if let Some(&goal) = self.goals.get(goal_idx) {
+            let raw = goal.circles_per_minute + delta;
+            let snapped = (raw * 2.0).round() / 2.0;
+            self.set_goal_circles(goal_idx, snapped);
+        }
+    }
+
+    pub fn set_goal_squares(&mut self, goal_idx: usize, value: f32) {
+        if let Some(goal) = self.goals.get_mut(goal_idx) {
+            let safe = if value.is_finite() {
+                value
+            } else {
+                MIN_GOAL_RATE
+            };
+            goal.squares_per_minute = safe.clamp(MIN_GOAL_RATE, MAX_GOAL_RATE);
+        }
+    }
+
+    pub fn adjust_goal_squares(&mut self, goal_idx: usize, delta: f32) {
+        if let Some(&goal) = self.goals.get(goal_idx) {
+            let raw = goal.squares_per_minute + delta;
+            let snapped = (raw * 2.0).round() / 2.0;
+            self.set_goal_squares(goal_idx, snapped);
+        }
+    }
+
     pub fn reset_cheats(&mut self) {
         self.cheat_money_key = DEFAULT_CHEAT_MONEY_KEY;
         self.storage_capacities = DEFAULT_STORAGE_CAPACITIES;
@@ -163,6 +205,7 @@ impl GameSettings {
         self.base_loading_speed = DEFAULT_BASE_LOADING_SPEED;
         self.base_unloading_speed = DEFAULT_BASE_UNLOADING_SPEED;
         self.truck_speed = DEFAULT_TRUCK_SPEED;
+        self.goals = DEFAULT_PROGRESSION_GOALS;
     }
 
     #[inline]
@@ -177,6 +220,14 @@ impl GameSettings {
             && (self.base_loading_speed - DEFAULT_BASE_LOADING_SPEED).abs() < 0.005
             && (self.base_unloading_speed - DEFAULT_BASE_UNLOADING_SPEED).abs() < 0.005
             && (self.truck_speed - DEFAULT_TRUCK_SPEED).abs() < 0.05
+            && self
+                .goals
+                .iter()
+                .zip(DEFAULT_PROGRESSION_GOALS.iter())
+                .all(|(a, b)| {
+                    (a.circles_per_minute - b.circles_per_minute).abs() < 0.005
+                        && (a.squares_per_minute - b.squares_per_minute).abs() < 0.005
+                })
     }
 }
 
@@ -212,6 +263,8 @@ pub struct SettingsFrameOutcome {
     pub cheat_money_grant: u64,
     /// True if the player clicked "Main Menu" inside Settings.
     pub return_to_menu: bool,
+    /// True if the player clicked "Reset Progress" in Cheats > Progression Goals.
+    pub reset_goal_progress: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -232,6 +285,22 @@ struct ProductionLevelLayout {
     value_box: Rect,
     add_step_button: Rect,
     add_half_button: Rect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GoalTargetStepperLayout {
+    sub5_button: Rect,
+    sub1_button: Rect,
+    value_box: Rect,
+    add1_button: Rect,
+    add5_button: Rect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GoalRowLayout {
+    row: Rect,
+    circles: GoalTargetStepperLayout,
+    squares: GoalTargetStepperLayout,
 }
 
 /// Screen-space geometry for the HUD button and centered popup rectangle.
@@ -283,6 +352,10 @@ struct PopupLayout {
     truck_plus_button: Rect,
     truck_slider_track: Rect,
     truck_slider_hit: Rect,
+    // Cheats tab: Progression Goals (Goals 1-4)
+    goals_card: Rect,
+    reset_goals_progress_button: Rect,
+    goal_rows: [GoalRowLayout; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +374,8 @@ enum HeldStepper {
     LoadingSpeed(i8),
     UnloadingSpeed(i8),
     TruckSpeed(i8),
+    GoalCircles { goal_idx: usize, delta: i32 },
+    GoalSquares { goal_idx: usize, delta: i32 },
 }
 
 /// Interactive tabbed settings popup controller.
@@ -407,6 +482,7 @@ impl SettingsMenu {
         let left_down = is_mouse_button_down(MouseButton::Left);
         let mut just_opened = false;
         let mut cheat_money_grant = 0u64;
+        let mut reset_goal_progress = false;
 
         // If waiting for a new cheat keybind inside the Cheats tab, capture the next keypress.
         if self.is_open && self.listening_for_money_key {
@@ -422,6 +498,7 @@ impl SettingsMenu {
                 consumes_world_input: true,
                 cheat_money_grant: 0,
                 return_to_menu: false,
+                reset_goal_progress: false,
             };
         }
 
@@ -435,6 +512,7 @@ impl SettingsMenu {
                     consumes_world_input: true,
                     cheat_money_grant: 0,
                     return_to_menu: false,
+                    reset_goal_progress: false,
                 };
             } else if allow_escape_open {
                 self.open();
@@ -444,6 +522,7 @@ impl SettingsMenu {
                     consumes_world_input: true,
                     cheat_money_grant: 0,
                     return_to_menu: false,
+                    reset_goal_progress: false,
                 };
             }
         }
@@ -465,6 +544,7 @@ impl SettingsMenu {
                 consumes_world_input: self.is_open,
                 cheat_money_grant,
                 return_to_menu: false,
+                reset_goal_progress: false,
             };
         }
 
@@ -570,6 +650,7 @@ impl SettingsMenu {
                     consumes_world_input: true,
                     cheat_money_grant,
                     return_to_menu: false,
+                    reset_goal_progress: false,
                 };
             }
 
@@ -582,6 +663,7 @@ impl SettingsMenu {
                     consumes_world_input: true,
                     cheat_money_grant: 0,
                     return_to_menu: true,
+                    reset_goal_progress: false,
                 };
             }
 
@@ -595,6 +677,7 @@ impl SettingsMenu {
                         consumes_world_input: true,
                         cheat_money_grant,
                         return_to_menu: false,
+                        reset_goal_progress: false,
                     };
                 }
             }
@@ -648,6 +731,10 @@ impl SettingsMenu {
                             }
                         } else if layout.rebind_money_key_button.contains(mouse) {
                             self.listening_for_money_key = true;
+                        } else if layout.reset_goals_progress_button.contains(mouse) {
+                            if allow_cheats {
+                                reset_goal_progress = true;
+                            }
                         } else if layout.loading_minus_button.contains(mouse) {
                             let stepper = HeldStepper::LoadingSpeed(-1);
                             apply_stepper(settings, stepper);
@@ -744,6 +831,31 @@ impl SettingsMenu {
                                         };
                                         apply_stepper(settings, stepper);
                                         self.held_stepper = Some((stepper, 0.0, 0.0));
+                                        handled = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !handled {
+                                for (goal_idx, row) in layout.goal_rows.iter().enumerate() {
+                                    let c_delta = goal_stepper_hit(&row.circles, mouse);
+                                    if let Some(d) = c_delta {
+                                        let stepper = HeldStepper::GoalCircles {
+                                            goal_idx,
+                                            delta: d,
+                                        };
+                                        apply_stepper(settings, stepper);
+                                        self.held_stepper = Some((stepper, 0.0, 0.0));
+                                        break;
+                                    }
+                                    let s_delta = goal_stepper_hit(&row.squares, mouse);
+                                    if let Some(d) = s_delta {
+                                        let stepper = HeldStepper::GoalSquares {
+                                            goal_idx,
+                                            delta: d,
+                                        };
+                                        apply_stepper(settings, stepper);
+                                        self.held_stepper = Some((stepper, 0.0, 0.0));
                                         break;
                                     }
                                 }
@@ -760,6 +872,7 @@ impl SettingsMenu {
             consumes_world_input: true,
             cheat_money_grant,
             return_to_menu: false,
+            reset_goal_progress,
         }
     }
 
@@ -979,6 +1092,7 @@ impl SettingsMenu {
                     layout,
                     settings,
                     current_credits,
+                    can_return_to_menu,
                     mouse,
                     title_color,
                     accent_color,
@@ -1287,6 +1401,7 @@ impl SettingsMenu {
         layout: PopupLayout,
         settings: &GameSettings,
         current_credits: u64,
+        allow_run_cheats: bool,
         mouse: Vec2,
         title_color: Color,
         accent_color: Color,
@@ -1937,6 +2052,105 @@ impl SettingsMenu {
             truck_accent,
         );
 
+        // --- Card 6: Progression Goals (Goals 1-4) ---
+        let goals_card = layout.goals_card;
+        let sky = Color::new(0.36, 0.78, 1.0, 1.0);
+        let violet = Color::new(0.78, 0.56, 1.0, 1.0);
+        draw_card_box(goals_card);
+        draw_text(
+            "Progression Goals",
+            goals_card.x + 16.0,
+            goals_card.y + 23.0,
+            18.0,
+            title_color,
+        );
+
+        draw_text_button_sized(
+            layout.reset_goals_progress_button,
+            "Reset Progress",
+            12.5,
+            allow_run_cheats,
+            content_mouse,
+            amber,
+            muted_color,
+        );
+
+        draw_text(
+            "Configure Circles/min & Squares/min targets for Goals 1-4 (0 = off).",
+            goals_card.x + 16.0,
+            goals_card.y + 41.0,
+            13.5,
+            muted_color,
+        );
+
+        for (idx, row) in layout.goal_rows.iter().enumerate() {
+            let goal = settings.goals[idx];
+            let def = DEFAULT_PROGRESSION_GOALS[idx];
+            let c_modified = (goal.circles_per_minute - def.circles_per_minute).abs() >= 0.005;
+            let s_modified = (goal.squares_per_minute - def.squares_per_minute).abs() >= 0.005;
+            let is_modified = c_modified || s_modified;
+            let row_hovered = row.row.contains(content_mouse);
+
+            draw_rectangle(
+                row.row.x,
+                row.row.y,
+                row.row.w,
+                row.row.h,
+                if row_hovered {
+                    Color::new(0.075, 0.105, 0.155, 0.95)
+                } else {
+                    Color::new(0.055, 0.08, 0.12, 0.90)
+                },
+            );
+            draw_rectangle_lines(
+                row.row.x,
+                row.row.y,
+                row.row.w,
+                row.row.h,
+                1.0,
+                if is_modified {
+                    Color::new(0.30, 0.80, 0.56, 0.55)
+                } else {
+                    Color::new(0.19, 0.28, 0.40, 0.72)
+                },
+            );
+
+            draw_text(
+                format!("Goal {}", idx + 1),
+                row.row.x + 10.0,
+                row.row.y + 22.0,
+                14.5,
+                title_color,
+            );
+
+            let cy = row.row.y + row.row.h * 0.5;
+            let c_icon_x = row.circles.sub5_button.x - 27.0;
+            draw_circle(c_icon_x, cy, 4.5, amber);
+            draw_text("C", c_icon_x + 8.0, row.row.y + 21.5, 13.5, amber);
+            draw_goal_stepper(
+                row.circles,
+                goal.circles_per_minute,
+                c_modified,
+                content_mouse,
+                amber,
+                title_color,
+                muted_color,
+            );
+
+            let s_icon_x = row.squares.sub5_button.x - 31.0;
+            draw_rectangle(s_icon_x, cy - 4.5, 9.0, 9.0, violet);
+            draw_text("S", s_icon_x + 12.0, row.row.y + 21.5, 13.5, sky);
+            draw_goal_stepper(
+                row.squares,
+                goal.squares_per_minute,
+                s_modified,
+                content_mouse,
+                sky,
+                title_color,
+                muted_color,
+            );
+        }
+
         {
             let gl = unsafe { get_internal_gl() };
             gl.quad_gl.scissor(None);
@@ -1982,6 +2196,103 @@ impl SettingsMenu {
     }
 }
 
+fn format_goal_rate(value: f32) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{:.0}", value.round())
+    } else {
+        format!("{:.1}", value)
+    }
+}
+
+fn draw_goal_stepper(
+    stepper: GoalTargetStepperLayout,
+    value: f32,
+    is_modified: bool,
+    mouse: Vec2,
+    accent_color: Color,
+    title_color: Color,
+    muted_color: Color,
+) {
+    let can_dec = value > MIN_GOAL_RATE + 0.005;
+    let can_inc = value < MAX_GOAL_RATE - 0.005;
+    draw_text_button_sized(
+        stepper.sub5_button,
+        "-5",
+        11.5,
+        can_dec,
+        mouse,
+        accent_color,
+        muted_color,
+    );
+    draw_text_button_sized(
+        stepper.sub1_button,
+        "-",
+        13.5,
+        can_dec,
+        mouse,
+        accent_color,
+        muted_color,
+    );
+    draw_rectangle(
+        stepper.value_box.x,
+        stepper.value_box.y,
+        stepper.value_box.w,
+        stepper.value_box.h,
+        Color::new(0.035, 0.052, 0.082, 0.96),
+    );
+    draw_rectangle_lines(
+        stepper.value_box.x,
+        stepper.value_box.y,
+        stepper.value_box.w,
+        stepper.value_box.h,
+        1.0,
+        if is_modified {
+            Color::new(0.30, 0.90, 0.56, 0.65)
+        } else {
+            Color::new(0.24, 0.34, 0.46, 0.80)
+        },
+    );
+    let emerald = Color::new(0.30, 0.96, 0.58, 1.0);
+    draw_centered_text(
+        &format_goal_rate(value),
+        stepper.value_box,
+        13.5,
+        if is_modified { emerald } else { title_color },
+    );
+    draw_text_button_sized(
+        stepper.add1_button,
+        "+",
+        13.5,
+        can_inc,
+        mouse,
+        accent_color,
+        muted_color,
+    );
+    draw_text_button_sized(
+        stepper.add5_button,
+        "+5",
+        11.5,
+        can_inc,
+        mouse,
+        accent_color,
+        muted_color,
+    );
+}
+
+fn goal_stepper_hit(stepper: &GoalTargetStepperLayout, mouse: Vec2) -> Option<i32> {
+    if stepper.sub5_button.contains(mouse) {
+        Some(-5)
+    } else if stepper.sub1_button.contains(mouse) {
+        Some(-1)
+    } else if stepper.add1_button.contains(mouse) {
+        Some(1)
+    } else if stepper.add5_button.contains(mouse) {
+        Some(5)
+    } else {
+        None
+    }
+}
+
 #[inline]
 const fn cheats_wheel_platform_divisor() -> f32 {
     if cfg!(target_arch = "wasm32") {
@@ -2023,6 +2334,12 @@ fn apply_stepper(settings: &mut GameSettings, stepper: HeldStepper) {
         }
         HeldStepper::TruckSpeed(dir) => {
             settings.adjust_truck_speed(dir as f32 * TRUCK_SPEED_STEP);
+        }
+        HeldStepper::GoalCircles { goal_idx, delta } => {
+            settings.adjust_goal_circles(goal_idx, delta as f32);
+        }
+        HeldStepper::GoalSquares { goal_idx, delta } => {
+            settings.adjust_goal_squares(goal_idx, delta as f32);
         }
     }
 }
@@ -2076,6 +2393,24 @@ fn stepper_rect(layout: &PopupLayout, stepper: HeldStepper) -> Rect {
                 layout.truck_minus_button
             } else {
                 layout.truck_plus_button
+            }
+        }
+        HeldStepper::GoalCircles { goal_idx, delta } => {
+            let s = layout.goal_rows[goal_idx].circles;
+            match delta {
+                d if d <= -5 => s.sub5_button,
+                d if d < 0 => s.sub1_button,
+                d if d >= 5 => s.add5_button,
+                _ => s.add1_button,
+            }
+        }
+        HeldStepper::GoalSquares { goal_idx, delta } => {
+            let s = layout.goal_rows[goal_idx].squares;
+            match delta {
+                d if d <= -5 => s.sub5_button,
+                d if d < 0 => s.sub1_button,
+                d if d >= 5 => s.add5_button,
+                _ => s.add1_button,
             }
         }
     }
@@ -2505,6 +2840,7 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
     let production_h = 130.0;
     let speed_h = 172.0;
     let truck_h = 108.0;
+    let goals_h = 218.0;
     let cheats_total_h = money_h
         + card_gap
         + storage_h
@@ -2513,7 +2849,9 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
         + card_gap
         + speed_h
         + card_gap
-        + truck_h;
+        + truck_h
+        + card_gap
+        + goals_h;
     let cheats_max_scroll = (cheats_total_h - cheats_viewport.h).max(0.0);
     let clamped_scroll = cheats_scroll.clamp(0.0, cheats_max_scroll);
 
@@ -2748,6 +3086,73 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
         speed_btn_size + 8.0,
     );
 
+    // Cheats tab Card 6: Progression Goals (Goals 1-4)
+    let goals_card = Rect::new(
+        card_x,
+        truck_speed_card.y + truck_speed_card.h + card_gap,
+        card_w,
+        goals_h,
+    );
+    let reset_goals_progress_button = Rect::new(
+        goals_card.x + goals_card.w - 16.0 - 114.0,
+        goals_card.y + 8.0,
+        114.0,
+        22.0,
+    );
+    let empty_stepper = GoalTargetStepperLayout {
+        sub5_button: Rect::default(),
+        sub1_button: Rect::default(),
+        value_box: Rect::default(),
+        add1_button: Rect::default(),
+        add5_button: Rect::default(),
+    };
+    let mut goal_rows = [GoalRowLayout {
+        row: Rect::default(),
+        circles: empty_stepper,
+        squares: empty_stepper,
+    }; 4];
+
+    let goals_row_y0 = goals_card.y + 52.0;
+    let goals_row_w = (goals_card.w - 32.0).max(200.0);
+    let goals_row_h = 34.0;
+    let goals_row_gap = 6.0;
+    let make_goal_stepper = |end_x: f32, row_y: f32| -> GoalTargetStepperLayout {
+        let btn_h = 22.0;
+        let btn_y = row_y + (goals_row_h - btn_h) * 0.5;
+        let w5 = 24.0;
+        let w1 = 20.0;
+        let wv = 36.0;
+        let gap = 3.0;
+        let add5_x = end_x - w5;
+        let add1_x = add5_x - gap - w1;
+        let val_x = add1_x - gap - wv;
+        let sub1_x = val_x - gap - w1;
+        let sub5_x = sub1_x - gap - w5;
+        GoalTargetStepperLayout {
+            sub5_button: Rect::new(sub5_x, btn_y, w5, btn_h),
+            sub1_button: Rect::new(sub1_x, btn_y, w1, btn_h),
+            value_box: Rect::new(val_x, btn_y, wv, btn_h),
+            add1_button: Rect::new(add1_x, btn_y, w1, btn_h),
+            add5_button: Rect::new(add5_x, btn_y, w5, btn_h),
+        }
+    };
+
+    for (idx, slot) in goal_rows.iter_mut().enumerate() {
+        let ry = goals_row_y0 + idx as f32 * (goals_row_h + goals_row_gap);
+        let row = Rect::new(goals_card.x + 16.0, ry, goals_row_w, goals_row_h);
+        let right_x = row.x + 66.0;
+        let right_w = (row.w - 74.0).max(120.0);
+        let group_gap = 12.0;
+        let group_w = (right_w - group_gap) * 0.5;
+        let c_end = right_x + group_w;
+        let s_end = row.x + row.w - 8.0;
+        *slot = GoalRowLayout {
+            row,
+            circles: make_goal_stepper(c_end, ry),
+            squares: make_goal_stepper(s_end, ry),
+        };
+    }
+
     PopupLayout {
         hud_button,
         popup,
@@ -2788,6 +3193,9 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
         truck_plus_button,
         truck_slider_track,
         truck_slider_hit,
+        goals_card,
+        reset_goals_progress_button,
+        goal_rows,
     }
 }
 
@@ -2863,6 +3271,7 @@ mod tests {
         assert_eq!(key_label(settings.cheat_money_key), "M");
         assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
         assert_eq!(settings.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
+        assert_eq!(settings.goals, DEFAULT_PROGRESSION_GOALS);
         assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
         assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
         assert!(settings.is_cheats_default());
@@ -2888,6 +3297,15 @@ mod tests {
         settings.adjust_production_speed(1, 0.50);
         assert!((settings.production_speeds[1] - 3.45).abs() < 1e-5);
 
+        settings.adjust_goal_circles(0, -10.0);
+        assert!((settings.goals[0].circles_per_minute - MIN_GOAL_RATE).abs() < 1e-6);
+        settings.adjust_goal_circles(0, 5.0);
+        assert!((settings.goals[0].circles_per_minute - 5.0).abs() < 1e-6);
+        settings.adjust_goal_squares(2, 500.0);
+        assert!((settings.goals[2].squares_per_minute - MAX_GOAL_RATE).abs() < 1e-6);
+        settings.set_goal_squares(1, 4.5);
+        assert!((settings.goals[1].squares_per_minute - 4.5).abs() < 1e-6);
+
         settings.set_base_loading_speed(0.01);
         assert!((settings.base_loading_speed - MIN_TRANSFER_SPEED).abs() < 1e-6);
         settings.set_base_unloading_speed(20.0);
@@ -2907,6 +3325,7 @@ mod tests {
         assert_eq!(settings.cheat_money_key, KeyCode::M);
         assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
         assert_eq!(settings.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
+        assert_eq!(settings.goals, DEFAULT_PROGRESSION_GOALS);
         assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
         assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
         assert!((settings.truck_speed - DEFAULT_TRUCK_SPEED).abs() < 1e-6);
@@ -3020,31 +3439,69 @@ mod tests {
             assert!(row.add_step_button.x + row.add_step_button.w < row.add_half_button.x);
         }
 
-        // Scrolling to max reveals Bay Loading/Unloading Speed and Truck Speed cleanly inside the viewport.
-        let scrolled = compute_layout(1280.0, 800.0, layout.cheats_max_scroll);
-        assert!(scrolled.speed_card.y >= scrolled.cheats_viewport.y - 0.5);
+        // Scrolling partway reveals Bay Loading & Unloading Speed and Truck Travel Speed cleanly inside the viewport.
+        let speed_scroll = compute_layout(
+            1280.0,
+            800.0,
+            (layout.speed_card.y - layout.cheats_viewport.y).clamp(0.0, layout.cheats_max_scroll),
+        );
+        assert!(speed_scroll.speed_card.y >= speed_scroll.cheats_viewport.y - 0.5);
         assert!(
-            scrolled.truck_speed_card.y + scrolled.truck_speed_card.h
+            speed_scroll.speed_card.y + speed_scroll.speed_card.h
+                <= speed_scroll.cheats_viewport.y + speed_scroll.cheats_viewport.h + 0.5
+        );
+        assert!(speed_scroll
+            .speed_card
+            .contains(speed_scroll.loading_minus_button.point()));
+        assert!(speed_scroll
+            .speed_card
+            .contains(speed_scroll.loading_plus_button.point()));
+        assert!(speed_scroll
+            .speed_card
+            .contains(speed_scroll.unloading_minus_button.point()));
+        assert!(speed_scroll
+            .speed_card
+            .contains(speed_scroll.unloading_plus_button.point()));
+
+        let truck_scroll = compute_layout(
+            1280.0,
+            800.0,
+            (layout.truck_speed_card.y - layout.cheats_viewport.y)
+                .clamp(0.0, layout.cheats_max_scroll),
+        );
+        assert!(truck_scroll.truck_speed_card.y >= truck_scroll.cheats_viewport.y - 0.5);
+        assert!(
+            truck_scroll.truck_speed_card.y + truck_scroll.truck_speed_card.h
+                <= truck_scroll.cheats_viewport.y + truck_scroll.cheats_viewport.h + 0.5
+        );
+        assert!(truck_scroll
+            .truck_speed_card
+            .contains(truck_scroll.truck_minus_button.point()));
+        assert!(truck_scroll
+            .truck_speed_card
+            .contains(truck_scroll.truck_plus_button.point()));
+
+        // Scrolling to max reveals Progression Goals (Goals 1-4) cleanly inside the viewport.
+        let scrolled = compute_layout(1280.0, 800.0, layout.cheats_max_scroll);
+        assert!(scrolled.goals_card.y >= scrolled.cheats_viewport.y - 0.5);
+        assert!(
+            scrolled.goals_card.y + scrolled.goals_card.h
                 <= scrolled.cheats_viewport.y + scrolled.cheats_viewport.h + 0.5
         );
         assert!(scrolled
-            .speed_card
-            .contains(scrolled.loading_minus_button.point()));
-        assert!(scrolled
-            .speed_card
-            .contains(scrolled.loading_plus_button.point()));
-        assert!(scrolled
-            .speed_card
-            .contains(scrolled.unloading_minus_button.point()));
-        assert!(scrolled
-            .speed_card
-            .contains(scrolled.unloading_plus_button.point()));
-        assert!(scrolled
-            .truck_speed_card
-            .contains(scrolled.truck_minus_button.point()));
-        assert!(scrolled
-            .truck_speed_card
-            .contains(scrolled.truck_plus_button.point()));
+            .goals_card
+            .contains(scrolled.reset_goals_progress_button.point()));
+        for row in &scrolled.goal_rows {
+            assert!(scrolled.goals_card.contains(row.row.point()));
+            assert!(row.row.contains(row.circles.sub5_button.point()));
+            assert!(row.row.contains(row.circles.add5_button.point()));
+            assert!(row.row.contains(row.squares.sub5_button.point()));
+            assert!(row.row.contains(row.squares.add5_button.point()));
+            assert!(
+                row.circles.add5_button.x + row.circles.add5_button.w
+                    < row.squares.sub5_button.x - 24.0
+            );
+        }
         assert!(
             scrolled.scrollbar_thumb.y + scrolled.scrollbar_thumb.h
                 <= scrolled.scrollbar_track.y + scrolled.scrollbar_track.h + 0.5

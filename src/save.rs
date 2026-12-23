@@ -10,9 +10,10 @@ use std::fmt::Write as _;
 use macroquad::math::Vec2;
 
 use crate::logistics::{
-    BayActivity, BaySlot, CommodityKind, DeliveryRateTracker, FacilityUpgrades, LogisticsWorld,
-    DEFAULT_PRODUCTION_SPEEDS, MAX_FACILITY_BAYS, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY,
-    MAX_TRANSFER_SPEED, MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
+    BayActivity, BaySlot, CommodityKind, DeliveryRateTracker, FacilityUpgrades, GoalProgression,
+    LogisticsWorld, ProgressionGoal, DEFAULT_PRODUCTION_SPEEDS, DEFAULT_PROGRESSION_GOALS,
+    MAX_FACILITY_BAYS, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED,
+    MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
 use crate::road_graph::{
     hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, RoadId, SignalAxis, TrafficLightState,
@@ -88,6 +89,23 @@ pub struct SavedRoutePathState {
 }
 
 #[derive(Clone, Debug)]
+pub struct SavedProgressionState {
+    pub goals: [ProgressionGoal; 4],
+    pub completed: [bool; 4],
+    pub current_goal_index: usize,
+}
+
+impl Default for SavedProgressionState {
+    fn default() -> Self {
+        Self {
+            goals: DEFAULT_PROGRESSION_GOALS,
+            completed: [false; 4],
+            current_goal_index: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SavedLogisticsState {
     pub credits: u64,
     pub payout_per_circle: u64,
@@ -98,6 +116,7 @@ pub struct SavedLogisticsState {
     pub base_unloading_speed: f32,
     pub delivery_rate: DeliveryRateTracker,
     pub square_delivery_rate: DeliveryRateTracker,
+    pub progression: SavedProgressionState,
     pub facilities: Vec<SavedFacilityState>,
     pub routes_trucks_purchased: Vec<u32>,
     pub route_paths: Vec<SavedRoutePathState>,
@@ -213,6 +232,11 @@ impl GameSave {
                 base_unloading_speed: logistics.base_unloading_speed,
                 delivery_rate: logistics.delivery_rate,
                 square_delivery_rate: logistics.square_delivery_rate,
+                progression: SavedProgressionState {
+                    goals: logistics.progression.goals,
+                    completed: logistics.progression.completed,
+                    current_goal_index: logistics.progression.current_goal_index,
+                },
                 facilities,
                 routes_trucks_purchased,
                 route_paths,
@@ -309,14 +333,27 @@ impl GameSave {
         let dr = &self.logistics.delivery_rate;
         let sdr = &self.logistics.square_delivery_rate;
         for rate in [dr, sdr] {
-            if !rate.window_seconds.is_finite()
-                || !rate.elapsed.is_finite()
-                || rate.elapsed < 0.0
+            if !rate.primary_tau_seconds.is_finite()
+                || rate.primary_tau_seconds <= 0.0
+                || !rate.smoothing_tau_seconds.is_finite()
+                || rate.smoothing_tau_seconds <= 0.0
+                || !rate.fast_rate.is_finite()
+                || rate.fast_rate < 0.0
                 || !rate.circles_per_minute.is_finite()
                 || rate.circles_per_minute < 0.0
             {
                 return None;
             }
+        }
+        if self.logistics.progression.current_goal_index > 4
+            || self.logistics.progression.goals.iter().any(|g| {
+                !g.circles_per_minute.is_finite()
+                    || g.circles_per_minute < 0.0
+                    || !g.squares_per_minute.is_finite()
+                    || g.squares_per_minute < 0.0
+            })
+        {
+            return None;
         }
         if !self.logistics.base_loading_speed.is_finite()
             || !self.logistics.base_unloading_speed.is_finite()
@@ -349,20 +386,24 @@ impl GameSave {
             .base_unloading_speed
             .clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
         logistics.delivery_rate = DeliveryRateTracker {
-            window_seconds: dr.window_seconds.max(1.0),
-            elapsed: dr.elapsed,
-            current_window_count: dr.current_window_count,
-            last_window_count: dr.last_window_count,
-            circles_per_minute: dr.circles_per_minute,
-            completed_windows: dr.completed_windows,
+            primary_tau_seconds: dr.primary_tau_seconds.max(1.0),
+            smoothing_tau_seconds: dr.smoothing_tau_seconds.max(0.5),
+            fast_rate: dr.fast_rate.max(0.0),
+            circles_per_minute: dr.circles_per_minute.max(0.0),
+            total_recorded: dr.total_recorded,
         };
         logistics.square_delivery_rate = DeliveryRateTracker {
-            window_seconds: sdr.window_seconds.max(1.0),
-            elapsed: sdr.elapsed,
-            current_window_count: sdr.current_window_count,
-            last_window_count: sdr.last_window_count,
-            circles_per_minute: sdr.circles_per_minute,
-            completed_windows: sdr.completed_windows,
+            primary_tau_seconds: sdr.primary_tau_seconds.max(1.0),
+            smoothing_tau_seconds: sdr.smoothing_tau_seconds.max(0.5),
+            fast_rate: sdr.fast_rate.max(0.0),
+            circles_per_minute: sdr.circles_per_minute.max(0.0),
+            total_recorded: sdr.total_recorded,
+        };
+        logistics.progression = GoalProgression {
+            goals: self.logistics.progression.goals.map(ProgressionGoal::clamped),
+            completed: self.logistics.progression.completed,
+            current_goal_index: self.logistics.progression.current_goal_index,
+            pending_events: Vec::new(),
         };
 
         for (fac, saved_fac) in logistics
@@ -614,6 +655,15 @@ pub fn settings_to_json(settings: &GameSettings) -> String {
     w.field_f32("base_loading_speed", settings.base_loading_speed);
     w.field_f32("base_unloading_speed", settings.base_unloading_speed);
     w.field_f32("truck_speed", settings.truck_speed);
+    w.field_key("goals");
+    w.begin_array();
+    for goal in settings.goals {
+        w.begin_object();
+        w.field_f32("circles_per_minute", goal.circles_per_minute);
+        w.field_f32("squares_per_minute", goal.squares_per_minute);
+        w.end_object();
+    }
+    w.end_array();
     w.end_object();
     w.finish()
 }
@@ -673,6 +723,23 @@ pub fn settings_from_json(raw: &str) -> Option<GameSettings> {
             return None;
         }
         settings.set_truck_speed(truck_spd);
+    }
+
+    if let Some(goals_val) = obj.get("goals") {
+        let goals_arr = goals_val.as_array()?;
+        if goals_arr.len() != 4 {
+            return None;
+        }
+        for (idx, item) in goals_arr.iter().enumerate() {
+            let gobj = item.as_object()?;
+            let c_rate = gobj.get("circles_per_minute")?.as_f32()?;
+            let s_rate = gobj.get("squares_per_minute")?.as_f32()?;
+            if !c_rate.is_finite() || !s_rate.is_finite() {
+                return None;
+            }
+            settings.set_goal_circles(idx, c_rate);
+            settings.set_goal_squares(idx, s_rate);
+        }
     }
 
     Some(settings)
@@ -1029,25 +1096,29 @@ fn read_saved_node(val: &json::Value) -> Option<SavedNodeState> {
 
 fn write_delivery_rate(w: &mut json::Writer, dr: &DeliveryRateTracker) {
     w.begin_object();
-    w.field_f32("window_seconds", dr.window_seconds);
-    w.field_f32("elapsed", dr.elapsed);
-    w.field_u64("current_window_count", dr.current_window_count as u64);
-    w.field_u64("last_window_count", dr.last_window_count as u64);
+    w.field_f32("primary_tau_seconds", dr.primary_tau_seconds);
+    w.field_f32("smoothing_tau_seconds", dr.smoothing_tau_seconds);
+    w.field_f32("fast_rate", dr.fast_rate);
     w.field_f32("circles_per_minute", dr.circles_per_minute);
-    w.field_u64("completed_windows", dr.completed_windows);
+    w.field_u64("total_recorded", dr.total_recorded);
     w.end_object();
 }
 
 fn read_delivery_rate(val: &json::Value) -> Option<DeliveryRateTracker> {
     let dr_obj = val.as_object()?;
-    Some(DeliveryRateTracker {
-        window_seconds: dr_obj.get("window_seconds")?.as_f32()?,
-        elapsed: dr_obj.get("elapsed")?.as_f32()?,
-        current_window_count: dr_obj.get("current_window_count")?.as_u32()?,
-        last_window_count: dr_obj.get("last_window_count")?.as_u32()?,
-        circles_per_minute: dr_obj.get("circles_per_minute")?.as_f32()?,
-        completed_windows: dr_obj.get("completed_windows")?.as_u64()?,
-    })
+    if dr_obj.get("primary_tau_seconds").is_some() {
+        Some(DeliveryRateTracker {
+            primary_tau_seconds: dr_obj.get("primary_tau_seconds")?.as_f32()?,
+            smoothing_tau_seconds: dr_obj.get("smoothing_tau_seconds")?.as_f32()?,
+            fast_rate: dr_obj.get("fast_rate")?.as_f32()?,
+            circles_per_minute: dr_obj.get("circles_per_minute")?.as_f32()?,
+            total_recorded: dr_obj.get("total_recorded")?.as_u64()?,
+        })
+    } else {
+        // Legacy v2 10s-window save migration.
+        let cpm = dr_obj.get("circles_per_minute")?.as_f32()?;
+        Some(DeliveryRateTracker::from_steady_rate(cpm))
+    }
 }
 
 fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
@@ -1078,6 +1149,29 @@ fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
 
     w.field_key("square_delivery_rate");
     write_delivery_rate(w, &log.square_delivery_rate);
+
+    w.field_key("progression");
+    w.begin_object();
+    w.field_u64(
+        "current_goal_index",
+        log.progression.current_goal_index as u64,
+    );
+    w.field_key("completed");
+    w.begin_array();
+    for &done in &log.progression.completed {
+        w.bool(done);
+    }
+    w.end_array();
+    w.field_key("goals");
+    w.begin_array();
+    for goal in log.progression.goals {
+        w.begin_object();
+        w.field_f32("circles_per_minute", goal.circles_per_minute);
+        w.field_f32("squares_per_minute", goal.squares_per_minute);
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
 
     w.field_key("facilities");
     w.begin_array();
@@ -1185,6 +1279,40 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
     let delivery_rate = read_delivery_rate(obj.get("delivery_rate")?)?;
     let square_delivery_rate = read_delivery_rate(obj.get("square_delivery_rate")?)?;
 
+    let progression = if let Some(prog_val) = obj.get("progression") {
+        let pobj = prog_val.as_object()?;
+        let current_goal_index = pobj.get("current_goal_index")?.as_usize()?;
+        let comp_arr = pobj.get("completed")?.as_array()?;
+        if comp_arr.len() != 4 {
+            return None;
+        }
+        let completed = [
+            comp_arr[0].as_bool()?,
+            comp_arr[1].as_bool()?,
+            comp_arr[2].as_bool()?,
+            comp_arr[3].as_bool()?,
+        ];
+        let goals_arr = pobj.get("goals")?.as_array()?;
+        if goals_arr.len() != 4 {
+            return None;
+        }
+        let mut goals = DEFAULT_PROGRESSION_GOALS;
+        for (idx, item) in goals_arr.iter().enumerate() {
+            let gobj = item.as_object()?;
+            goals[idx] = ProgressionGoal {
+                circles_per_minute: gobj.get("circles_per_minute")?.as_f32()?,
+                squares_per_minute: gobj.get("squares_per_minute")?.as_f32()?,
+            };
+        }
+        SavedProgressionState {
+            goals,
+            completed,
+            current_goal_index,
+        }
+    } else {
+        SavedProgressionState::default()
+    };
+
     let fac_arr = obj.get("facilities")?.as_array()?;
     let mut facilities = Vec::with_capacity(fac_arr.len());
     for fval in fac_arr {
@@ -1266,6 +1394,7 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         base_unloading_speed,
         delivery_rate,
         square_delivery_rate,
+        progression,
         facilities,
         routes_trucks_purchased,
         route_paths,
@@ -2104,6 +2233,12 @@ mod tests {
         }
         assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         graph.cycle_intersection_rule(0);
+        logistics.progression.completed[0] = true;
+        logistics.progression.current_goal_index = 1;
+        logistics.progression.goals[1] = ProgressionGoal {
+            circles_per_minute: 7.5,
+            squares_per_minute: 2.0,
+        };
         for _ in 0..90 {
             sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
         }
@@ -2150,6 +2285,15 @@ mod tests {
         assert_eq!(
             restored.logistics.source().max_inventory,
             logistics.source().max_inventory
+        );
+        assert_eq!(restored.logistics.progression.current_goal_index, 1);
+        assert!(restored.logistics.progression.completed[0]);
+        assert_eq!(
+            restored.logistics.progression.goals[1],
+            ProgressionGoal {
+                circles_per_minute: 7.5,
+                squares_per_minute: 2.0,
+            }
         );
         assert_eq!(restored.sim.vehicles.len(), sim.vehicles.len());
         assert_eq!(restored.sim.rng_state(), sim.rng_state());
@@ -2334,6 +2478,9 @@ mod tests {
         settings.set_base_loading_speed(2.40);
         settings.set_base_unloading_speed(3.15);
         settings.set_truck_speed(22.5);
+        settings.set_goal_circles(0, 5.0);
+        settings.set_goal_squares(1, 2.5);
+        settings.set_goal_circles(3, 20.0);
 
         assert!(save_settings_to(&store, &settings));
         let loaded = load_settings_from(&store).expect("settings loaded");
@@ -2347,8 +2494,11 @@ mod tests {
         assert!((loaded.base_loading_speed - 2.40).abs() < 1e-5);
         assert!((loaded.base_unloading_speed - 3.15).abs() < 1e-5);
         assert!((loaded.truck_speed - 22.5).abs() < 1e-5);
+        assert!((loaded.goals[0].circles_per_minute - 5.0).abs() < 1e-5);
+        assert!((loaded.goals[1].squares_per_minute - 2.5).abs() < 1e-5);
+        assert!((loaded.goals[3].circles_per_minute - 20.0).abs() < 1e-5);
 
-        // Older v1 settings without `production_speeds` or `truck_speed` fall back cleanly to defaults.
+        // Older v1 settings without `production_speeds`, `truck_speed`, or `goals` fall back cleanly to defaults.
         store.set(
             SETTINGS_SAVE_KEY,
             "{\"version\":1,\"scroll_sensitivity\":1.5,\"cheat_money_key\":\"M\",\"storage_capacities\":[4,8,12,16],\"base_loading_speed\":1.1,\"base_unloading_speed\":1.25}",
@@ -2356,6 +2506,7 @@ mod tests {
         let legacy = load_settings_from(&store).expect("legacy v1 settings loaded");
         assert_eq!(legacy.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
         assert!((legacy.truck_speed - crate::vehicle::DEFAULT_TRUCK_SPEED).abs() < 1e-5);
+        assert_eq!(legacy.goals, DEFAULT_PROGRESSION_GOALS);
 
         store.set(SETTINGS_SAVE_KEY, "{\"version\":2}");
         assert!(load_settings_from(&store).is_none());

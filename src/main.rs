@@ -24,8 +24,7 @@ use macroquad::prelude::*;
 
 use intersection_menu::IntersectionMenu;
 use logistics::{
-    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS,
-    DELIVERY_RATE_WINDOW_SECONDS,
+    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, ProgressionGoal, BAY_TIMEOUT_SECONDS,
 };
 use menu::{
     draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
@@ -396,7 +395,7 @@ fn ordered_active_commodities(logistics: &LogisticsWorld) -> Vec<CommodityKind> 
 }
 
 fn supply_chains_hud_height(logistics: &LogisticsWorld) -> f32 {
-    let mut h = 34.0 + 62.0 + 12.0;
+    let mut h = 34.0 + 96.0 + 12.0;
     for kind in ordered_active_commodities(logistics) {
         let src_count = logistics.sources_for(kind).len();
         h += 20.0 + src_count as f32 * 18.0 + 18.0 + 12.0;
@@ -725,14 +724,13 @@ fn draw_hud(
             farm_color,
         );
 
-        // Highlighted 10-second Delivery Rate box (dynamic for active commodity/commodities)
+        // Highlighted Smoothed Delivery Rate & Active Goal box (dynamic for unlocked commodities)
         let primary_kind = active_kinds.first().copied().unwrap_or(CommodityKind::Circle);
-        let primary_rate = logistics.delivery_rate_for(primary_kind);
         let rate_border = match primary_kind {
             CommodityKind::Circle => Color::new(0.98, 0.76, 0.24, 0.55),
             CommodityKind::Square => Color::new(0.78, 0.56, 1.0, 0.55),
         };
-        let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 62.0);
+        let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 96.0);
         draw_rectangle(
             rate_box.x,
             rate_box.y,
@@ -748,78 +746,174 @@ fn draw_hud(
             1.0,
             rate_border,
         );
+        let c_rate = circle_rate.circles_per_minute;
+        let s_rate = square_rate.circles_per_minute;
         if active_kinds.len() <= 1 {
+            let primary_rate = logistics.delivery_rate_for(primary_kind).circles_per_minute;
             let rate_col = match primary_kind {
                 CommodityKind::Circle => market_color,
                 CommodityKind::Square => station_color,
             };
             draw_text(
-                &format!(
-                    "{}s: {:.1}/min",
-                    primary_kind.label(),
-                    primary_rate.circles_per_minute
-                ),
+                &format!("{}s: {:.1}/min", primary_kind.label(), primary_rate),
                 rate_box.x + 10.0,
-                rate_box.y + 21.0,
-                16.0,
+                rate_box.y + 20.0,
+                15.5,
                 rate_col,
             );
             draw_text(
-                &format!(
-                    "{:.0}s window in {:.1}s  |  Win: {}",
-                    DELIVERY_RATE_WINDOW_SECONDS,
-                    primary_rate.seconds_until_next_calc(),
-                    primary_rate.current_window_count
-                ),
-                rate_box.x + 10.0,
-                rate_box.y + 40.0,
-                13.5,
+                "(smoothed)",
+                rate_box.x + rate_box.w - 84.0,
+                rate_box.y + 20.0,
+                13.0,
                 muted_color,
             );
         } else {
             draw_text(
-                &format!("Circles: {:.1}/min", circle_rate.circles_per_minute),
+                &format!("Circles: {:.1}/min", c_rate),
                 rate_box.x + 10.0,
-                rate_box.y + 21.0,
-                16.0,
+                rate_box.y + 20.0,
+                15.5,
                 market_color,
             );
             draw_text(
-                &format!("Squares: {:.1}/min", square_rate.circles_per_minute),
+                &format!("Squares: {:.1}/min", s_rate),
                 rate_box.x + 178.0,
-                rate_box.y + 21.0,
-                16.0,
+                rate_box.y + 20.0,
+                15.5,
                 station_color,
             );
+        }
+
+        draw_line(
+            rate_box.x + 8.0,
+            rate_box.y + 28.0,
+            rate_box.x + rate_box.w - 8.0,
+            rate_box.y + 28.0,
+            1.0,
+            Color::new(0.20, 0.28, 0.38, 0.70),
+        );
+
+        // Goal tier badges [1] [2] [3] [4] on top-right of goal sub-panel
+        let pip_w = 16.0;
+        let pip_h = 15.0;
+        let pip_gap = 4.0;
+        let pips_total_w = 4.0 * pip_w + 3.0 * pip_gap;
+        let pip_x0 = rate_box.x + rate_box.w - 10.0 - pips_total_w;
+        let pip_y = rate_box.y + 33.0;
+        for idx in 0..4 {
+            let px = pip_x0 + idx as f32 * (pip_w + pip_gap);
+            let done = logistics.progression.completed[idx];
+            let active = logistics.progression.current_goal_index == idx;
+            let (bg, border, fg) = if done {
+                (
+                    Color::new(0.16, 0.56, 0.34, 0.36),
+                    farm_color,
+                    farm_color,
+                )
+            } else if active {
+                (
+                    Color::new(0.96, 0.74, 0.22, 0.22),
+                    market_color,
+                    market_color,
+                )
+            } else {
+                (
+                    Color::new(0.10, 0.14, 0.20, 0.80),
+                    Color::new(0.24, 0.32, 0.42, 0.70),
+                    Color::new(0.46, 0.54, 0.64, 0.80),
+                )
+            };
+            draw_rectangle(px, pip_y, pip_w, pip_h, bg);
+            draw_rectangle_lines(px, pip_y, pip_w, pip_h, 1.0, border);
+            let label = format!("{}", idx + 1);
+            let ld = measure_text(&label, None, 12, 1.0);
             draw_text(
-                &format!(
-                    "{:.0}s in {:.1}s  |  Win: {} C / {} S",
-                    DELIVERY_RATE_WINDOW_SECONDS,
-                    circle_rate.seconds_until_next_calc(),
-                    circle_rate.current_window_count,
-                    square_rate.current_window_count
-                ),
-                rate_box.x + 10.0,
-                rate_box.y + 40.0,
-                13.5,
-                muted_color,
+                &label,
+                px + (pip_w - ld.width) * 0.5,
+                pip_y + 11.5,
+                12.0,
+                fg,
             );
         }
-        // 10s sampling window progress track
-        let prog_x = rate_box.x + 10.0;
-        let prog_y = rate_box.y + 49.0;
-        let prog_w = rate_box.w - 20.0;
-        draw_rectangle(prog_x, prog_y, prog_w, 4.0, Color::new(0.14, 0.19, 0.27, 1.0));
-        draw_rectangle(
-            prog_x,
-            prog_y,
-            (prog_w * primary_rate.window_progress()).max(2.0),
-            4.0,
-            match primary_kind {
-                CommodityKind::Circle => market_color,
-                CommodityKind::Square => station_color,
+
+        let (goal_title, goal_detail, goal_pct, bar_col) =
+            if let Some((idx, goal)) = logistics.progression.active_goal() {
+                let pct = goal.progress(c_rate, s_rate);
+                let title = format!("GOAL {}/4: {}", idx + 1, format_goal_summary(goal));
+                let detail = if goal.circles_per_minute > 0.0 && goal.squares_per_minute > 0.0 {
+                    format!(
+                        "C {:.1}/{}   S {:.1}/{}   ({:.0}%)",
+                        c_rate,
+                        format_goal_num(goal.circles_per_minute),
+                        s_rate,
+                        format_goal_num(goal.squares_per_minute),
+                        pct * 100.0
+                    )
+                } else if goal.circles_per_minute > 0.0 {
+                    format!(
+                        "Progress: {:.1} / {} circles/min  ({:.0}%)",
+                        c_rate,
+                        format_goal_num(goal.circles_per_minute),
+                        pct * 100.0
+                    )
+                } else if goal.squares_per_minute > 0.0 {
+                    format!(
+                        "Progress: {:.1} / {} squares/min  ({:.0}%)",
+                        s_rate,
+                        format_goal_num(goal.squares_per_minute),
+                        pct * 100.0
+                    )
+                } else {
+                    "Goal target is 0 (advancing...)".to_owned()
+                };
+                let col = if pct >= 0.999 {
+                    farm_color
+                } else {
+                    market_color
+                };
+                (title, detail, pct, col)
+            } else {
+                (
+                    "ALL GOALS COMPLETE (4/4)".to_owned(),
+                    "Expansion milestones reached!".to_owned(),
+                    1.0,
+                    farm_color,
+                )
+            };
+
+        draw_text(
+            &goal_title,
+            rate_box.x + 10.0,
+            rate_box.y + 46.0,
+            13.5,
+            if logistics.progression.all_completed() {
+                farm_color
+            } else {
+                accent_color
             },
         );
+        draw_text(
+            &goal_detail,
+            rate_box.x + 10.0,
+            rate_box.y + 66.0,
+            13.0,
+            muted_color,
+        );
+
+        let prog_x = rate_box.x + 10.0;
+        let prog_y = rate_box.y + 78.0;
+        let prog_w = rate_box.w - 20.0;
+        draw_rectangle(prog_x, prog_y, prog_w, 6.0, Color::new(0.14, 0.19, 0.27, 1.0));
+        if goal_pct > 0.0 {
+            draw_rectangle(
+                prog_x,
+                prog_y,
+                (prog_w * goal_pct).max(3.0),
+                6.0,
+                bar_col,
+            );
+        }
 
         let describe_single_truck = |commodity: CommodityKind,
                                      dest_short: &str,
@@ -899,7 +993,7 @@ fn draw_hud(
             Some((label, col))
         };
 
-        let mut cursor_y = log_y + 115.0;
+        let mut cursor_y = log_y + 149.0;
         for kind in &active_kinds {
             let Some(dest_fac) = logistics.destination_for(*kind) else {
                 continue;
@@ -1139,6 +1233,91 @@ fn draw_hud(
     draw_text(controls_text, bar.x + 11.0, bar.y + 19.0, 14.0, muted_color);
 }
 
+fn format_goal_num(value: f32) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{:.0}", value.round())
+    } else {
+        format!("{:.1}", value)
+    }
+}
+
+fn format_goal_summary(goal: ProgressionGoal) -> String {
+    match (goal.circles_per_minute > 0.0, goal.squares_per_minute > 0.0) {
+        (true, true) => format!(
+            "{} C/m + {} S/m",
+            format_goal_num(goal.circles_per_minute),
+            format_goal_num(goal.squares_per_minute)
+        ),
+        (true, false) => format!("{} Circles/min", format_goal_num(goal.circles_per_minute)),
+        (false, true) => format!("{} Squares/min", format_goal_num(goal.squares_per_minute)),
+        (false, false) => "0/min".to_owned(),
+    }
+}
+
+/// Processes newly reached progression goals, updating the HUD toast notification
+/// and providing the central hook point for future map expansion & feature unlocks.
+fn handle_goal_completions(
+    logistics: &mut LogisticsWorld,
+    goal_banner: &mut Option<(String, f32)>,
+) {
+    let events = logistics.drain_goal_completions();
+    for ev in events {
+        // Hook point for future map-expansion / feature-unlock triggers per goal tier (`ev.goal_index`).
+        let msg = if logistics.progression.all_completed() {
+            format!(
+                "GOAL {}/4 COMPLETE! All progression goals reached!",
+                ev.goal_number
+            )
+        } else if let Some((next_idx, next_goal)) = logistics.progression.active_goal() {
+            format!(
+                "GOAL {} COMPLETE! Next (Goal {}): {}",
+                ev.goal_number,
+                next_idx + 1,
+                format_goal_summary(next_goal)
+            )
+        } else {
+            format!("GOAL {} COMPLETE!", ev.goal_number)
+        };
+        *goal_banner = Some((msg, 5.0));
+    }
+}
+
+fn draw_goal_completion_banner(goal_banner: &Option<(String, f32)>) {
+    let Some((msg, remaining)) = goal_banner.as_ref() else {
+        return;
+    };
+    let alpha = (*remaining / 0.8).clamp(0.0, 1.0);
+    let text_dims = measure_text(msg, None, 16, 1.0);
+    let box_w = (text_dims.width + 34.0).min((screen_width() - 28.0).max(160.0));
+    let box_h = 34.0;
+    let box_x = ((screen_width() - box_w) * 0.5).round();
+    let expand_btn = expand_button_rect();
+    let default_y = (screen_height() - 80.0).max(18.0);
+    let box_y = if box_x + box_w > expand_btn.x - 10.0 {
+        (expand_btn.y - box_h - 10.0).max(18.0)
+    } else {
+        default_y
+    };
+    draw_rectangle(
+        box_x,
+        box_y,
+        box_w,
+        box_h,
+        Color::new(0.06, 0.14, 0.11, 0.94 * alpha),
+    );
+    draw_rectangle_lines(
+        box_x,
+        box_y,
+        box_w,
+        box_h,
+        1.6,
+        Color::new(0.30, 0.96, 0.58, 0.95 * alpha),
+    );
+    let tx = box_x + (box_w - text_dims.width) * 0.5;
+    let ty = box_y + 22.5;
+    draw_text(msg, tx, ty, 16.0, Color::new(0.90, 1.0, 0.94, alpha));
+}
+
 struct StartupSession {
     screen: AppScreen,
     active_seed: String,
@@ -1183,6 +1362,7 @@ fn apply_settings_to_logistics(
         settings.base_loading_speed,
         settings.base_unloading_speed,
     );
+    logistics.apply_goal_settings(settings.goals);
     for (fac_id, saved_rate) in paused_farm_rates {
         if let Some(farm) = logistics.facilities.get_mut(*fac_id) {
             if farm.kind == FacilityKind::Source {
@@ -1333,6 +1513,7 @@ async fn main() {
     let mut autosave_timer = 0.0f32;
     let mut prev_has_hover_hint = false;
     let mut hud_mouse_captured = false;
+    let mut goal_banner: Option<(String, f32)> = None;
 
     loop {
         let frame_dt = get_frame_time().min(MAX_FRAME_DT);
@@ -1385,6 +1566,7 @@ async fn main() {
                             autosave_timer = 0.0;
                             prev_has_hover_hint = false;
                             hud_mouse_captured = false;
+                            goal_banner = None;
                             renderer.invalidate_static_cache();
                             screen = AppScreen::InGame;
                         } else {
@@ -1476,6 +1658,7 @@ async fn main() {
                             settings.base_unloading_speed,
                         );
                         new_sim.set_truck_speed(settings.truck_speed);
+                        new_logistics.apply_goal_settings(settings.goals);
                         graph = new_graph;
                         logistics = new_logistics;
                         sim = new_sim;
@@ -1491,6 +1674,7 @@ async fn main() {
                         time_scale = 1.0;
                         prev_has_hover_hint = false;
                         hud_mouse_captured = false;
+                        goal_banner = None;
                         renderer.invalidate_static_cache();
                         camera_rig.reset(&graph, &logistics);
 
@@ -1704,8 +1888,17 @@ async fn main() {
                     .iter()
                     .zip(prev_settings.production_speeds.iter())
                     .any(|(a, b)| (a - b).abs() > 1e-5);
+                let goals_changed = settings
+                    .goals
+                    .iter()
+                    .zip(prev_settings.goals.iter())
+                    .any(|(a, b)| {
+                        (a.circles_per_minute - b.circles_per_minute).abs() > 1e-5
+                            || (a.squares_per_minute - b.squares_per_minute).abs() > 1e-5
+                    });
                 if settings.storage_capacities != prev_settings.storage_capacities
                     || production_speeds_changed
+                    || goals_changed
                     || (settings.base_loading_speed - prev_settings.base_loading_speed).abs()
                         > 1e-5
                     || (settings.base_unloading_speed - prev_settings.base_unloading_speed).abs()
@@ -1725,6 +1918,10 @@ async fn main() {
                     logistics.credits = logistics
                         .credits
                         .saturating_add(settings_outcome.cheat_money_grant);
+                }
+                if settings_outcome.reset_goal_progress {
+                    logistics.reset_goal_progress();
+                    goal_banner = None;
                 }
 
                 if settings_outcome.return_to_menu {
@@ -1747,6 +1944,7 @@ async fn main() {
                     settings_menu.dismiss();
                     camera_rig.cancel_drag();
                     hud_mouse_captured = false;
+                    goal_banner = None;
                     front_page.clear_transient_state();
                     front_page.set_save_summary(Some(summary));
                     let (pg, pl, mut ps) = generate_world(&new_game_ui.preview_seed);
@@ -1950,6 +2148,13 @@ async fn main() {
                         accumulator = 0.0;
                     }
                 }
+                if let Some((_, remaining)) = goal_banner.as_mut() {
+                    *remaining -= frame_dt;
+                    if *remaining <= 0.0 {
+                        goal_banner = None;
+                    }
+                }
+                handle_goal_completions(&mut logistics, &mut goal_banner);
 
                 // Periodic 10-second autosave while in active gameplay.
                 autosave_timer += frame_dt;
@@ -2004,6 +2209,7 @@ async fn main() {
                     intersection_menu.selected_tool,
                     any_modal_open,
                 );
+                draw_goal_completion_banner(&goal_banner);
                 intersection_menu.draw(any_modal_open || path_editor.is_active());
                 intersection_menu.draw_cursor_badge(
                     hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
@@ -2412,5 +2618,114 @@ mod tests {
         assert!((restored.paused_farm_rates[0].1 - 2.80).abs() < 1e-5);
         assert!((restored.paused_farm_rates[1].1 - 0.90).abs() < 1e-5);
         assert!((restored.sim.truck_speed - 21.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn progression_goals_integrate_with_settings_sim_banner_and_save() {
+        let store = storage::MemoryStorage::new();
+        let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+        let cam = CameraRig::fit_graph_for_viewport(&graph, &logistics, 1280.0, 800.0);
+        let mut paused = Vec::new();
+
+        // Live cheat goal edits apply immediately to logistics progression.
+        let mut settings = GameSettings::default();
+        settings.set_goal_circles(0, 5.0);
+        settings.set_goal_circles(1, 8.0);
+        apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
+        assert!((logistics.progression.goals[0].circles_per_minute - 5.0).abs() < 1e-5);
+        assert!((logistics.progression.goals[1].circles_per_minute - 8.0).abs() < 1e-5);
+
+        // Restore default Goal 1 (3.0 circles/min): verify an initial trip at default 1.15/min
+        // farm speed does not spike to 3.0/min prematurely, then boost production and intersection
+        // flow so real simulated truck deliveries sustain >= 3.0/min and trigger Goal 1.
+        settings.reset_cheats();
+        apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
+        assert!((logistics.progression.goals[0].circles_per_minute - 3.0).abs() < 1e-5);
+
+        let mut goal_banner: Option<(String, f32)> = None;
+        for _ in 0..(60 * 60) {
+            sim.update(&mut graph, &mut logistics, FIXED_DT);
+            handle_goal_completions(&mut logistics, &mut goal_banner);
+            assert!(
+                goal_banner.is_none(),
+                "Goal 1 should not trigger falsely on a single burst during the first 60s"
+            );
+        }
+
+        settings.set_production_speed(0, 6.0);
+        apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
+        logistics.credits = 1000;
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
+        for nid in 0..graph.nodes.len() {
+            apply_intersection_rule_and_clear_claims(
+                &mut graph,
+                &mut sim,
+                nid,
+                TrafficRuleKind::Roundabout,
+            );
+        }
+
+        let mut saw_banner = false;
+        for _ in 0..(360 * 60) {
+            sim.update(&mut graph, &mut logistics, FIXED_DT);
+            handle_goal_completions(&mut logistics, &mut goal_banner);
+            if goal_banner.is_some() {
+                saw_banner = true;
+                break;
+            }
+        }
+        assert!(
+            saw_banner,
+            "expected simulated truck deliveries to complete Goal 1 (3.0 circles/min); rate={}, delivered={}, prod_rate={}, trucks={:?}",
+            logistics.delivery_rate_for(logistics.facilities[logistics.source_id].commodity).circles_per_minute,
+            logistics.destination().total_delivered,
+            logistics.facilities[logistics.source_id].production_rate,
+            sim.truck_summary()
+        );
+        assert!(logistics.progression.completed[0]);
+        assert!(logistics.progression.current_goal_index >= 1);
+
+        save_current_game(
+            &store,
+            DEFAULT_SEED,
+            &cam,
+            false,
+            1.0,
+            &paused,
+            &graph,
+            &logistics,
+            &sim,
+        );
+        let (restored, _) =
+            restore_saved_session(&store, &settings, 1280.0, 800.0).expect("restored");
+        assert_eq!(
+            restored.logistics.progression.completed,
+            logistics.progression.completed
+        );
+        assert_eq!(
+            restored.logistics.progression.current_goal_index,
+            logistics.progression.current_goal_index
+        );
+        for i in 0..4 {
+            assert!(
+                (restored.logistics.progression.goals[i].circles_per_minute
+                    - logistics.progression.goals[i].circles_per_minute)
+                    .abs()
+                    < 1e-5
+            );
+            assert!(
+                (restored.logistics.progression.goals[i].squares_per_minute
+                    - logistics.progression.goals[i].squares_per_minute)
+                    .abs()
+                    < 1e-5
+            );
+        }
+
+        // Verify draining after handle_goal_completions is empty and reset clears progress.
+        assert!(logistics.drain_goal_completions().is_empty());
+        logistics.reset_goal_progress();
+        assert_eq!(logistics.progression.completed, [false; 4]);
+        assert_eq!(logistics.progression.current_goal_index, 0);
     }
 }

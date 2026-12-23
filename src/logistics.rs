@@ -1,6 +1,6 @@
 //! Logistics facilities (Source Farms & Destination Markets), cargo commodities,
-//! loading/unloading bays, 10-second delivery rate telemetry, node upgrades,
-//! and route definitions.
+//! loading/unloading bays, smoothed per-minute delivery rate telemetry, progression goals,
+//! node upgrades, and route definitions.
 
 use macroquad::math::Vec2;
 
@@ -51,8 +51,36 @@ pub type RouteId = usize;
 /// 2. Waiting at a Destination bay when a truck arrives with zero cargo.
 pub const BAY_TIMEOUT_SECONDS: f32 = 10.0;
 
-/// Sampling window (seconds) for calculating destination delivery throughput (circles/min).
-pub const DELIVERY_RATE_WINDOW_SECONDS: f32 = 10.0;
+/// Primary exponential time constant (seconds) for smoothing discrete truck delivery bursts.
+pub const DELIVERY_RATE_PRIMARY_TAU_SECONDS: f32 = 60.0;
+/// Secondary smoothing time constant (seconds) producing a ripple-free per-minute readout.
+pub const DELIVERY_RATE_SMOOTH_TAU_SECONDS: f32 = 30.0;
+
+/// Minimum configurable per-minute delivery rate target for any progression goal tier.
+pub const MIN_GOAL_RATE: f32 = 0.0;
+/// Maximum configurable per-minute delivery rate target for any progression goal tier.
+pub const MAX_GOAL_RATE: f32 = 100.0;
+
+/// Default multi-tier progression goals (Goals 1-4): starts at 3 circles/min and scales up,
+/// introducing square deliveries in later tiers.
+pub const DEFAULT_PROGRESSION_GOALS: [ProgressionGoal; 4] = [
+    ProgressionGoal {
+        circles_per_minute: 3.0,
+        squares_per_minute: 0.0,
+    },
+    ProgressionGoal {
+        circles_per_minute: 6.0,
+        squares_per_minute: 0.0,
+    },
+    ProgressionGoal {
+        circles_per_minute: 9.0,
+        squares_per_minute: 3.0,
+    },
+    ProgressionGoal {
+        circles_per_minute: 12.0,
+        squares_per_minute: 6.0,
+    },
+];
 
 /// Number of truck bays a facility starts with at Level 1.
 pub const INITIAL_FACILITY_BAYS: usize = 1;
@@ -172,71 +200,225 @@ impl BaySlot {
     }
 }
 
-/// Calculates destination delivery throughput (circles per minute) every 10 simulated seconds.
+/// Tracks destination delivery throughput (items per minute) using a two-stage continuous
+/// exponential moving average (~60s-90s response) so batch truck unloadings converge cleanly
+/// to the true per-minute delivery rate without spiking or dropping to zero between round trips.
 #[derive(Clone, Copy, Debug)]
 pub struct DeliveryRateTracker {
-    pub window_seconds: f32,
-    /// Elapsed simulated seconds in the active 10s window `[0, window_seconds)`.
-    pub elapsed: f32,
-    /// Items accepted during the current in-progress 10s window.
-    pub current_window_count: u32,
-    /// Items accepted during the most recently completed 10s window.
-    pub last_window_count: u32,
-    /// Delivery rate in circles/minute computed at the end of each 10s window.
+    /// Primary leaky-integrator time constant (seconds).
+    pub primary_tau_seconds: f32,
+    /// Secondary smoothing filter time constant (seconds).
+    pub smoothing_tau_seconds: f32,
+    /// First-stage impulse-filtered rate (items/minute).
+    pub fast_rate: f32,
+    /// Smoothed delivery throughput in items/minute.
     pub circles_per_minute: f32,
-    /// Total number of completed 10s sampling windows.
-    pub completed_windows: u64,
+    /// Total items recorded by this tracker.
+    pub total_recorded: u64,
 }
 
 impl Default for DeliveryRateTracker {
     fn default() -> Self {
-        Self::new(DELIVERY_RATE_WINDOW_SECONDS)
+        Self::new(
+            DELIVERY_RATE_PRIMARY_TAU_SECONDS,
+            DELIVERY_RATE_SMOOTH_TAU_SECONDS,
+        )
     }
 }
 
 impl DeliveryRateTracker {
-    pub fn new(window_seconds: f32) -> Self {
+    pub fn new(primary_tau_seconds: f32, smoothing_tau_seconds: f32) -> Self {
         Self {
-            window_seconds: window_seconds.max(1.0),
-            elapsed: 0.0,
-            current_window_count: 0,
-            last_window_count: 0,
+            primary_tau_seconds: primary_tau_seconds.max(1.0),
+            smoothing_tau_seconds: smoothing_tau_seconds.max(0.5),
+            fast_rate: 0.0,
             circles_per_minute: 0.0,
-            completed_windows: 0,
+            total_recorded: 0,
         }
     }
 
-    /// Records `count` delivered items into the active 10s measurement window.
-    pub fn record_delivery(&mut self, count: u32) {
-        self.current_window_count = self.current_window_count.saturating_add(count);
+    /// Reconstructs a smoothed tracker pre-seeded at `steady_rate_per_min` (e.g. legacy save migration).
+    pub fn from_steady_rate(steady_rate_per_min: f32) -> Self {
+        let rate = if steady_rate_per_min.is_finite() && steady_rate_per_min > 0.0 {
+            steady_rate_per_min
+        } else {
+            0.0
+        };
+        Self {
+            primary_tau_seconds: DELIVERY_RATE_PRIMARY_TAU_SECONDS,
+            smoothing_tau_seconds: DELIVERY_RATE_SMOOTH_TAU_SECONDS,
+            fast_rate: rate,
+            circles_per_minute: rate,
+            total_recorded: 0,
+        }
     }
 
-    /// Advances the 10s sampling clock by `dt` seconds and recalculates circles/min on rollover.
-    pub fn update(&mut self, dt: f32) {
-        if dt <= 0.0 {
+    /// Records `count` delivered items into the smoothed per-minute estimator.
+    pub fn record_delivery(&mut self, count: u32) {
+        if count == 0 {
             return;
         }
-        self.elapsed += dt;
-        while self.elapsed >= self.window_seconds {
-            self.elapsed -= self.window_seconds;
-            self.last_window_count = self.current_window_count;
-            self.circles_per_minute =
-                self.current_window_count as f32 * (60.0 / self.window_seconds);
-            self.current_window_count = 0;
-            self.completed_windows = self.completed_windows.saturating_add(1);
+        self.total_recorded = self.total_recorded.saturating_add(count as u64);
+        self.fast_rate += count as f32 * (60.0 / self.primary_tau_seconds.max(1.0));
+    }
+
+    /// Advances the two-stage exponential moving average by `dt` simulated seconds.
+    pub fn update(&mut self, dt: f32) {
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        let tau1 = self.primary_tau_seconds.max(1.0);
+        let tau2 = self.smoothing_tau_seconds.max(0.5);
+        let d1 = (-dt / tau1).exp();
+        self.fast_rate *= d1;
+        let d2 = (-dt / tau2).exp();
+        let alpha2 = -(-dt / tau2).exp_m1();
+        self.circles_per_minute = (self.circles_per_minute * d2 + self.fast_rate * alpha2).max(0.0);
+    }
+}
+
+/// Target delivery throughput (items/minute) required to complete a single progression goal tier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressionGoal {
+    pub circles_per_minute: f32,
+    pub squares_per_minute: f32,
+}
+
+impl ProgressionGoal {
+    pub fn clamped(self) -> Self {
+        let clamp_rate = |v: f32| {
+            if v.is_finite() {
+                v.clamp(MIN_GOAL_RATE, MAX_GOAL_RATE)
+            } else {
+                MIN_GOAL_RATE
+            }
+        };
+        Self {
+            circles_per_minute: clamp_rate(self.circles_per_minute),
+            squares_per_minute: clamp_rate(self.squares_per_minute),
         }
     }
 
-    /// Remaining seconds until the next 10s delivery rate recalculation.
     #[inline]
-    pub fn seconds_until_next_calc(&self) -> f32 {
-        (self.window_seconds - self.elapsed).max(0.0)
+    pub fn is_met(&self, circle_rate: f32, square_rate: f32) -> bool {
+        let c_ok = self.circles_per_minute <= 0.0 || circle_rate + 1e-4 >= self.circles_per_minute;
+        let s_ok = self.squares_per_minute <= 0.0 || square_rate + 1e-4 >= self.squares_per_minute;
+        c_ok && s_ok
     }
 
-    /// Normalized progress `[0..1]` through the active 10s window.
+    /// Normalized `[0..1]` completion progress toward this goal across required commodities.
+    pub fn progress(&self, circle_rate: f32, square_rate: f32) -> f32 {
+        let c_req = self.circles_per_minute > 0.0;
+        let s_req = self.squares_per_minute > 0.0;
+        let c_frac = if c_req {
+            (circle_rate / self.circles_per_minute).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let s_frac = if s_req {
+            (square_rate / self.squares_per_minute).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        match (c_req, s_req) {
+            (true, true) => c_frac.min(s_frac),
+            (true, false) => c_frac,
+            (false, true) => s_frac,
+            (false, false) => 1.0,
+        }
+    }
+}
+
+/// Event emitted whenever a progression goal tier is reached.
+/// Future map-expansion and feature-unlock systems can consume these events directly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoalCompletedEvent {
+    pub goal_index: usize,
+    pub goal_number: usize,
+    pub goal: ProgressionGoal,
+    pub circle_rate: f32,
+    pub square_rate: f32,
+}
+
+/// Tracks multi-tier progression goals (`Goal 1-4`) and exposes completion hooks
+/// for future map expansion and feature unlocks.
+#[derive(Clone, Debug)]
+pub struct GoalProgression {
+    pub goals: [ProgressionGoal; 4],
+    pub completed: [bool; 4],
+    pub current_goal_index: usize,
+    pub pending_events: Vec<GoalCompletedEvent>,
+}
+
+impl Default for GoalProgression {
+    fn default() -> Self {
+        Self::new(DEFAULT_PROGRESSION_GOALS)
+    }
+}
+
+impl GoalProgression {
+    pub fn new(goals: [ProgressionGoal; 4]) -> Self {
+        Self {
+            goals: goals.map(ProgressionGoal::clamped),
+            completed: [false; 4],
+            current_goal_index: 0,
+            pending_events: Vec::new(),
+        }
+    }
+
+    pub fn set_goals(&mut self, goals: [ProgressionGoal; 4]) {
+        self.goals = goals.map(ProgressionGoal::clamped);
+    }
+
+    pub fn reset_progress(&mut self) {
+        self.completed = [false; 4];
+        self.current_goal_index = 0;
+        self.pending_events.clear();
+    }
+
     #[inline]
-    pub fn window_progress(&self) -> f32 {
-        (self.elapsed / self.window_seconds).clamp(0.0, 1.0)
+    pub fn active_goal(&self) -> Option<(usize, ProgressionGoal)> {
+        self.goals
+            .get(self.current_goal_index)
+            .copied()
+            .map(|g| (self.current_goal_index, g))
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn completed_count(&self) -> usize {
+        self.completed.iter().filter(|&&done| done).count()
+    }
+
+    #[inline]
+    pub fn all_completed(&self) -> bool {
+        self.current_goal_index >= self.goals.len()
+    }
+
+    /// Evaluates active goal tiers against current smoothed rates, advancing completed tiers
+    /// and queueing [`GoalCompletedEvent`] notifications.
+    pub fn evaluate(&mut self, circle_rate: f32, square_rate: f32) {
+        while self.current_goal_index < self.goals.len() {
+            let idx = self.current_goal_index;
+            let goal = self.goals[idx];
+            if goal.is_met(circle_rate, square_rate) {
+                self.completed[idx] = true;
+                self.pending_events.push(GoalCompletedEvent {
+                    goal_index: idx,
+                    goal_number: idx + 1,
+                    goal,
+                    circle_rate,
+                    square_rate,
+                });
+                self.current_goal_index += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn drain_events(&mut self) -> Vec<GoalCompletedEvent> {
+        std::mem::take(&mut self.pending_events)
     }
 }
 
@@ -675,7 +857,8 @@ impl LogisticsFacility {
     }
 }
 
-/// Container holding all logistics facilities, routes, economy credits, and 10s delivery rates.
+/// Container holding all logistics facilities, routes, economy credits, smoothed delivery rates,
+/// and multi-tier progression goals.
 #[derive(Clone, Debug)]
 pub struct LogisticsWorld {
     pub facilities: Vec<LogisticsFacility>,
@@ -704,10 +887,12 @@ pub struct LogisticsWorld {
     pub base_loading_speed: f32,
     /// Configured base Market/Station unloading rate per bay (items/s) before node upgrades.
     pub base_unloading_speed: f32,
-    /// Circle destination throughput tracker calculated every 10 simulated seconds.
+    /// Circle destination throughput tracker (smoothed items/minute).
     pub delivery_rate: DeliveryRateTracker,
-    /// Square destination (Train Station) throughput tracker calculated every 10 simulated seconds.
+    /// Square destination (Train Station) throughput tracker (smoothed items/minute).
     pub square_delivery_rate: DeliveryRateTracker,
+    /// Active multi-tier progression goals (Goals 1-4) and completion event queue.
+    pub progression: GoalProgression,
     cached_graph_revision: u64,
 }
 
@@ -991,6 +1176,7 @@ impl LogisticsWorld {
             base_unloading_speed,
             delivery_rate: DeliveryRateTracker::default(),
             square_delivery_rate: DeliveryRateTracker::default(),
+            progression: GoalProgression::default(),
             cached_graph_revision: graph.geometry_revision,
         }
     }
@@ -1284,6 +1470,21 @@ impl LogisticsWorld {
         }
     }
 
+    /// Updates configured progression goal targets live without resetting completed tiers.
+    pub fn apply_goal_settings(&mut self, goals: [ProgressionGoal; 4]) {
+        self.progression.set_goals(goals);
+    }
+
+    /// Resets completed goal progress back to Goal 1.
+    pub fn reset_goal_progress(&mut self) {
+        self.progression.reset_progress();
+    }
+
+    /// Drains newly completed goal events for HUD notifications and future map expansion hooks.
+    pub fn drain_goal_completions(&mut self) -> Vec<GoalCompletedEvent> {
+        self.progression.drain_events()
+    }
+
     #[inline]
     #[allow(dead_code)]
     pub fn source(&self) -> &LogisticsFacility {
@@ -1350,8 +1551,8 @@ impl LogisticsWorld {
         }
     }
 
-    /// Accepts a single delivered item at `dest_id`, updates the matching 10s delivery rate window,
-    /// and awards delivery credits without storing inventory at the destination.
+    /// Accepts a single delivered item at `dest_id`, records it in the smoothed delivery rate
+    /// tracker, and awards delivery credits without storing inventory at the destination.
     pub fn deliver_item_to(&mut self, dest_id: FacilityId) {
         if let Some(dest) = self.facilities.get_mut(dest_id) {
             let commodity = dest.commodity;
@@ -1370,7 +1571,7 @@ impl LogisticsWorld {
     }
 
     /// Recomputes cached shortest-path fields if `graph` topology changed, advances production,
-    /// and steps the 10-second delivery rate windows.
+    /// steps the smoothed delivery rate trackers, and evaluates progression goals.
     pub fn update(&mut self, graph: &RoadGraph, dt: f32) {
         if self.cached_graph_revision != graph.geometry_revision {
             for facility in &mut self.facilities {
@@ -1402,6 +1603,10 @@ impl LogisticsWorld {
 
         self.delivery_rate.update(dt);
         self.square_delivery_rate.update(dt);
+        self.progression.evaluate(
+            self.delivery_rate.circles_per_minute,
+            self.square_delivery_rate.circles_per_minute,
+        );
     }
 
     /// Returns whether a grid city block `(c, r)` is occupied by a logistics facility.
@@ -2083,7 +2288,7 @@ mod tests {
     }
 
     #[test]
-    fn market_accepts_items_without_inventory_and_tracks_10s_delivery_rate() {
+    fn market_accepts_items_without_inventory_and_smooths_delivery_rate() {
         let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         let mut world = LogisticsWorld::new_farm_and_market(&graph);
         let dest_id = world.dest_id;
@@ -2092,7 +2297,7 @@ mod tests {
         assert_eq!(world.destination().inventory, 0);
         assert_eq!(world.destination().max_inventory, 0);
 
-        // Deliver 5 circles during the first 10-second window.
+        // Deliver a burst of 5 circles immediately: rate does NOT jump to 30/min.
         for _ in 0..5 {
             world.deliver_item_to(dest_id);
         }
@@ -2100,32 +2305,132 @@ mod tests {
         assert_eq!(world.destination().inventory, 0);
         assert_eq!(world.destination().max_inventory, 0);
         assert_eq!(world.credits, start_credits + 5 * BASE_CIRCLE_PAYOUT);
-        // Rate hasn't recalculated yet before the 10s boundary.
+        assert_eq!(world.delivery_rate.total_recorded, 5);
         assert_eq!(world.delivery_rate.circles_per_minute, 0.0);
 
-        // Advance 9.9 seconds -> still inside first 10s window.
+        // Over 90s with no further deliveries, smoothed rate peaks gently (~2.5/min) without ever
+        // spiking to 30/min or snapping immediately to 0/min 10s later.
         let dt = 1.0 / 60.0;
-        for _ in 0..594 {
+        let mut peak = 0.0f32;
+        for step in 0..(90 * 60) {
             world.update(&graph, dt);
+            peak = peak.max(world.delivery_rate.circles_per_minute);
+            if step == 15 * 60 {
+                assert!(
+                    world.delivery_rate.circles_per_minute > 1.0,
+                    "Smoothed rate should stay non-zero between truck trips"
+                );
+            }
         }
-        assert_eq!(world.delivery_rate.completed_windows, 0);
+        assert!(
+            peak > 2.0 && peak < 3.0,
+            "Expected single 5-circle burst peak around ~2.5/min (not 30/min), got {peak}"
+        );
 
-        // Cross the 10s boundary -> 5 circles in 10s = 30.0 circles/min.
-        for _ in 0..10 {
-            world.update(&graph, dt);
+        // Periodic truck deliveries of 5 circles every 75s (true rate = 4.0/min) converge
+        // cleanly around 4.0/min without dipping to 0 between trips.
+        let mut world2 = LogisticsWorld::new_farm_and_market(&graph);
+        let dest2 = world2.dest_id;
+        for sec in 0..600 {
+            if sec % 75 == 45 {
+                for _ in 0..5 {
+                    world2.deliver_item_to(dest2);
+                }
+            }
+            for _ in 0..60 {
+                world2.update(&graph, dt);
+            }
+            if sec >= 300 {
+                let r = world2.delivery_rate.circles_per_minute;
+                assert!(
+                    (2.8..=4.8).contains(&r),
+                    "Expected steady smoothed rate near 4.0/min at t={sec}s, got {r}"
+                );
+            }
         }
-        assert_eq!(world.delivery_rate.completed_windows, 1);
-        assert!((world.delivery_rate.circles_per_minute - 30.0).abs() < 1e-4);
-        assert_eq!(world.delivery_rate.current_window_count, 0);
+    }
 
-        // Second 10s window with 2 deliveries -> 12.0 circles/min.
-        world.deliver_item_to(dest_id);
-        world.deliver_item_to(dest_id);
-        for _ in 0..600 {
+    #[test]
+    fn smoothed_rate_converges_to_constant_delivery_stream_and_decays_to_zero() {
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_farm_and_market(&graph);
+        let dest_id = world.dest_id;
+        let dt = 1.0 / 60.0;
+
+        // Deliver 6 circles/min (1 every 10s) for 6 minutes -> converges near 6.0/min.
+        for sec in 0..360 {
+            if sec % 10 == 0 {
+                world.deliver_item_to(dest_id);
+            }
+            for _ in 0..60 {
+                world.update(&graph, dt);
+            }
+        }
+        let steady = world.delivery_rate.circles_per_minute;
+        assert!(
+            (steady - 6.0).abs() < 0.45,
+            "Expected convergence near 6.0/min, got {steady}"
+        );
+
+        // Stop deliveries for 6 minutes -> decays cleanly below 0.25/min.
+        for _ in 0..(360 * 60) {
             world.update(&graph, dt);
         }
-        assert_eq!(world.delivery_rate.completed_windows, 2);
-        assert!((world.delivery_rate.circles_per_minute - 12.0).abs() < 1e-4);
+        assert!(
+            world.delivery_rate.circles_per_minute < 0.25,
+            "Expected rate decay near 0 after stoppage, got {}",
+            world.delivery_rate.circles_per_minute
+        );
+    }
+
+    #[test]
+    fn progression_goals_advance_through_four_tiers_and_emit_completion_events() {
+        let mut prog = GoalProgression::default();
+        assert_eq!(prog.active_goal(), Some((0, DEFAULT_PROGRESSION_GOALS[0])));
+        assert_eq!(prog.completed_count(), 0);
+        assert!(!prog.all_completed());
+
+        // Reaching 2.9 circles/min does not complete Goal 1 (3.0/min).
+        prog.evaluate(2.9, 5.0);
+        assert_eq!(prog.current_goal_index, 0);
+        assert!(prog.drain_events().is_empty());
+
+        // Reaching 3.1 circles/min completes Goal 1 and advances to Goal 2 (6.0/min).
+        prog.evaluate(3.1, 0.0);
+        let ev1 = prog.drain_events();
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].goal_index, 0);
+        assert_eq!(ev1[0].goal_number, 1);
+        assert_eq!(prog.current_goal_index, 1);
+        assert!(prog.completed[0]);
+
+        // Goal 3 requires both Circles (9.0) AND Squares (3.0): 9.5 circles with 1.0 squares waits at Goal 3.
+        prog.evaluate(9.5, 1.0);
+        let ev2 = prog.drain_events();
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].goal_index, 1);
+        assert_eq!(prog.current_goal_index, 2);
+
+        // Hitting 3.2 squares completes Goal 3 and stops at Goal 4 (12C / 6S).
+        prog.evaluate(9.5, 3.2);
+        let ev3 = prog.drain_events();
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev3[0].goal_index, 2);
+        assert_eq!(prog.current_goal_index, 3);
+
+        // Live Cheats override lowers Goal 4 -> completes Goal 4 on next evaluation.
+        let mut custom = prog.goals;
+        custom[3] = ProgressionGoal {
+            circles_per_minute: 8.0,
+            squares_per_minute: 3.0,
+        };
+        prog.set_goals(custom);
+        prog.evaluate(9.5, 3.2);
+        let ev4 = prog.drain_events();
+        assert_eq!(ev4.len(), 1);
+        assert_eq!(ev4[0].goal_index, 3);
+        assert!(prog.all_completed());
+        assert_eq!(prog.completed_count(), 4);
     }
 
     #[test]
@@ -2308,8 +2613,9 @@ mod tests {
             world.deliver_item_to(station_id);
             assert_eq!(world.credits, credits_before + BASE_SQUARE_PAYOUT);
             assert_eq!(world.facilities[station_id].total_delivered, 1);
-            assert_eq!(world.square_delivery_rate.current_window_count, 1);
-            assert_eq!(world.delivery_rate.current_window_count, 0);
+            assert_eq!(world.square_delivery_rate.total_recorded, 1);
+            assert!(world.square_delivery_rate.fast_rate > 0.0);
+            assert_eq!(world.delivery_rate.total_recorded, 0);
 
             world.credits = 500;
             assert!(world.buy_upgrade(station_id, NodeUpgradeKind::SalePayout, &mut graph));
