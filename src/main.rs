@@ -244,7 +244,7 @@ impl CameraRig {
         let span = max_b - min_b;
         let fit_w = (sw * 0.76) / span.x.max(1.0);
         let fit_h = (sh * 0.66) / span.y.max(1.0);
-        let ppm = fit_w.min(fit_h).clamp(0.50, 5.0);
+        let ppm = fit_w.min(fit_h).clamp(0.38, 5.0);
 
         Self {
             target: (min_b + max_b) * 0.5,

@@ -1199,19 +1199,22 @@ impl LogisticsWorld {
         self.next_expansion_commodity().is_some()
     }
 
-    /// Unlocks a connected map region off the clearest perimeter expansion stub and places
+    /// Unlocks a connected map region off a clear perimeter expansion stub and places
     /// 1 new Source (`<Commodity> Farm 1`) and 1 new Destination (`Circle Market` / `Train Station`)
-    /// connected by a new route starting at 0 trucks. Returns `false` if already expanded or no
-    /// clear region fits.
+    /// so the resulting supply route spans across the existing city network and crosses
+    /// existing traffic corridors (often anchoring an endpoint within an open interior block).
+    /// Returns `false` if already expanded or no clear region fits.
     pub fn expand_for_region(&mut self, graph: &mut RoadGraph) -> bool {
         let Some(new_commodity) = self.next_expansion_commodity() else {
             return false;
         };
 
+        let old_node_count = graph.nodes.len();
         let blocked_zones: Vec<BlockedFacilityZone> = self
             .facilities
             .iter()
             .map(|f| BlockedFacilityZone {
+                host_node: f.host_node,
                 center: f.block_center,
                 host_pos: f.host_position,
                 gate_pos: f.gate_center(),
@@ -1224,86 +1227,233 @@ impl LogisticsWorld {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ graph.seed;
 
-        let mut best_plan = None;
+        let mut candidate_plans: Vec<crate::road_graph::PlannedExpansion> = Vec::new();
         for stub_idx in 0..graph.expansion_stubs.len() {
             if let Some(plan) =
                 graph.try_plan_expansion_from_stub(stub_idx, &blocked_zones, expansion_salt)
             {
-                let replace = best_plan
-                    .as_ref()
-                    .is_none_or(|b: &crate::road_graph::PlannedExpansion| {
-                        plan.clearance_score > b.clearance_score
-                    });
-                if replace {
-                    best_plan = Some(plan);
-                }
+                candidate_plans.push(plan);
             }
         }
-
-        let Some(plan) = best_plan else {
+        if candidate_plans.is_empty() {
             return false;
-        };
+        }
+        candidate_plans.sort_by(|a, b| b.clearance_score.total_cmp(&a.clearance_score));
 
-        let expanded = graph.apply_expansion(plan);
         let block_size = self.facilities.first().map_or(70.0, |f| f.block_size);
-
         let mut base_placed_pads: Vec<(Vec2, f32, NodeId)> = self
             .facilities
             .iter()
             .map(|f| (f.block_center, f.block_size, f.host_node))
             .collect();
+        let mut occupied_hosts = vec![false; old_node_count];
+        for f in &self.facilities {
+            if let Some(slot) = occupied_hosts.get_mut(f.host_node) {
+                *slot = true;
+            }
+        }
 
-        // Pick two well-separated nodes inside the newly unlocked region (preferring the outer
-        // frontier nodes so pads never crowd the gateway junction or existing city).
-        let candidates: Vec<NodeId> = if expanded.new_nodes.len() >= 3 {
-            expanded.new_nodes[1..].to_vec()
-        } else {
-            expanded.new_nodes.clone()
-        };
+        // Precompute intersections and edges traversed by active routes before expanding.
+        let mut existing_route_nodes = vec![false; old_node_count];
+        let mut existing_route_edges: std::collections::BTreeSet<(NodeId, NodeId)> =
+            std::collections::BTreeSet::new();
+        for route in &self.routes {
+            if !route.to_dest_path.is_empty() || !route.to_source_path.is_empty() {
+                for &rid in route.to_dest_path.iter().chain(route.to_source_path.iter()) {
+                    if let Some(edge) = graph.edges.get(rid) {
+                        if let Some(slot) = existing_route_nodes.get_mut(edge.start_node) {
+                            *slot = true;
+                        }
+                        if let Some(slot) = existing_route_nodes.get_mut(edge.end_node) {
+                            *slot = true;
+                        }
+                        existing_route_edges.insert((
+                            edge.start_node.min(edge.end_node),
+                            edge.start_node.max(edge.end_node),
+                        ));
+                    }
+                }
+            } else {
+                let s_host = self.facilities[route.source_id].host_node;
+                let d_host = self.facilities[route.dest_id].host_node;
+                if let Some(path) = shortest_path_nodes(graph, s_host, d_host) {
+                    for &nid in &path {
+                        if let Some(slot) = existing_route_nodes.get_mut(nid) {
+                            *slot = true;
+                        }
+                    }
+                    for w in path.windows(2) {
+                        existing_route_edges.insert((w[0].min(w[1]), w[0].max(w[1])));
+                    }
+                }
+            }
+        }
 
-        let mut best_pair: Option<(NodeId, Vec2, NodeId, Vec2, f32)> = None;
-        for &u in &candidates {
-            let src_center =
-                find_clear_facility_center(graph, u, block_size, true, &base_placed_pads);
-            let mut with_src = base_placed_pads.clone();
-            with_src.push((src_center, block_size, u));
+        let prefer_new_source = ((graph.seed
+            ^ (self.expansion_count as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+            & 1)
+            == 0;
 
-            for &v in &candidates {
-                if u == v {
+        let mut best_choice: Option<(
+            f32,
+            crate::road_graph::PlannedExpansion,
+            NodeId,
+            Vec2,
+            NodeId,
+            Vec2,
+        )> = None;
+
+        for plan in candidate_plans.iter().take(4) {
+            let mut cand_graph = graph.clone();
+            let expanded = cand_graph.apply_expansion(plan.clone());
+            let total_nodes = cand_graph.nodes.len();
+
+            // Cache strict clear placement per unoccupied intersection (preferring interior
+            // block pockets on existing-map nodes so facilities can appear inside the city).
+            let mut node_placements: Vec<Option<(Vec2, f32)>> = vec![None; total_nodes];
+            for (nid, slot) in node_placements.iter_mut().enumerate() {
+                if nid < old_node_count && occupied_hosts[nid] {
                     continue;
                 }
-                let dst_center =
-                    find_clear_facility_center(graph, v, block_size, false, &with_src);
-                let pad_dist = src_center.distance(dst_center);
-                let min_pair_sep = block_size * 1.42 + 12.0;
-                if pad_dist < min_pair_sep {
-                    continue;
-                }
-                let frontier_bonus = if expanded
-                    .new_nodes
-                    .len()
-                    >= 5
-                    && (u == expanded.new_nodes[3] || u == expanded.new_nodes[4])
-                    && (v == expanded.new_nodes[3] || v == expanded.new_nodes[4])
-                {
-                    40.0
+                let pref = if nid < old_node_count {
+                    Some(true)
                 } else {
-                    0.0
+                    None
                 };
-                let score = pad_dist + frontier_bonus;
-                if best_pair
-                    .as_ref()
-                    .is_none_or(|(_, _, _, _, best_s)| score > *best_s)
-                {
-                    best_pair = Some((u, src_center, v, dst_center, score));
+                *slot = try_find_clear_facility_center(
+                    &cand_graph,
+                    nid,
+                    block_size,
+                    false,
+                    &base_placed_pads,
+                    pref,
+                );
+            }
+
+            let frontier_anchor = expanded.new_nodes.first().copied();
+
+            for (u, u_opt) in node_placements.iter().enumerate() {
+                let Some((u_center, u_int)) = *u_opt else {
+                    continue;
+                };
+                let mut with_u_cache: Option<Vec<(Vec2, f32, NodeId)>> = None;
+
+                for (v, v_opt) in node_placements.iter().enumerate() {
+                    if u == v {
+                        continue;
+                    }
+                    let Some((v_center_cand, v_int_cand)) = *v_opt else {
+                        continue;
+                    };
+
+                    let (v_center, v_int) =
+                        if pads_pair_clear(&cand_graph, u, u_center, v, v_center_cand, block_size) {
+                            (v_center_cand, v_int_cand)
+                        } else {
+                            let with_u = with_u_cache.get_or_insert_with(|| {
+                                let mut pads = base_placed_pads.clone();
+                                pads.push((u_center, block_size, u));
+                                pads
+                            });
+                            let pref_v = if v < old_node_count { Some(true) } else { None };
+                            if let Some(res_v) = try_find_clear_facility_center(
+                                &cand_graph,
+                                v,
+                                block_size,
+                                false,
+                                with_u,
+                                pref_v,
+                            ) {
+                                res_v
+                            } else {
+                                continue;
+                            }
+                        };
+
+                    let Some(path) = shortest_path_nodes(&cand_graph, u, v) else {
+                        continue;
+                    };
+
+                    let u_new = u >= old_node_count;
+                    let v_new = v >= old_node_count;
+                    let crosses_boundary = u_new ^ v_new;
+
+                    let crossed_existing_nodes =
+                        path.iter().filter(|&&nid| nid < old_node_count).count();
+                    let shared_traffic_nodes = path
+                        .iter()
+                        .filter(|&&nid| {
+                            nid < old_node_count && existing_route_nodes[nid]
+                        })
+                        .count();
+                    let shared_traffic_edges = path
+                        .windows(2)
+                        .filter(|w| {
+                            existing_route_edges.contains(&(w[0].min(w[1]), w[0].max(w[1])))
+                        })
+                        .count();
+
+                    let interior_bonus = if !u_new {
+                        u_int.max(-0.2) * 90.0
+                    } else {
+                        0.0
+                    } + if !v_new {
+                        v_int.max(-0.2) * 90.0
+                    } else {
+                        0.0
+                    };
+
+                    let frontier_bonus = if (u_new && Some(u) != frontier_anchor)
+                        || (v_new && Some(v) != frontier_anchor)
+                    {
+                        35.0
+                    } else {
+                        0.0
+                    };
+                    let role_parity_bonus = if crosses_boundary && (u_new == prefer_new_source) {
+                        75.0
+                    } else {
+                        0.0
+                    };
+                    let hops = path.len().saturating_sub(1);
+                    let hop_score = if hops < 3 {
+                        -350.0
+                    } else {
+                        (hops.min(7) as f32) * 40.0
+                    };
+
+                    let score = if crosses_boundary { 1400.0 } else { 0.0 }
+                        + crossed_existing_nodes as f32 * 160.0
+                        + shared_traffic_nodes as f32 * 145.0
+                        + shared_traffic_edges as f32 * 130.0
+                        + interior_bonus
+                        + frontier_bonus
+                        + role_parity_bonus
+                        + hop_score
+                        + plan.clearance_score * 0.25;
+
+                    if best_choice
+                        .as_ref()
+                        .is_none_or(|(best_s, _, _, _, _, _)| score > *best_s)
+                    {
+                        best_choice = Some((score, plan.clone(), u, u_center, v, v_center));
+                    }
                 }
             }
         }
 
         let (src_host, src_center, dst_host, dst_center) =
-            if let Some((u, sc, v, dc, _)) = best_pair {
+            if let Some((_, best_plan, u, sc, v, dc)) = best_choice {
+                graph.apply_expansion(best_plan);
                 (u, sc, v, dc)
             } else {
+                let fallback_plan = candidate_plans.into_iter().next().unwrap();
+                let expanded = graph.apply_expansion(fallback_plan);
+                let candidates: Vec<NodeId> = if expanded.new_nodes.len() >= 3 {
+                    expanded.new_nodes[1..].to_vec()
+                } else {
+                    expanded.new_nodes.clone()
+                };
                 let u = *candidates.last().unwrap_or(&0);
                 let v = *candidates.first().unwrap_or(&0);
                 let sc =
@@ -2084,18 +2234,68 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
     (src1, best_src2, dst)
 }
 
-/// Searches around `host_node` for an oriented facility pad center and driveway clear of all
-/// roads, off-map stubs, intersection nodes, and previously placed facility pads.
-fn find_clear_facility_center(
+/// Returns a deterministic shortest-path vertex sequence from `start` to `goal` using
+/// canonical shortest road distance matching [`RoadGraph::shortest_path_by_distance`].
+fn shortest_path_nodes(graph: &RoadGraph, start: NodeId, goal: NodeId) -> Option<Vec<NodeId>> {
+    if start >= graph.nodes.len() || goal >= graph.nodes.len() {
+        return None;
+    }
+    if start == goal {
+        return Some(vec![start]);
+    }
+    let road_ids = graph.shortest_path_by_distance(start, goal)?;
+    let mut path = Vec::with_capacity(road_ids.len() + 1);
+    path.push(start);
+    for rid in road_ids {
+        path.push(graph.edges[rid].end_node);
+    }
+    Some(path)
+}
+
+/// Returns true if two `(host, center)` facility pads & driveways are mutually clear of one another.
+fn pads_pair_clear(
+    graph: &RoadGraph,
+    host_a: NodeId,
+    center_a: Vec2,
+    host_b: NodeId,
+    center_b: Vec2,
+    block_size: f32,
+) -> bool {
+    let half = block_size * 0.5;
+    let diag_sep = block_size * 1.42 + 12.0;
+    if center_a.distance_squared(center_b) < diag_sep * diag_sep {
+        return false;
+    }
+    let axis_sep = block_size + 10.0;
+    if (center_a.x - center_b.x).abs() < axis_sep && (center_a.y - center_b.y).abs() < axis_sep {
+        return false;
+    }
+    let pos_a = graph.nodes[host_a].position;
+    let pos_b = graph.nodes[host_b].position;
+    let gate_a = center_a - (center_a - pos_a).normalize_or_zero() * half;
+    let gate_b = center_b - (center_b - pos_b).normalize_or_zero() * half;
+    let dw_clear = (half * 1.42 + 8.0).powi(2);
+    point_segment_dist_sq(center_b, pos_a, gate_a) >= dw_clear
+        && point_segment_dist_sq(center_a, pos_b, gate_b) >= dw_clear
+}
+
+/// Searches around `host_node` for a strictly clear `(center, interior_dot)` where `interior_dot`
+/// is `-dir.dot(outward)` (`+1.0` inside map core, `-1.0` on outer perimeter). Returns `None` if
+/// no clear placement exists without overlapping existing pads, roads, stubs, or intersections.
+///
+/// Uses `roundabout_outer_radius(node.base_radius)` rather than mutable `node.radius` so placement
+/// stays invariant across saved roundabout states.
+fn try_find_clear_facility_center(
     graph: &RoadGraph,
     host_node: NodeId,
     block_size: f32,
     prefer_host_above: bool,
     placed_pads: &[(Vec2, f32, NodeId)],
-) -> Vec2 {
-    let host = &graph.nodes[host_node];
+    prefer_interior: Option<bool>,
+) -> Option<(Vec2, f32)> {
+    let host = graph.nodes.get(host_node)?;
     let host_pos = host.position;
-    let host_r = host.radius;
+    let host_pot_r = crate::road_graph::roundabout_outer_radius(host.base_radius);
 
     let mut centroid = Vec2::ZERO;
     for node in &graph.nodes {
@@ -2127,21 +2327,46 @@ fn find_clear_facility_center(
     }
     let min_arm_cos = 40.0f32.to_radians().cos();
 
-    // Pre-sample undirected road & expansion-stub polylines for fast clearance checks.
-    let mut road_polylines: Vec<(NodeId, NodeId, Vec<Vec2>, f32)> = Vec::new();
+    // Pre-sample undirected road & expansion-stub polylines with AABBs for fast clearance checks.
+    let mut road_polylines: Vec<(NodeId, NodeId, Vec2, Vec2, Vec<Vec2>, f32)> = Vec::new();
+    let polyline_aabb = |pts: &[Vec2]| -> (Vec2, Vec2) {
+        let mut bmin = Vec2::splat(f32::INFINITY);
+        let mut bmax = Vec2::splat(f32::NEG_INFINITY);
+        for &p in pts {
+            bmin = bmin.min(p);
+            bmax = bmax.max(p);
+        }
+        (bmin, bmax)
+    };
     for edge in &graph.edges {
         if edge.start_node < edge.end_node {
-            let pts: Vec<Vec2> = (0..=12)
-                .map(|i| edge.spline.sample_at_t(i as f32 / 12.0).position)
+            let pts: Vec<Vec2> = (0..=10)
+                .map(|i| edge.spline.sample_at_t(i as f32 / 10.0).position)
                 .collect();
-            road_polylines.push((edge.start_node, edge.end_node, pts, edge.total_width()));
+            let (bmin, bmax) = polyline_aabb(&pts);
+            road_polylines.push((
+                edge.start_node,
+                edge.end_node,
+                bmin,
+                bmax,
+                pts,
+                edge.total_width(),
+            ));
         }
     }
     for stub in &graph.expansion_stubs {
-        let pts: Vec<Vec2> = (0..=10)
-            .map(|i| stub.spline.sample_at_t(i as f32 / 10.0).position)
+        let pts: Vec<Vec2> = (0..=8)
+            .map(|i| stub.spline.sample_at_t(i as f32 / 8.0).position)
             .collect();
-        road_polylines.push((stub.node_id, stub.node_id, pts, stub.total_width()));
+        let (bmin, bmax) = polyline_aabb(&pts);
+        road_polylines.push((
+            stub.node_id,
+            stub.node_id,
+            bmin,
+            bmax,
+            pts,
+            stub.total_width(),
+        ));
     }
 
     let half = block_size * 0.5;
@@ -2156,6 +2381,10 @@ fn find_clear_facility_center(
             if center.distance_squared(oc) < min_sep * min_sep {
                 return false;
             }
+            let axis_sep = half + osize * 0.5 + 10.0;
+            if (center.x - oc.x).abs() < axis_sep && (center.y - oc.y).abs() < axis_sep {
+                return false;
+            }
             let o_gate = oc - (oc - graph.nodes[o_host].position).normalize_or_zero() * (osize * 0.5);
             if point_segment_dist_sq(center, graph.nodes[o_host].position, o_gate)
                 < (half * 1.42 + 8.0).powi(2)
@@ -2164,21 +2393,29 @@ fn find_clear_facility_center(
             }
         }
 
+        // Pad bounding radius for fast broadphase against nodes and road AABBs.
+        let pad_diag = half * 1.45;
+
         // Check rotated compound perimeter & interior points against all nodes & roads/stubs.
         for gx in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
             for gy in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
                 let pt = center + dir * (gx * half) + right * (gy * half);
                 for node in &graph.nodes {
-                    let potential_r = node
-                        .radius
-                        .max(crate::road_graph::roundabout_outer_radius(node.base_radius));
-                    let min_r = (node.radius + 8.0).max(potential_r + 3.0);
+                    let potential_r = crate::road_graph::roundabout_outer_radius(node.base_radius);
+                    let min_r = potential_r + 8.0;
                     if pt.distance_squared(node.position) < min_r * min_r {
                         return false;
                     }
                 }
-                for (_, _, pts, road_w) in &road_polylines {
+                for (_, _, bmin, bmax, pts, road_w) in &road_polylines {
                     let min_r = *road_w + 5.8;
+                    if pt.x + min_r < bmin.x
+                        || pt.x - min_r > bmax.x
+                        || pt.y + min_r < bmin.y
+                        || pt.y - min_r > bmax.y
+                    {
+                        continue;
+                    }
                     let min_r_sq = min_r * min_r;
                     if pts
                         .windows(2)
@@ -2189,11 +2426,14 @@ fn find_clear_facility_center(
                 }
             }
         }
+        let _ = pad_diag;
 
-        // Check driveway segment outside host_node's immediate apron.
+        // Check driveway segment outside host_node's roundabout-safe apron.
         let gate_pos = center - dir * half;
-        let dw_start = host_pos + dir * (host_r + 12.0);
+        let dw_start = host_pos + dir * (host_pot_r + 8.0);
         if dw_start.distance_squared(gate_pos) > 1.0 {
+            let dmin = dw_start.min(gate_pos);
+            let dmax = dw_start.max(gate_pos);
             for &(oc, osize, _) in placed_pads {
                 let min_pad_r = osize * 0.5 * 1.42 + 8.0;
                 if point_segment_dist_sq(oc, dw_start, gate_pos) < min_pad_r * min_pad_r {
@@ -2204,21 +2444,26 @@ fn find_clear_facility_center(
                 if nid == host_node {
                     continue;
                 }
-                let potential_r = node
-                    .radius
-                    .max(crate::road_graph::roundabout_outer_radius(node.base_radius));
-                let min_r = (node.radius + 9.0).max(potential_r + 3.5);
+                let potential_r = crate::road_graph::roundabout_outer_radius(node.base_radius);
+                let min_r = potential_r + 9.0;
                 if point_segment_dist_sq(node.position, dw_start, gate_pos) < min_r * min_r {
                     return false;
                 }
             }
-            for (ea, eb, pts, road_w) in &road_polylines {
-                let touches_host = *ea == host_node || *eb == host_node;
+            for (ea, eb, bmin, bmax, pts, road_w) in &road_polylines {
                 let min_r = *road_w + 6.5;
+                if dmax.x + min_r < bmin.x
+                    || bmax.x + min_r < dmin.x
+                    || dmax.y + min_r < bmin.y
+                    || bmax.y + min_r < dmin.y
+                {
+                    continue;
+                }
+                let touches_host = *ea == host_node || *eb == host_node;
                 let min_r_sq = min_r * min_r;
                 for seg in pts.windows(2) {
                     let mid = (seg[0] + seg[1]) * 0.5;
-                    if touches_host && mid.distance(host_pos) < host_r + 11.0 {
+                    if touches_host && mid.distance(host_pos) < host_pot_r + 7.5 {
                         continue;
                     }
                     if point_segment_dist_sq(mid, dw_start, gate_pos) < min_r_sq
@@ -2234,28 +2479,70 @@ fn find_clear_facility_center(
         true
     };
 
-    for &dist in &[64.0f32, 74.0, 86.0, 100.0, 116.0, 134.0, 154.0, 176.0] {
-        let mut best_candidate: Option<(Vec2, f32)> = None;
-        for step in 0..32 {
-            let angle = (step as f32 / 32.0) * std::f32::consts::TAU;
-            let dir = Vec2::new(angle.cos(), angle.sin());
-            let candidate = host_pos + dir * dist;
-            if is_pad_and_driveway_clear(candidate, dir) {
-                let ortho_bonus = (1.0 - dir.dot(host.signal_basis).abs()) * 10.0;
-                let score = dir.dot(outward) * 40.0
-                    + dir.dot(prefer_dir) * 14.0
-                    + ortho_bonus
-                    - dist * 0.25;
-                if best_candidate.is_none_or(|(_, bs)| score > bs) {
-                    best_candidate = Some((candidate, score));
+    let evaluate_rings = |dists: &[f32]| -> Option<(Vec2, f32)> {
+        let mut best: Option<(Vec2, f32, f32)> = None;
+        for &dist in dists {
+            for step in 0..32 {
+                let angle = (step as f32 / 32.0) * std::f32::consts::TAU;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                let candidate = host_pos + dir * dist;
+                if is_pad_and_driveway_clear(candidate, dir) {
+                    let out_dot = dir.dot(outward);
+                    let interior_dot = -out_dot;
+                    let radial_bias = match prefer_interior {
+                        Some(true) => interior_dot * 38.0,
+                        Some(false) => out_dot * 28.0,
+                        None => 0.0,
+                    };
+                    let ortho_bonus = (1.0 - dir.dot(host.signal_basis).abs()) * 10.0;
+                    let pref_bonus = if prefer_interior.is_some() {
+                        dir.dot(prefer_dir) * 8.0
+                    } else {
+                        dir.dot(prefer_dir) * 14.0
+                    };
+                    let score = radial_bias + pref_bonus + ortho_bonus - dist * 0.25;
+                    if best.is_none_or(|(_, bs, _)| score > bs) {
+                        best = Some((candidate, score, interior_dot));
+                    }
                 }
             }
         }
-        if let Some((pos, _)) = best_candidate {
-            return pos;
-        }
+        best.map(|(pos, _, int_dot)| (pos, int_dot))
+    };
+
+    evaluate_rings(&[64.0f32, 74.0, 86.0, 100.0, 116.0, 134.0])
+        .or_else(|| evaluate_rings(&[154.0f32, 176.0]))
+}
+
+/// Searches around `host_node` for an oriented facility pad center and driveway clear of all
+/// roads, off-map stubs, intersection nodes, and previously placed facility pads.
+fn find_clear_facility_center(
+    graph: &RoadGraph,
+    host_node: NodeId,
+    block_size: f32,
+    prefer_host_above: bool,
+    placed_pads: &[(Vec2, f32, NodeId)],
+) -> Vec2 {
+    if let Some((pos, _)) =
+        try_find_clear_facility_center(graph, host_node, block_size, prefer_host_above, placed_pads, None)
+    {
+        return pos;
     }
 
+    let host_pos = graph.nodes[host_node].position;
+    let mut centroid = Vec2::ZERO;
+    for node in &graph.nodes {
+        centroid += node.position;
+    }
+    centroid /= graph.nodes.len().max(1) as f32;
+    let mut outward = (host_pos - centroid).normalize_or_zero();
+    if outward.length_squared() < 0.25 {
+        outward = if prefer_host_above {
+            Vec2::new(-0.7, -0.7)
+        } else {
+            Vec2::new(0.7, 0.7)
+        };
+    }
     host_pos + outward * 96.0
 }
 
@@ -2627,14 +2914,33 @@ mod tests {
     fn level1_starting_chain_varies_across_seeds_and_expands_cleanly_on_many_maps() {
         let mut saw_circle_start = false;
         let mut saw_square_start = false;
+        let mut cross_map_count = 0usize;
+        let mut shared_traffic_count = 0usize;
+        let mut interior_count = 0usize;
+        let mut saw_existing_src = false;
+        let mut saw_existing_dst = false;
 
         for i in 0..80u64 {
             let seed = hash_seed(&format!("level-var-{i}"));
             let mut graph = RoadGraph::new_organic(seed, 1);
+            let orig_nodes = graph.nodes.len();
             let mut world = LogisticsWorld::new_city(&graph);
             match world.starting_commodity {
                 CommodityKind::Circle => saw_circle_start = true,
                 CommodityKind::Square => saw_square_start = true,
+            }
+
+            let mut base_route_nodes = vec![false; orig_nodes];
+            for r in &world.routes {
+                if let Some(p) = shortest_path_nodes(
+                    &graph,
+                    world.facilities[r.source_id].host_node,
+                    world.facilities[r.dest_id].host_node,
+                ) {
+                    for nid in p {
+                        base_route_nodes[nid] = true;
+                    }
+                }
             }
 
             assert!(
@@ -2645,10 +2951,88 @@ mod tests {
             assert!(world.has_commodity(CommodityKind::Square));
             assert_eq!(world.routes.len(), 3);
             assert_eq!(world.routes[2].trucks_purchased, 0);
+
+            // Check no overlapping pads or shared host nodes across all 5 facilities.
+            for a in 0..world.facilities.len() {
+                for b in (a + 1)..world.facilities.len() {
+                    let fa = &world.facilities[a];
+                    let fb = &world.facilities[b];
+                    assert_ne!(fa.host_node, fb.host_node, "Shared host on seed {i}");
+                    let sep = fa.block_size * 0.5 + fb.block_size * 0.5 + 10.0;
+                    let dx = (fa.block_center.x - fb.block_center.x).abs();
+                    let dy = (fa.block_center.y - fb.block_center.y).abs();
+                    assert!(
+                        dx >= sep || dy >= sep,
+                        "Facilities {} and {} overlap on seed {i}",
+                        fa.name,
+                        fb.name
+                    );
+                }
+            }
+
+            let r2 = &world.routes[2];
+            let s_host = world.facilities[r2.source_id].host_node;
+            let d_host = world.facilities[r2.dest_id].host_node;
+            let s_old = s_host < orig_nodes;
+            let d_old = d_host < orig_nodes;
+            if s_old ^ d_old {
+                cross_map_count += 1;
+                if s_old {
+                    saw_existing_src = true;
+                } else {
+                    saw_existing_dst = true;
+                }
+            }
+
+            let path = shortest_path_nodes(&graph, s_host, d_host).expect("expanded route path");
+            let crossed = path.iter().filter(|&&n| n < orig_nodes).count();
+            assert!(
+                crossed >= 2 || !(s_old ^ d_old),
+                "Expected cross-map route to traverse >=2 existing nodes on seed {i}"
+            );
+            if path
+                .iter()
+                .any(|&n| n < orig_nodes && base_route_nodes[n])
+            {
+                shared_traffic_count += 1;
+            }
+
+            let orig_centroid = graph.nodes[..orig_nodes]
+                .iter()
+                .map(|n| n.position)
+                .fold(Vec2::ZERO, |acc, p| acc + p)
+                / orig_nodes as f32;
+            for &fid in &[r2.source_id, r2.dest_id] {
+                let fac = &world.facilities[fid];
+                if fac.host_node < orig_nodes {
+                    let outward = (fac.host_position - orig_centroid).normalize_or_zero();
+                    let dir = (fac.block_center - fac.host_position).normalize_or_zero();
+                    if dir.dot(outward) < -0.05 {
+                        interior_count += 1;
+                        break;
+                    }
+                }
+            }
         }
 
         assert!(saw_circle_start, "Expected some seeds to start with Circle");
         assert!(saw_square_start, "Expected some seeds to start with Square");
+        assert!(
+            cross_map_count >= 72,
+            "Expected expanded routes to bridge across new & existing map on >=72/80 seeds, got {cross_map_count}"
+        );
+        assert!(
+            shared_traffic_count >= 65,
+            "Expected expanded routes to cross active existing traffic corridors on >=65/80 seeds, got {shared_traffic_count}"
+        );
+        assert!(
+            interior_count >= 15,
+            "Expected existing-map interior facility placements across seeds, got {interior_count}/80"
+        );
+        assert!(
+            saw_existing_src && saw_existing_dst,
+            "Expected both Source and Destination to appear on existing-map endpoints"
+        );
     }
 
     #[test]
