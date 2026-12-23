@@ -3,7 +3,7 @@
 use macroquad::miniquad;
 use macroquad::prelude::*;
 
-use crate::logistics::{FacilityKind, LogisticsWorld, STARTING_CREDITS};
+use crate::logistics::{CommodityKind, FacilityKind, LogisticsWorld, STARTING_CREDITS};
 use crate::road_graph::{DeterministicRng, RoadGraph, TrafficRule};
 use crate::save::SaveSummary;
 
@@ -1125,9 +1125,10 @@ impl NewGameUi {
             format!("Seed: \"{}\"", self.preview_seed)
         };
         let counts_tag = format!(
-            "{} nodes  |  {} roads",
+            "{} nodes  |  {}+{} roads",
             preview_graph.nodes.len(),
-            preview_graph.edges.len() / 2
+            preview_graph.edges.len() / 2,
+            preview_graph.expansion_stubs.len()
         );
         let counts_w = measure_text(&counts_tag, None, 14, 1.0).width;
         draw_text(
@@ -1158,11 +1159,15 @@ impl NewGameUi {
         let leg_cy = foot_y + foot_h * 0.5;
         let leg_ty = foot_y + foot_h * 0.5 + 4.5;
         let mut lx = pb.x + 14.0;
+        let square_farm_color = Color::new(0.36, 0.78, 1.0, 1.0);
+        let station_color = Color::new(0.78, 0.56, 1.0, 1.0);
         let legend_items = [
-            (farm_color, "Farm"),
+            (farm_color, "Circle Farm"),
             (market_color, "Market"),
+            (square_farm_color, "Square Farm"),
+            (station_color, "Station"),
             (Color::new(0.18, 0.90, 0.48, 1.0), "Signal"),
-            (Color::new(0.84, 0.21, 0.22, 1.0), "4-Way Stop"),
+            (Color::new(0.84, 0.21, 0.22, 1.0), "Stop"),
             (Color::new(0.54, 0.60, 0.68, 1.0), "Roundabout"),
         ];
         for (col, label) in legend_items {
@@ -1322,12 +1327,13 @@ impl NewGameUi {
 
             draw_text("MAP SUMMARY", sc.x + 14.0, sc.y + 22.0, 14.0, accent_color);
 
-            let rows = [
+            let mut rows = vec![
                 (
                     format!(
-                        "Network: {} intersections, {} roads",
+                        "Network: {} intersections, {}+{} roads",
                         preview_graph.nodes.len(),
-                        preview_graph.edges.len() / 2
+                        preview_graph.edges.len() / 2,
+                        preview_graph.expansion_stubs.len()
                     ),
                     title_color,
                 ),
@@ -1340,19 +1346,36 @@ impl NewGameUi {
                 ),
                 (
                     format!(
-                        "Route: Farm (#{:02}) -> Market (#{:02})  ({} hops)",
+                        "Circle (#{:02}) -> Market (#{:02})  ({} hops)",
                         farm.host_node, market.host_node, hops
                     ),
                     farm_color,
                 ),
-                (
-                    format!(
-                        "Starting Funds: ${}   |   Trucks: 1   |   1 lane/dir",
-                        STARTING_CREDITS
-                    ),
-                    muted_color,
-                ),
             ];
+            if let (Some(sq_farm), Some(sq_dest)) = (
+                preview_logistics.square_source(),
+                preview_logistics.square_destination(),
+            ) {
+                let sq_hops = sq_dest
+                    .distances_to_host
+                    .get(sq_farm.host_node)
+                    .copied()
+                    .unwrap_or(0);
+                rows.push((
+                    format!(
+                        "Square (#{:02}) -> Station (#{:02})  ({} hops)",
+                        sq_farm.host_node, sq_dest.host_node, sq_hops
+                    ),
+                    square_farm_color,
+                ));
+            }
+            rows.push((
+                format!(
+                    "Starting Funds: ${}   |   Trucks: 2   |   1 lane/dir",
+                    STARTING_CREDITS
+                ),
+                muted_color,
+            ));
             let mut ry = sc.y + 46.0;
             for (line, col) in rows {
                 if ry + 8.0 <= sc.y + sc.h - 8.0 {
@@ -1487,19 +1510,22 @@ pub fn draw_preview_world_labels(
     }
 
     for facility in &logistics.facilities {
-        let anchor_offset = match facility.kind {
-            FacilityKind::Source => Vec2::new(0.0, facility.block_size * 0.5 - 3.5),
-            FacilityKind::Destination => Vec2::new(0.0, -facility.block_size * 0.5 + 3.5),
-        };
-        let screen_pos = world_to_viewport_screen(
-            camera,
-            viewport,
-            facility.block_center + anchor_offset,
-        );
+        let anchor_world = facility.to_world(Vec2::new(facility.block_size * 0.5 - 2.5, 0.0));
+        let screen_pos = world_to_viewport_screen(camera, viewport, anchor_world);
 
-        let (tag, accent) = match facility.kind {
-            FacilityKind::Source => ("FARM", Color::new(0.30, 0.96, 0.58, 1.0)),
-            FacilityKind::Destination => ("MARKET", Color::new(0.98, 0.76, 0.24, 1.0)),
+        let (tag, accent) = match (facility.kind, facility.commodity) {
+            (FacilityKind::Source, CommodityKind::Circle) => {
+                ("FARM", Color::new(0.30, 0.96, 0.58, 1.0))
+            }
+            (FacilityKind::Source, CommodityKind::Square) => {
+                ("SQ FARM", Color::new(0.36, 0.78, 1.0, 1.0))
+            }
+            (FacilityKind::Destination, CommodityKind::Circle) => {
+                ("MARKET", Color::new(0.98, 0.76, 0.24, 1.0))
+            }
+            (FacilityKind::Destination, CommodityKind::Square) => {
+                ("STATION", Color::new(0.78, 0.56, 1.0, 1.0))
+            }
         };
 
         let dims = measure_text(tag, None, 13, 1.0);
@@ -1989,7 +2015,7 @@ mod tests {
         assert!(!r1.is_empty());
 
         let graph = RoadGraph::new_organic(crate::road_graph::hash_seed(&r1), 1);
-        let logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let logistics = LogisticsWorld::new_city(&graph);
         let layout = NewGameLayout::compute(1280.0, 800.0);
         let cam = preview_camera_for_bounds(&graph, &logistics, layout.map_viewport);
         let center_screen = world_to_viewport_screen(&cam, layout.map_viewport, cam.target);

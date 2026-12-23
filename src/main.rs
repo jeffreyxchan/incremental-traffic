@@ -21,7 +21,8 @@ mod vehicle;
 use macroquad::prelude::*;
 
 use logistics::{
-    FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS, DELIVERY_RATE_WINDOW_SECONDS,
+    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS,
+    DELIVERY_RATE_WINDOW_SECONDS,
 };
 use menu::{
     draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
@@ -43,7 +44,7 @@ const FIXED_DT: f32 = 1.0 / 60.0;
 const MAX_FRAME_DT: f32 = 0.1;
 const AUTOSAVE_INTERVAL_SECONDS: f32 = 10.0;
 const LANES_PER_DIRECTION: usize = 1;
-const DELIVERY_TRUCK_COUNT: usize = 1;
+const DELIVERY_TRUCK_COUNT: usize = 2;
 const AMBIENT_VEHICLE_COUNT: usize = 0;
 /// Base exponential zoom multiplier per normalized scroll notch at 1.0x sensitivity.
 const WHEEL_ZOOM_BASE: f32 = 1.08;
@@ -57,7 +58,7 @@ const BG_COLOR: Color = Color::new(0.068, 0.088, 0.122, 1.0);
 fn generate_world(seed_text: &str) -> (RoadGraph, LogisticsWorld, TrafficSimulation) {
     let numeric_seed = hash_seed(seed_text);
     let graph = RoadGraph::new_organic(numeric_seed, LANES_PER_DIRECTION);
-    let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+    let mut logistics = LogisticsWorld::new_city(&graph);
     let mut sim = TrafficSimulation::new(numeric_seed ^ 0x5452_4146_4649_4331);
     sim.spawn_mixed_fleet(
         &graph,
@@ -108,7 +109,7 @@ fn cycle_intersection_and_clear_claims(
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "Incremental Traffic — Circle Logistics".to_owned(),
+        window_title: "Incremental Traffic — City Logistics".to_owned(),
         window_width: 1280,
         window_height: 800,
         high_dpi: true,
@@ -182,12 +183,12 @@ impl CameraRig {
         let span = max_b - min_b;
         let fit_w = (sw * 0.76) / span.x.max(1.0);
         let fit_h = (sh * 0.66) / span.y.max(1.0);
-        let ppm = fit_w.min(fit_h).clamp(0.75, 5.0);
+        let ppm = fit_w.min(fit_h).clamp(0.50, 5.0);
 
         Self {
             target: (min_b + max_b) * 0.5,
             pixels_per_meter: ppm,
-            min_ppm: 0.45,
+            min_ppm: 0.38,
             max_ppm: 14.0,
             drag_anchor_world: None,
             drag_start_screen: Vec2::ZERO,
@@ -336,14 +337,15 @@ impl CameraRig {
     }
 }
 
+
 fn top_left_hud_rect(has_hover_hint: bool) -> Rect {
     let panel_h = if has_hover_hint { 174.0 } else { 150.0 };
     Rect::new(14.0, 14.0, 344.0, panel_h)
 }
 
 fn top_right_hud_rect_for_width(sw: f32, top_left: Rect) -> Option<Rect> {
-    let log_w = 356.0;
-    let log_h = 266.0;
+    let log_w = 376.0;
+    let log_h = 336.0;
     let log_x = (sw - log_w - 14.0).max(top_left.x + top_left.w + 10.0);
     if log_x + log_w <= sw + 2.0 {
         Some(Rect::new(log_x, 14.0, log_w, log_h))
@@ -357,7 +359,7 @@ fn top_right_hud_rect(top_left: Rect) -> Option<Rect> {
 }
 
 fn bottom_controls_bar_rect() -> (Rect, &'static str) {
-    let controls_text = "Click Farm/Market: Node Menu | Click Road Node: Rule | WASD/Drag: Pan | 1-3: Speed | P: Farm | X: Clear | Esc: Menu";
+    let controls_text = "Click Hub: Node Menu | Click Road Node: Rule | WASD/Drag: Pan | 1-3: Speed | P: Pause Farms | X: Clear | Esc: Menu";
     let text_dims = measure_text(controls_text, None, 14, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
@@ -391,8 +393,8 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
             continue;
         }
 
-        let (tag, accent) = match facility.kind {
-            FacilityKind::Source => (
+        let (tag, accent) = match (facility.kind, facility.commodity) {
+            (FacilityKind::Source, CommodityKind::Circle) => (
                 format!(
                     "FARM [{}] {}/{}",
                     facility.commodity.label(),
@@ -401,13 +403,30 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
                 ),
                 Color::new(0.30, 0.96, 0.58, 1.0),
             ),
-            FacilityKind::Destination => (
+            (FacilityKind::Source, CommodityKind::Square) => (
+                format!(
+                    "FARM [{}] {}/{}",
+                    facility.commodity.label(),
+                    facility.inventory,
+                    facility.max_inventory
+                ),
+                Color::new(0.36, 0.78, 1.0, 1.0),
+            ),
+            (FacilityKind::Destination, CommodityKind::Circle) => (
                 format!(
                     "MARKET [{}] {}",
                     facility.commodity.label(),
                     facility.total_delivered
                 ),
                 Color::new(0.98, 0.76, 0.24, 1.0),
+            ),
+            (FacilityKind::Destination, CommodityKind::Square) => (
+                format!(
+                    "STATION [{}] {}",
+                    facility.commodity.label(),
+                    facility.total_delivered
+                ),
+                Color::new(0.78, 0.56, 1.0, 1.0),
             ),
         };
 
@@ -549,11 +568,16 @@ fn draw_hud(
     };
     draw_text(&seed_label, panel_x + 12.0, panel_y + 136.0, 15.0, accent_color);
 
+    let square_farm_color = Color::new(0.36, 0.78, 1.0, 1.0);
+    let station_color = Color::new(0.78, 0.56, 1.0, 1.0);
+
     if let Some(fid) = hovered_facility {
         let fac = &logistics.facilities[fid];
-        let col = match fac.kind {
-            FacilityKind::Source => farm_color,
-            FacilityKind::Destination => market_color,
+        let col = match (fac.kind, fac.commodity) {
+            (FacilityKind::Source, CommodityKind::Circle) => farm_color,
+            (FacilityKind::Source, CommodityKind::Square) => square_farm_color,
+            (FacilityKind::Destination, CommodityKind::Circle) => market_color,
+            (FacilityKind::Destination, CommodityKind::Square) => station_color,
         };
         draw_text(
             &format!("{}  (Click to open menu)", fac.name),
@@ -577,11 +601,14 @@ fn draw_hud(
         );
     }
 
-    // --- Top-Right Delivery Rate & Supply Chain Card ---
+    // --- Top-Right Delivery Rate & Dual Supply Chains Card ---
     let farm = logistics.source();
     let market = logistics.destination();
     let trucks = sim.truck_summary();
-    let rate = logistics.delivery_rate;
+    let circle_trucks = sim.truck_summary_for_commodity(CommodityKind::Circle);
+    let square_trucks = sim.truck_summary_for_commodity(CommodityKind::Square);
+    let circle_rate = logistics.delivery_rate_for(CommodityKind::Circle);
+    let square_rate = logistics.delivery_rate_for(CommodityKind::Square);
 
     let top_right = top_right_hud_rect(top_left);
     if let Some(log_rect) = top_right {
@@ -607,7 +634,7 @@ fn draw_hud(
 
         // Header + Funds readout
         draw_text(
-            "CIRCLE SUPPLY CHAIN",
+            "SUPPLY CHAINS",
             log_x + 12.0,
             log_y + 24.0,
             17.0,
@@ -623,8 +650,8 @@ fn draw_hud(
             farm_color,
         );
 
-        // Highlighted 10-second Delivery Rate box (Circles / min)
-        let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 56.0);
+        // Highlighted 10-second Delivery Rate box (Circles & Squares / min)
+        let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 62.0);
         draw_rectangle(
             rate_box.x,
             rate_box.y,
@@ -641,216 +668,296 @@ fn draw_hud(
             Color::new(0.98, 0.76, 0.24, 0.55),
         );
         draw_text(
-            &format!("Delivery Rate: {:.1} circles/min", rate.circles_per_minute),
+            &format!("Circles: {:.1}/min", circle_rate.circles_per_minute),
             rate_box.x + 10.0,
             rate_box.y + 21.0,
-            17.0,
+            16.0,
             market_color,
         );
         draw_text(
+            &format!("Squares: {:.1}/min", square_rate.circles_per_minute),
+            rate_box.x + 178.0,
+            rate_box.y + 21.0,
+            16.0,
+            station_color,
+        );
+        draw_text(
             &format!(
-                "{:.0}s calc in {:.1}s  |  Current window: {}",
+                "{:.0}s in {:.1}s  |  Win: {} C / {} S",
                 DELIVERY_RATE_WINDOW_SECONDS,
-                rate.seconds_until_next_calc(),
-                rate.current_window_count
+                circle_rate.seconds_until_next_calc(),
+                circle_rate.current_window_count,
+                square_rate.current_window_count
             ),
             rate_box.x + 10.0,
-            rate_box.y + 39.0,
+            rate_box.y + 40.0,
             13.5,
             muted_color,
         );
         // 10s sampling window progress track
         let prog_x = rate_box.x + 10.0;
-        let prog_y = rate_box.y + 46.0;
+        let prog_y = rate_box.y + 49.0;
         let prog_w = rate_box.w - 20.0;
         draw_rectangle(prog_x, prog_y, prog_w, 4.0, Color::new(0.14, 0.19, 0.27, 1.0));
         draw_rectangle(
             prog_x,
             prog_y,
-            (prog_w * rate.window_progress()).max(2.0),
+            (prog_w * circle_rate.window_progress()).max(2.0),
             4.0,
             market_color,
         );
 
-        // Source (Farm)
+        let describe_single_truck = |commodity: CommodityKind,
+                                     dest_short: &str,
+                                     src_col: Color,
+                                     dst_col: Color|
+         -> Option<(String, Color)> {
+            let truck = sim
+                .vehicles
+                .iter()
+                .filter_map(|v| v.as_truck())
+                .find(|t| t.commodity == commodity)?;
+            let (label, col) = match truck.phase {
+                TruckPhase::HeadingToSource => (
+                    format!("Truck: -> Farm ({}/{})", truck.cargo, truck.max_load),
+                    muted_color,
+                ),
+                TruckPhase::LoadingAtSource {
+                    bay_index,
+                    wait_timer,
+                    ..
+                } => (
+                    format!(
+                        "Truck: Bay #{} Load {}/{} ({:.1}s)",
+                        bay_index + 1,
+                        truck.cargo,
+                        truck.max_load,
+                        wait_timer
+                    ),
+                    src_col,
+                ),
+                TruckPhase::HeadingToDestination => (
+                    format!(
+                        "Truck: -> {} ({}/{})",
+                        dest_short, truck.cargo, truck.max_load
+                    ),
+                    dst_col,
+                ),
+                TruckPhase::UnloadingAtDestination {
+                    bay_index,
+                    wait_timer,
+                    arrived_empty,
+                    ..
+                } => {
+                    if arrived_empty {
+                        (
+                            format!(
+                                "Truck: Bay #{} Empty Wait {:.1}s",
+                                bay_index + 1,
+                                wait_timer
+                            ),
+                            wait_color,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Truck: Bay #{} Unload ({}/{})",
+                                bay_index + 1,
+                                truck.cargo,
+                                truck.max_load
+                            ),
+                            dst_col,
+                        )
+                    }
+                }
+                TruckPhase::WaitingToDispatch {
+                    next_phase_to_dest, ..
+                } => (
+                    format!(
+                        "Truck: Dispatch -> {} ({}/{})",
+                        if next_phase_to_dest { dest_short } else { "Farm" },
+                        truck.cargo,
+                        truck.max_load
+                    ),
+                    accent_color,
+                ),
+            };
+            Some((label, col))
+        };
+
+        // Chain 1: Circle Farm -> Circle Market
         draw_text(
             &format!(
-                "{} (#{:02}) - Produces: {}",
-                farm.name,
+                "Circle Farm (#{:02}) -> Market (#{:02})  ${}",
                 farm.host_node,
-                farm.commodity.label()
+                market.host_node,
+                logistics.payout_for(CommodityKind::Circle)
             ),
             log_x + 12.0,
-            log_y + 110.0,
+            log_y + 115.0,
             15.0,
             farm_color,
         );
         draw_text(
             &format!(
-                "Stock: {:>2}/{}   Rate: {:.2}/s   Bays: {}/{}",
+                "Stock: {:>2}/{} ({:.2}/s)  Deliv: {:>3}  Trucks: {}",
                 farm.inventory,
                 farm.max_inventory,
                 farm.production_rate,
-                farm.occupied_bays(),
-                farm.bays.len()
-            ),
-            log_x + 12.0,
-            log_y + 130.0,
-            15.0,
-            muted_color,
-        );
-
-        // Destination (Market — accepts immediately, no storage)
-        draw_text(
-            &format!(
-                "{} (#{:02}) - Accepts: {} (${}/ea)",
-                market.name,
-                market.host_node,
-                market.commodity.label(),
-                logistics.payout_per_circle
-            ),
-            log_x + 12.0,
-            log_y + 158.0,
-            15.0,
-            market_color,
-        );
-        draw_text(
-            &format!(
-                "Delivered: {:>3}   Bays: {}/{}   Trips: {}",
                 market.total_delivered,
-                market.occupied_bays(),
-                market.bays.len(),
-                trucks.total_round_trips
+                circle_trucks.total_trucks
             ),
             log_x + 12.0,
-            log_y + 178.0,
-            15.0,
+            log_y + 134.0,
+            14.0,
             muted_color,
         );
-
-        // Truck Fleet & Single/Multi-Truck Telemetry
-        draw_text(
-            &format!(
-                "TRUCKS: {}  (Max {} | {:.0}s Timeout)",
-                trucks.total_trucks, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
-            ),
-            log_x + 12.0,
-            log_y + 206.0,
-            15.5,
-            accent_color,
-        );
-        if trucks.total_trucks == 1 {
-            if let Some(truck) = sim.vehicles.iter().find_map(|v| v.as_truck()) {
-                let (phase_label, timer_label, status_color) = match truck.phase {
-                    TruckPhase::HeadingToSource => (
-                        "Driving -> Farm",
-                        format!("Cargo: {}/{}", truck.cargo, truck.max_load),
-                        muted_color,
-                    ),
-                    TruckPhase::LoadingAtSource {
-                        bay_index,
-                        wait_timer,
-                        ..
-                    } => (
-                        "Loading at Farm",
-                        format!(
-                            "Bay #{} | {:.1}s/{:.0}s | Load {}/{}",
-                            bay_index + 1,
-                            wait_timer,
-                            BAY_TIMEOUT_SECONDS,
-                            truck.cargo,
-                            truck.max_load
-                        ),
-                        farm_color,
-                    ),
-                    TruckPhase::HeadingToDestination => (
-                        "Driving -> Market",
-                        format!("Cargo: {}/{}", truck.cargo, truck.max_load),
-                        market_color,
-                    ),
-                    TruckPhase::UnloadingAtDestination {
-                        bay_index,
-                        wait_timer,
-                        arrived_empty,
-                        ..
-                    } => {
-                        if arrived_empty {
-                            (
-                                "Empty Wait at Market",
-                                format!(
-                                    "Bay #{} | {:.1}s/{:.0}s | Empty",
-                                    bay_index + 1,
-                                    wait_timer,
-                                    BAY_TIMEOUT_SECONDS
-                                ),
-                                wait_color,
-                            )
-                        } else {
-                            (
-                                "Unloading at Market",
-                                format!(
-                                    "Bay #{} | Cargo Left: {}/{}",
-                                    bay_index + 1,
-                                    truck.cargo,
-                                    truck.max_load
-                                ),
-                                market_color,
-                            )
-                        }
-                    }
-                    TruckPhase::WaitingToDispatch {
-                        next_phase_to_dest, ..
-                    } => (
-                        if next_phase_to_dest {
-                            "Dispatching -> Market"
-                        } else {
-                            "Dispatching -> Farm"
-                        },
-                        format!("Cargo: {}/{}", truck.cargo, truck.max_load),
-                        accent_color,
-                    ),
-                };
-                draw_text(
-                    &format!("Truck #1: {}", phase_label),
-                    log_x + 12.0,
-                    log_y + 228.0,
-                    15.0,
-                    status_color,
-                );
-                draw_text(
-                    &timer_label,
-                    log_x + 12.0,
-                    log_y + 248.0,
-                    15.0,
-                    muted_color,
-                );
+        if circle_trucks.total_trucks == 1 {
+            if let Some((status, col)) = describe_single_truck(
+                CommodityKind::Circle,
+                "Market",
+                farm_color,
+                market_color,
+            ) {
+                draw_text(&status, log_x + 12.0, log_y + 153.0, 14.0, col);
             }
         } else {
             draw_text(
                 &format!(
-                    "To Farm: {}  Loading: {}  To Mkt: {}",
-                    trucks.to_source, trucks.loading, trucks.to_dest
+                    "Active ->F:{} L:{} ->M:{} U:{}  Cargo: {}",
+                    circle_trucks.to_source,
+                    circle_trucks.loading,
+                    circle_trucks.to_dest,
+                    circle_trucks.unloading,
+                    circle_trucks.cargo_in_transit
                 ),
                 log_x + 12.0,
-                log_y + 228.0,
-                15.0,
+                log_y + 153.0,
+                14.0,
                 muted_color,
+            );
+        }
+
+        draw_line(
+            log_x + 12.0,
+            log_y + 164.0,
+            log_x + log_w - 12.0,
+            log_y + 164.0,
+            1.0,
+            Color::new(0.20, 0.28, 0.38, 0.70),
+        );
+
+        // Chain 2: Square Farm -> Train Station
+        if let (Some(sq_farm), Some(sq_dest)) =
+            (logistics.square_source(), logistics.square_destination())
+        {
+            draw_text(
+                &format!(
+                    "Square Farm (#{:02}) -> Station (#{:02})  ${}",
+                    sq_farm.host_node,
+                    sq_dest.host_node,
+                    logistics.payout_for(CommodityKind::Square)
+                ),
+                log_x + 12.0,
+                log_y + 181.0,
+                15.0,
+                square_farm_color,
             );
             draw_text(
                 &format!(
-                    "Unloading: {}  Empty Wait: {}  Cargo: {}",
-                    trucks.unloading, trucks.waiting_empty, trucks.cargo_in_transit
+                    "Stock: {:>2}/{} ({:.2}/s)  Deliv: {:>3}  Trucks: {}",
+                    sq_farm.inventory,
+                    sq_farm.max_inventory,
+                    sq_farm.production_rate,
+                    sq_dest.total_delivered,
+                    square_trucks.total_trucks
                 ),
                 log_x + 12.0,
-                log_y + 248.0,
-                15.0,
-                if trucks.waiting_empty > 0 {
-                    wait_color
-                } else {
-                    muted_color
-                },
+                log_y + 200.0,
+                14.0,
+                muted_color,
             );
+            if square_trucks.total_trucks == 1 {
+                if let Some((status, col)) = describe_single_truck(
+                    CommodityKind::Square,
+                    "Station",
+                    square_farm_color,
+                    station_color,
+                ) {
+                    draw_text(&status, log_x + 12.0, log_y + 219.0, 14.0, col);
+                }
+            } else {
+                draw_text(
+                    &format!(
+                        "Active ->F:{} L:{} ->S:{} U:{}  Cargo: {}",
+                        square_trucks.to_source,
+                        square_trucks.loading,
+                        square_trucks.to_dest,
+                        square_trucks.unloading,
+                        square_trucks.cargo_in_transit
+                    ),
+                    log_x + 12.0,
+                    log_y + 219.0,
+                    14.0,
+                    muted_color,
+                );
+            }
         }
+
+        draw_line(
+            log_x + 12.0,
+            log_y + 230.0,
+            log_x + log_w - 12.0,
+            log_y + 230.0,
+            1.0,
+            Color::new(0.20, 0.28, 0.38, 0.70),
+        );
+
+        // Combined Fleet Telemetry
+        draw_text(
+            &format!(
+                "FLEET: {} Trucks  (Max {} | {:.0}s Timeout)",
+                trucks.total_trucks, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
+            ),
+            log_x + 12.0,
+            log_y + 249.0,
+            15.0,
+            accent_color,
+        );
+        draw_text(
+            &format!(
+                "To Farm: {}   Loading: {}   To Dest: {}",
+                trucks.to_source, trucks.loading, trucks.to_dest
+            ),
+            log_x + 12.0,
+            log_y + 270.0,
+            14.5,
+            muted_color,
+        );
+        draw_text(
+            &format!(
+                "Unloading: {}   Empty Wait: {}   Cargo: {}",
+                trucks.unloading, trucks.waiting_empty, trucks.cargo_in_transit
+            ),
+            log_x + 12.0,
+            log_y + 290.0,
+            14.5,
+            if trucks.waiting_empty > 0 {
+                wait_color
+            } else {
+                muted_color
+            },
+        );
+        draw_text(
+            &format!(
+                "Round Trips: {}   (Open hubs for upgrades)",
+                trucks.total_round_trips
+            ),
+            log_x + 12.0,
+            log_y + 310.0,
+            14.5,
+            muted_color,
+        );
     }
 
     // --- Bottom Compact Controls Bar ---
@@ -874,7 +981,7 @@ struct StartupSession {
     logistics: LogisticsWorld,
     sim: TrafficSimulation,
     camera_rig: CameraRig,
-    paused_farm_rate: Option<f32>,
+    paused_farm_rates: Vec<(FacilityId, f32)>,
     user_paused: bool,
     time_scale: f32,
     save_summary: Option<SaveSummary>,
@@ -908,7 +1015,7 @@ fn restore_saved_session(
         logistics,
         sim: restored.sim,
         camera_rig,
-        paused_farm_rate: restored.paused_farm_rate,
+        paused_farm_rates: restored.paused_farm_rates,
         user_paused: restored.user_paused,
         time_scale: restored.time_scale,
         save_summary: Some(summary.clone()),
@@ -936,7 +1043,7 @@ fn resolve_startup_session(
         logistics,
         sim,
         camera_rig,
-        paused_farm_rate: None,
+        paused_farm_rates: Vec::new(),
         user_paused: false,
         time_scale: 1.0,
         save_summary: None,
@@ -950,7 +1057,7 @@ fn save_current_game(
     camera_rig: &CameraRig,
     user_paused: bool,
     time_scale: f32,
-    paused_farm_rate: Option<f32>,
+    paused_farm_rates: &[(FacilityId, f32)],
     graph: &RoadGraph,
     logistics: &LogisticsWorld,
     sim: &TrafficSimulation,
@@ -962,7 +1069,7 @@ fn save_current_game(
         camera_rig.pixels_per_meter,
         user_paused,
         time_scale,
-        paused_farm_rate,
+        paused_farm_rates,
         graph,
         logistics,
         sim,
@@ -993,7 +1100,7 @@ async fn main() {
     let mut logistics = startup.logistics;
     let mut sim = startup.sim;
     let mut camera_rig = startup.camera_rig;
-    let mut paused_farm_rate = startup.paused_farm_rate;
+    let mut paused_farm_rates = startup.paused_farm_rates;
     let mut user_paused = startup.user_paused;
     let mut time_scale = startup.time_scale;
 
@@ -1054,7 +1161,7 @@ async fn main() {
                             graph = session.graph;
                             logistics = session.logistics;
                             sim = session.sim;
-                            paused_farm_rate = session.paused_farm_rate;
+                            paused_farm_rates = session.paused_farm_rates;
                             user_paused = session.user_paused;
                             time_scale = session.time_scale;
                             camera_rig = session.camera_rig;
@@ -1153,7 +1260,7 @@ async fn main() {
                         graph = new_graph;
                         logistics = new_logistics;
                         sim = new_sim;
-                        paused_farm_rate = None;
+                        paused_farm_rates.clear();
                         node_menu.dismiss();
                         escape_menu.dismiss();
                         settings_menu.dismiss();
@@ -1173,7 +1280,7 @@ async fn main() {
                             &camera_rig,
                             user_paused,
                             time_scale,
-                            paused_farm_rate,
+                            &paused_farm_rates,
                             &graph,
                             &logistics,
                             &sim,
@@ -1339,7 +1446,7 @@ async fn main() {
                         &camera_rig,
                         user_paused,
                         time_scale,
-                        paused_farm_rate,
+                        &paused_farm_rates,
                         &graph,
                         &logistics,
                         &sim,
@@ -1394,19 +1501,28 @@ async fn main() {
                         user_paused = false;
                     }
                     if is_key_pressed(KeyCode::P) {
-                        let src = logistics.source_id;
-                        let farm = &mut logistics.facilities[src];
-                        if let Some(saved_rate) = paused_farm_rate.take() {
-                            farm.production_rate += saved_rate;
+                        if paused_farm_rates.is_empty() {
+                            for (idx, farm) in logistics.facilities.iter_mut().enumerate() {
+                                if farm.kind == FacilityKind::Source {
+                                    paused_farm_rates.push((idx, farm.production_rate));
+                                    farm.production_rate = 0.0;
+                                }
+                            }
                         } else {
-                            paused_farm_rate = Some(farm.production_rate);
-                            farm.production_rate = 0.0;
+                            for (idx, saved_rate) in paused_farm_rates.drain(..) {
+                                if let Some(farm) = logistics.facilities.get_mut(idx) {
+                                    farm.production_rate += saved_rate;
+                                }
+                            }
                         }
                     }
                     if is_key_pressed(KeyCode::X) {
-                        let src = logistics.source_id;
-                        logistics.facilities[src].inventory = 0;
-                        logistics.facilities[src].production_accum = 0.0;
+                        for farm in &mut logistics.facilities {
+                            if farm.kind == FacilityKind::Source {
+                                farm.inventory = 0;
+                                farm.production_accum = 0.0;
+                            }
+                        }
                     }
 
                     // Camera pan/zoom, Source/Destination node menu click, & intersection rule click-to-cycle
@@ -1476,7 +1592,7 @@ async fn main() {
                         &camera_rig,
                         user_paused,
                         time_scale,
-                        paused_farm_rate,
+                        &paused_farm_rates,
                         &graph,
                         &logistics,
                         &sim,
@@ -1575,15 +1691,32 @@ mod tests {
         assert!(g1.is_procedural);
         assert_eq!(g1.nodes.len(), g2.nodes.len());
         assert_eq!(g1.edges.len(), g2.edges.len());
+        assert_eq!(g1.expansion_stubs.len(), g2.expansion_stubs.len());
+        assert!(
+            g1.nodes
+                .iter()
+                .all(|n| (3..=4).contains(&n.connected_road_count())),
+            "every intersection must connect 3 or 4 roads"
+        );
         for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
             assert_eq!(a.position, b.position);
             assert_eq!(a.rule.label(), b.rule.label());
         }
+        assert_eq!(l1.facilities.len(), 4);
         assert_eq!(l1.source().host_node, l2.source().host_node);
         assert_eq!(l1.destination().host_node, l2.destination().host_node);
+        assert_eq!(
+            l1.square_source().unwrap().host_node,
+            l2.square_source().unwrap().host_node
+        );
+        assert_eq!(
+            l1.square_destination().unwrap().host_node,
+            l2.square_destination().unwrap().host_node
+        );
         assert_eq!(l1.world_bounds(), l2.world_bounds());
-        assert_eq!(s1.vehicles.len(), 1);
+        assert_eq!(s1.vehicles.len(), 2);
         assert_eq!(s1.vehicles[0].road_id, s2.vehicles[0].road_id);
+        assert_eq!(s1.vehicles[1].road_id, s2.vehicles[1].road_id);
 
         let diff_positions = g1.nodes.len() != g3.nodes.len()
             || g1
@@ -1615,7 +1748,7 @@ mod tests {
             s1.update(&mut g1, &mut l1, FIXED_DT);
         }
 
-        let sum1 = save_current_game(&store, "harbor-7", &cam1, false, 1.0, None, &g1, &l1, &s1);
+        let sum1 = save_current_game(&store, "harbor-7", &cam1, false, 1.0, &[], &g1, &l1, &s1);
         assert_eq!(sum1.seed, "harbor-7");
         assert_eq!(sum1.credits, 555);
         assert_eq!(
@@ -1626,7 +1759,7 @@ mod tests {
         // Starting a new game overwrites the single save slot completely.
         let (g2, l2, s2) = generate_world("river-19");
         let cam2 = CameraRig::fit_graph_for_viewport(&g2, &l2, 1280.0, 800.0);
-        let sum2 = save_current_game(&store, "river-19", &cam2, false, 1.0, None, &g2, &l2, &s2);
+        let sum2 = save_current_game(&store, "river-19", &cam2, false, 1.0, &[], &g2, &l2, &s2);
         assert_eq!(sum2.seed, "river-19");
         let loaded = load_valid_save_from(&store, LANES_PER_DIRECTION)
             .and_then(|s| s.restore_world(LANES_PER_DIRECTION))
@@ -1660,7 +1793,7 @@ mod tests {
         for _ in 0..90 {
             s.update(&mut g, &mut l, FIXED_DT);
         }
-        save_current_game(&store, "cedar-42", &cam, true, 2.0, None, &g, &l, &s);
+        save_current_game(&store, "cedar-42", &cam, true, 2.0, &[], &g, &l, &s);
 
         let auto_loaded = resolve_startup_session(&store, &settings, DEFAULT_SEED, 1280.0, 800.0);
         assert_eq!(auto_loaded.screen, AppScreen::InGame);

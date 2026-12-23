@@ -1050,7 +1050,7 @@ impl SettingsMenu {
             ("Wheel / Q, E / -, +", "Zoom camera"),
             ("R", "Reset camera view"),
             ("Click Road Node", "Cycle intersection rule"),
-            ("Click Farm / Market", "Open upgrades & trucks"),
+            ("Click Farm/Market/Station", "Open upgrades & trucks"),
             ("Space", "Pause / Resume"),
             ("1 / 2 / 3", "Speed (1x / 2x / 4x)"),
             ("P / X", "Farm prod / Clear stock"),
@@ -1268,7 +1268,7 @@ impl SettingsMenu {
         draw_value_badge(tiers_badge, &tiers_summary, accent_color, 14.0);
 
         draw_text(
-            "Configure max Circle storage for each Farm upgrade level (1-96).",
+            "Configure max cargo storage for each Farm upgrade level (1-96).",
             storage_card.x + 16.0,
             storage_card.y + 41.0,
             13.5,
@@ -1455,9 +1455,9 @@ impl SettingsMenu {
             emerald,
         );
 
-        // Row 2: Market Unloading Speed
+        // Row 2: Market / Station Unloading Speed
         draw_text(
-            "Market Unloading Speed",
+            "Market/Station Unload",
             speed_card.x + 16.0,
             speed_card.y + 125.0,
             15.0,

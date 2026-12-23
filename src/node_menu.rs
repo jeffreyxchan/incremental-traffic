@@ -4,8 +4,8 @@
 use macroquad::prelude::*;
 
 use crate::logistics::{
-    FacilityId, FacilityKind, LogisticsWorld, NodeUpgradeKind, RouteId, UpgradeOffer,
-    BAY_TIMEOUT_SECONDS,
+    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, NodeUpgradeKind, RouteId,
+    UpgradeOffer, BAY_TIMEOUT_SECONDS,
 };
 use crate::road_graph::RoadGraph;
 use crate::vehicle::{TrafficSimulation, TRUCK_MAX_LOAD};
@@ -209,9 +209,13 @@ impl NodeMenu {
         let muted_color = Color::new(0.72, 0.79, 0.88, 1.0);
         let farm_color = Color::new(0.30, 0.96, 0.58, 1.0);
         let market_color = Color::new(0.98, 0.76, 0.24, 1.0);
-        let node_accent = match facility.kind {
-            FacilityKind::Source => farm_color,
-            FacilityKind::Destination => market_color,
+        let square_farm_color = Color::new(0.30, 0.82, 1.0, 1.0);
+        let station_color = Color::new(0.78, 0.50, 1.0, 1.0);
+        let node_accent = match (facility.kind, facility.commodity) {
+            (FacilityKind::Source, CommodityKind::Circle) => farm_color,
+            (FacilityKind::Source, CommodityKind::Square) => square_farm_color,
+            (FacilityKind::Destination, CommodityKind::Circle) => market_color,
+            (FacilityKind::Destination, CommodityKind::Square) => station_color,
         };
         let border_color = Color::new(0.28, 0.42, 0.58, 0.95);
 
@@ -360,8 +364,9 @@ impl NodeMenu {
         draw_rectangle_lines(sb.x, sb.y, sb.w, sb.h, 1.0, Color::new(0.20, 0.30, 0.42, 0.75));
         let stats_line = match facility.kind {
             FacilityKind::Source => format!(
-                "Node #{:02} | Produces: Circle ({:.2}/s) | Stock: {}/{} | Bays: {}/{}",
+                "Node #{:02} | Produces: {} ({:.2}/s) | Stock: {}/{} | Bays: {}/{}",
                 facility.host_node,
+                facility.commodity.label(),
                 facility.production_rate,
                 facility.inventory,
                 facility.max_inventory,
@@ -369,10 +374,13 @@ impl NodeMenu {
                 facility.bays.len()
             ),
             FacilityKind::Destination => format!(
-                "Node #{:02} | Accepts: Circle | Delivered: {} | {:.1}/min | Bays: {}/{}",
+                "Node #{:02} | Accepts: {} | Delivered: {} | {:.1}/min | Bays: {}/{}",
                 facility.host_node,
+                facility.commodity.label(),
                 facility.total_delivered,
-                logistics.delivery_rate.circles_per_minute,
+                logistics
+                    .delivery_rate_for(facility.commodity)
+                    .circles_per_minute,
                 facility.occupied_bays(),
                 facility.bays.len()
             ),
@@ -509,6 +517,10 @@ impl NodeMenu {
                 16.0,
                 title_color,
             );
+            let route_col = match route.commodity {
+                CommodityKind::Circle => farm_color,
+                CommodityKind::Square => square_farm_color,
+            };
             draw_text(
                 &format!(
                     "Shape: {}  |  Active Trucks: {}",
@@ -518,7 +530,7 @@ impl NodeMenu {
                 card_rect.x + 12.0,
                 card_rect.y + 42.0,
                 14.0,
-                farm_color,
+                route_col,
             );
             draw_text(
                 &format!(
@@ -692,11 +704,12 @@ mod tests {
     use crate::road_graph::RoadGraph;
 
     #[test]
-    fn node_menu_layout_fits_inside_popup_for_both_farm_and_market() {
+    fn node_menu_layout_fits_inside_popup_for_all_four_facilities() {
         let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
-        let logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let logistics = LogisticsWorld::new_city(&graph);
+        assert_eq!(logistics.facilities.len(), 4);
 
-        for fid in [logistics.source_id, logistics.dest_id] {
+        for fid in 0..logistics.facilities.len() {
             let offers = logistics.upgrade_offers(fid);
             let route_ids: Vec<RouteId> = logistics
                 .routes_for_facility(fid)

@@ -8,8 +8,8 @@
 use macroquad::math::Vec2;
 
 use crate::logistics::{
-    BayActivity, CommodityKind, FacilityId, LogisticsWorld, RouteId, BAY_STALL_EXIT_CLEARANCE,
-    BAY_TIMEOUT_SECONDS,
+    BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsWorld, RouteId,
+    BAY_STALL_EXIT_CLEARANCE, BAY_TIMEOUT_SECONDS,
 };
 pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
@@ -361,51 +361,62 @@ impl TrafficSimulation {
 
         let mut next_id = 0usize;
 
-        // 1. Place up to 2 initial delivery trucks directly inside Farm bays so loading
-        //    starts visibly on frame 1.
-        let docked_start_trucks = truck_count.min(2).min(logistics.source().bays.len());
-        let source_id = logistics.source_id;
-        let dest_id = logistics.dest_id;
-        let commodity = logistics.source().commodity;
+        // 1. Place up to 2 initial delivery trucks per route directly inside Source bays so
+        //    loading starts visibly on frame 1 for every active supply chain.
+        let route_count = logistics.routes.len();
+        let mut docked_per_route = vec![0usize; route_count];
+        let mut docked_start_trucks = 0usize;
 
-        for _ in 0..docked_start_trucks {
-            if let Some(bay_idx) =
-                logistics.facilities[source_id].claim_free_bay(next_id, BayActivity::Loading)
-            {
-                self.vehicles.push(Vehicle {
-                    id: next_id,
-                    road_id: 0,
-                    lane_index: 0,
-                    distance_along_road: 0.0,
-                    current_speed: 0.0,
-                    length: TRUCK_LENGTH,
-                    width: TRUCK_WIDTH,
-                    target_speed: TRUCK_TARGET_SPEED,
-                    color: TRUCK_COLOR,
-                    brake_intensity: 0.0,
-                    next_route: None,
-                    prev_route: None,
-                    prev_facility_exit: None,
-                    facility_drive: None,
-                    stop_wait_time: 0.0,
-                    intersection_cleared: false,
-                    claimed_node: None,
-                    trips_completed: 0,
-                    role: VehicleRole::DeliveryTruck(TruckState {
-                        source_id,
-                        dest_id,
-                        commodity,
-                        cargo: 0,
-                        max_load: TRUCK_MAX_LOAD,
-                        phase: TruckPhase::LoadingAtSource {
-                            bay_index: bay_idx,
-                            wait_timer: 0.0,
-                            transfer_accum: 0.0,
-                        },
-                        round_trips_completed: 0,
-                    }),
-                });
-                next_id += 1;
+        if route_count > 0 {
+            for t_idx in 0..truck_count {
+                let r_idx = t_idx % route_count;
+                if docked_per_route[r_idx] >= 2 {
+                    continue;
+                }
+                let route = &logistics.routes[r_idx];
+                let source_id = route.source_id;
+                let dest_id = route.dest_id;
+                let commodity = route.commodity;
+                if let Some(bay_idx) =
+                    logistics.facilities[source_id].claim_free_bay(next_id, BayActivity::Loading)
+                {
+                    self.vehicles.push(Vehicle {
+                        id: next_id,
+                        road_id: 0,
+                        lane_index: 0,
+                        distance_along_road: 0.0,
+                        current_speed: 0.0,
+                        length: TRUCK_LENGTH,
+                        width: TRUCK_WIDTH,
+                        target_speed: TRUCK_TARGET_SPEED,
+                        color: TRUCK_COLOR,
+                        brake_intensity: 0.0,
+                        next_route: None,
+                        prev_route: None,
+                        prev_facility_exit: None,
+                        facility_drive: None,
+                        stop_wait_time: 0.0,
+                        intersection_cleared: false,
+                        claimed_node: None,
+                        trips_completed: 0,
+                        role: VehicleRole::DeliveryTruck(TruckState {
+                            source_id,
+                            dest_id,
+                            commodity,
+                            cargo: 0,
+                            max_load: TRUCK_MAX_LOAD,
+                            phase: TruckPhase::LoadingAtSource {
+                                bay_index: bay_idx,
+                                wait_timer: 0.0,
+                                transfer_accum: 0.0,
+                            },
+                            round_trips_completed: 0,
+                        }),
+                    });
+                    docked_per_route[r_idx] += 1;
+                    docked_start_trucks += 1;
+                    next_id += 1;
+                }
             }
         }
 
@@ -480,10 +491,15 @@ impl TrafficSimulation {
                     .clamp(usable_start, usable_end);
                 let lane_limit = edge.lanes[lane_index].speed_limit;
 
-                if trucks_spawned_on_road < road_trucks_remaining {
-                    // Alternate initial road trucks between heading to Market (with cargo)
-                    // and heading back to Farm (empty) for immediate visual activity.
-                    let heading_to_dest = trucks_spawned_on_road % 2 == 0;
+                if trucks_spawned_on_road < road_trucks_remaining && route_count > 0 {
+                    let route = &logistics.routes[trucks_spawned_on_road % route_count];
+                    let source_id = route.source_id;
+                    let dest_id = route.dest_id;
+                    let commodity = route.commodity;
+
+                    // Alternate initial road trucks between heading to Destination (with cargo)
+                    // and heading back to Source (empty) for immediate visual activity.
+                    let heading_to_dest = (trucks_spawned_on_road / route_count) % 2 == 0;
                     let phase = if heading_to_dest {
                         TruckPhase::HeadingToDestination
                     } else {
@@ -1268,7 +1284,8 @@ impl TrafficSimulation {
                     )
                 });
                 if is_front_unassigned {
-                    let is_source = facility_id == logistics.source_id;
+                    let is_source =
+                        logistics.facilities[facility_id].kind == FacilityKind::Source;
                     let cargo_now = self.vehicles[idx].as_truck().map_or(0, |t| t.cargo);
                     let initial_activity = if is_source {
                         BayActivity::Loading
@@ -1420,7 +1437,8 @@ impl TrafficSimulation {
                     self.vehicles[idx].current_speed = 0.0;
                     self.vehicles[idx].brake_intensity = 0.0;
                     self.vehicles[idx].facility_drive = None;
-                    let is_source = facility_id == logistics.source_id;
+                    let is_source =
+                        logistics.facilities[facility_id].kind == FacilityKind::Source;
                     if let VehicleRole::DeliveryTruck(ref mut truck) = self.vehicles[idx].role {
                         truck.phase = if is_source {
                             TruckPhase::LoadingAtSource {
@@ -2027,11 +2045,23 @@ impl TrafficSimulation {
             .count()
     }
 
-    /// Aggregates live delivery truck states for the Logistics HUD.
+    /// Aggregates live delivery truck states across all commodities.
     pub fn truck_summary(&self) -> TruckSummary {
+        self.summarize_trucks(|_| true)
+    }
+
+    /// Aggregates live delivery truck states filtered to `commodity`.
+    pub fn truck_summary_for_commodity(&self, commodity: CommodityKind) -> TruckSummary {
+        self.summarize_trucks(|t| t.commodity == commodity)
+    }
+
+    fn summarize_trucks<F: Fn(&TruckState) -> bool>(&self, pred: F) -> TruckSummary {
         let mut summary = TruckSummary::default();
         for v in &self.vehicles {
             if let Some(t) = v.as_truck() {
+                if !pred(t) {
+                    continue;
+                }
                 summary.total_trucks += 1;
                 summary.cargo_in_transit += t.cargo;
                 summary.total_round_trips += t.round_trips_completed;
@@ -2930,7 +2960,7 @@ mod tests {
         sim_b.spawn_mixed_fleet(&graph_b, &mut logistics_b, 1, 18);
 
         let dt = 1.0 / 60.0;
-        for _ in 0..(120 * 60) {
+        for _ in 0..(240 * 60) {
             sim_a.update(&mut graph_a, &mut logistics_a, dt);
             sim_b.update(&mut graph_b, &mut logistics_b, dt);
         }
@@ -3338,6 +3368,53 @@ mod tests {
             logistics.destination().total_delivered,
             7,
             "Expected both trucks to sequentially park, unload, and depart"
+        );
+    }
+
+    #[test]
+    fn organic_map_city_with_circle_and_square_routes_delivers_both_commodities() {
+        let seed = crate::road_graph::hash_seed("harbor-7");
+        let mut graph = RoadGraph::new_organic(seed, 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        let mut sim = TrafficSimulation::new(seed ^ 0x5452_4146_4649_4331);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+
+        assert_eq!(sim.vehicles.len(), 2);
+        assert_eq!(
+            sim.truck_summary_for_commodity(CommodityKind::Circle)
+                .total_trucks,
+            1
+        );
+        assert_eq!(
+            sim.truck_summary_for_commodity(CommodityKind::Square)
+                .total_trucks,
+            1
+        );
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..(240 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+        }
+
+        assert!(
+            logistics.destination().total_delivered >= 4,
+            "Expected Circle Market deliveries, got {}",
+            logistics.destination().total_delivered
+        );
+        assert!(
+            logistics.square_destination().unwrap().total_delivered >= 4,
+            "Expected Train Station Square deliveries, got {}",
+            logistics.square_destination().unwrap().total_delivered
+        );
+        assert!(
+            sim.truck_summary_for_commodity(CommodityKind::Circle)
+                .total_round_trips
+                >= 1
+        );
+        assert!(
+            sim.truck_summary_for_commodity(CommodityKind::Square)
+                .total_round_trips
+                >= 1
         );
     }
 }

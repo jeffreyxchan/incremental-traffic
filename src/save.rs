@@ -26,7 +26,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 1;
+pub const SAVE_FORMAT_VERSION: u32 = 2;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
 
@@ -49,7 +49,7 @@ pub struct RestoredWorld {
     pub camera_ppm: f32,
     pub user_paused: bool,
     pub time_scale: f32,
-    pub paused_farm_rate: Option<f32>,
+    pub paused_farm_rates: Vec<(usize, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,10 +83,12 @@ pub struct SavedFacilityState {
 pub struct SavedLogisticsState {
     pub credits: u64,
     pub payout_per_circle: u64,
+    pub payout_per_square: u64,
     pub storage_capacities: [u32; 4],
     pub base_loading_speed: f32,
     pub base_unloading_speed: f32,
     pub delivery_rate: DeliveryRateTracker,
+    pub square_delivery_rate: DeliveryRateTracker,
     pub facilities: Vec<SavedFacilityState>,
     pub routes_trucks_purchased: Vec<u32>,
 }
@@ -109,7 +111,7 @@ pub struct GameSave {
     pub camera_ppm: f32,
     pub user_paused: bool,
     pub time_scale: f32,
-    pub paused_farm_rate: Option<f32>,
+    pub paused_farm_rates: Vec<(usize, f32)>,
     pub nodes: Vec<SavedNodeState>,
     pub logistics: SavedLogisticsState,
     pub sim: SavedSimulationState,
@@ -124,7 +126,7 @@ impl GameSave {
         camera_ppm: f32,
         user_paused: bool,
         time_scale: f32,
-        paused_farm_rate: Option<f32>,
+        paused_farm_rates: &[(usize, f32)],
         graph: &RoadGraph,
         logistics: &LogisticsWorld,
         sim: &TrafficSimulation,
@@ -177,15 +179,17 @@ impl GameSave {
             camera_ppm,
             user_paused,
             time_scale,
-            paused_farm_rate,
+            paused_farm_rates: paused_farm_rates.to_vec(),
             nodes,
             logistics: SavedLogisticsState {
                 credits: logistics.credits,
                 payout_per_circle: logistics.payout_per_circle,
+                payout_per_square: logistics.payout_per_square,
                 storage_capacities: logistics.storage_capacities,
                 base_loading_speed: logistics.base_loading_speed,
                 base_unloading_speed: logistics.base_unloading_speed,
                 delivery_rate: logistics.delivery_rate,
+                square_delivery_rate: logistics.square_delivery_rate,
                 facilities,
                 routes_trucks_purchased,
             },
@@ -235,7 +239,7 @@ impl GameSave {
         {
             return None;
         }
-        if let Some(rate) = self.paused_farm_rate {
+        for &(_, rate) in &self.paused_farm_rates {
             if !rate.is_finite() || rate < 0.0 {
                 return None;
             }
@@ -243,7 +247,7 @@ impl GameSave {
 
         let numeric_seed = hash_seed(&self.active_seed);
         let mut graph = RoadGraph::new_organic(numeric_seed, lanes_per_direction);
-        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut logistics = LogisticsWorld::new_city(&graph);
         let mut sim = TrafficSimulation::new(self.sim.rng_state);
 
         if self.nodes.len() != graph.nodes.len() {
@@ -254,6 +258,11 @@ impl GameSave {
         }
         if self.logistics.routes_trucks_purchased.len() != logistics.routes.len() {
             return None;
+        }
+        for &(fac_id, _) in &self.paused_farm_rates {
+            if fac_id >= logistics.facilities.len() {
+                return None;
+            }
         }
 
         for (node, saved_node) in graph.nodes.iter_mut().zip(self.nodes.iter()) {
@@ -269,13 +278,16 @@ impl GameSave {
         graph.geometry_revision = graph.geometry_revision.wrapping_add(1);
 
         let dr = &self.logistics.delivery_rate;
-        if !dr.window_seconds.is_finite()
-            || !dr.elapsed.is_finite()
-            || dr.elapsed < 0.0
-            || !dr.circles_per_minute.is_finite()
-            || dr.circles_per_minute < 0.0
-        {
-            return None;
+        let sdr = &self.logistics.square_delivery_rate;
+        for rate in [dr, sdr] {
+            if !rate.window_seconds.is_finite()
+                || !rate.elapsed.is_finite()
+                || rate.elapsed < 0.0
+                || !rate.circles_per_minute.is_finite()
+                || rate.circles_per_minute < 0.0
+            {
+                return None;
+            }
         }
         if !self.logistics.base_loading_speed.is_finite()
             || !self.logistics.base_unloading_speed.is_finite()
@@ -285,6 +297,7 @@ impl GameSave {
 
         logistics.credits = self.logistics.credits;
         logistics.payout_per_circle = self.logistics.payout_per_circle;
+        logistics.payout_per_square = self.logistics.payout_per_square;
         logistics.storage_capacities = self
             .logistics
             .storage_capacities
@@ -304,6 +317,14 @@ impl GameSave {
             last_window_count: dr.last_window_count,
             circles_per_minute: dr.circles_per_minute,
             completed_windows: dr.completed_windows,
+        };
+        logistics.square_delivery_rate = DeliveryRateTracker {
+            window_seconds: sdr.window_seconds.max(1.0),
+            elapsed: sdr.elapsed,
+            current_window_count: sdr.current_window_count,
+            last_window_count: sdr.last_window_count,
+            circles_per_minute: sdr.circles_per_minute,
+            completed_windows: sdr.completed_windows,
         };
 
         for (fac, saved_fac) in logistics
@@ -373,10 +394,10 @@ impl GameSave {
             logistics,
             sim,
             camera_target: Vec2::new(self.camera_target[0], self.camera_target[1]),
-            camera_ppm: self.camera_ppm.clamp(0.45, 14.0),
+            camera_ppm: self.camera_ppm.clamp(0.38, 14.0),
             user_paused: self.user_paused,
             time_scale: self.time_scale.clamp(0.25, 16.0),
-            paused_farm_rate: self.paused_farm_rate,
+            paused_farm_rates: self.paused_farm_rates.clone(),
         })
     }
 
@@ -394,7 +415,15 @@ impl GameSave {
         w.field_f32("camera_ppm", self.camera_ppm);
         w.field_bool("user_paused", self.user_paused);
         w.field_f32("time_scale", self.time_scale);
-        w.field_opt_f32("paused_farm_rate", self.paused_farm_rate);
+        w.field_key("paused_farm_rates");
+        w.begin_array();
+        for &(fac_id, rate) in &self.paused_farm_rates {
+            w.begin_object();
+            w.field_u64("facility_id", fac_id as u64);
+            w.field_f32("rate", rate);
+            w.end_object();
+        }
+        w.end_array();
 
         w.field_key("nodes");
         w.begin_array();
@@ -430,7 +459,15 @@ impl GameSave {
         let camera_ppm = obj.get("camera_ppm")?.as_f32()?;
         let user_paused = obj.get("user_paused")?.as_bool()?;
         let time_scale = obj.get("time_scale")?.as_f32()?;
-        let paused_farm_rate = obj.get("paused_farm_rate")?.as_opt_f32()?;
+        let paused_arr = obj.get("paused_farm_rates")?.as_array()?;
+        let mut paused_farm_rates = Vec::with_capacity(paused_arr.len());
+        for item in paused_arr {
+            let p_obj = item.as_object()?;
+            paused_farm_rates.push((
+                p_obj.get("facility_id")?.as_usize()?,
+                p_obj.get("rate")?.as_f32()?,
+            ));
+        }
 
         let nodes_arr = obj.get("nodes")?.as_array()?;
         let mut nodes = Vec::with_capacity(nodes_arr.len());
@@ -449,7 +486,7 @@ impl GameSave {
             camera_ppm,
             user_paused,
             time_scale,
-            paused_farm_rate,
+            paused_farm_rates,
             nodes,
             logistics,
             sim,
@@ -667,7 +704,10 @@ fn validate_vehicle(v: &Vehicle, graph: &RoadGraph, logistics: &LogisticsWorld) 
     match v.role {
         VehicleRole::Ambient => true,
         VehicleRole::DeliveryTruck(t) => {
-            if t.source_id >= logistics.facilities.len() || t.dest_id >= logistics.facilities.len()
+            if t.source_id >= logistics.facilities.len()
+                || t.dest_id >= logistics.facilities.len()
+                || t.commodity != logistics.facilities[t.source_id].commodity
+                || t.commodity != logistics.facilities[t.dest_id].commodity
             {
                 return false;
             }
@@ -765,12 +805,14 @@ fn parse_bay_activity(s: &str) -> Option<BayActivity> {
 fn commodity_str(c: CommodityKind) -> &'static str {
     match c {
         CommodityKind::Circle => "circle",
+        CommodityKind::Square => "square",
     }
 }
 
 fn parse_commodity(s: &str) -> Option<CommodityKind> {
     match s {
         "circle" => Some(CommodityKind::Circle),
+        "square" => Some(CommodityKind::Square),
         _ => None,
     }
 }
@@ -880,10 +922,34 @@ fn read_saved_node(val: &json::Value) -> Option<SavedNodeState> {
     })
 }
 
+fn write_delivery_rate(w: &mut json::Writer, dr: &DeliveryRateTracker) {
+    w.begin_object();
+    w.field_f32("window_seconds", dr.window_seconds);
+    w.field_f32("elapsed", dr.elapsed);
+    w.field_u64("current_window_count", dr.current_window_count as u64);
+    w.field_u64("last_window_count", dr.last_window_count as u64);
+    w.field_f32("circles_per_minute", dr.circles_per_minute);
+    w.field_u64("completed_windows", dr.completed_windows);
+    w.end_object();
+}
+
+fn read_delivery_rate(val: &json::Value) -> Option<DeliveryRateTracker> {
+    let dr_obj = val.as_object()?;
+    Some(DeliveryRateTracker {
+        window_seconds: dr_obj.get("window_seconds")?.as_f32()?,
+        elapsed: dr_obj.get("elapsed")?.as_f32()?,
+        current_window_count: dr_obj.get("current_window_count")?.as_u32()?,
+        last_window_count: dr_obj.get("last_window_count")?.as_u32()?,
+        circles_per_minute: dr_obj.get("circles_per_minute")?.as_f32()?,
+        completed_windows: dr_obj.get("completed_windows")?.as_u64()?,
+    })
+}
+
 fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
     w.begin_object();
     w.field_u64("credits", log.credits);
     w.field_u64("payout_per_circle", log.payout_per_circle);
+    w.field_u64("payout_per_square", log.payout_per_square);
 
     w.field_key("storage_capacities");
     w.begin_array();
@@ -896,20 +962,10 @@ fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
     w.field_f32("base_unloading_speed", log.base_unloading_speed);
 
     w.field_key("delivery_rate");
-    w.begin_object();
-    w.field_f32("window_seconds", log.delivery_rate.window_seconds);
-    w.field_f32("elapsed", log.delivery_rate.elapsed);
-    w.field_u64(
-        "current_window_count",
-        log.delivery_rate.current_window_count as u64,
-    );
-    w.field_u64(
-        "last_window_count",
-        log.delivery_rate.last_window_count as u64,
-    );
-    w.field_f32("circles_per_minute", log.delivery_rate.circles_per_minute);
-    w.field_u64("completed_windows", log.delivery_rate.completed_windows);
-    w.end_object();
+    write_delivery_rate(w, &log.delivery_rate);
+
+    w.field_key("square_delivery_rate");
+    write_delivery_rate(w, &log.square_delivery_rate);
 
     w.field_key("facilities");
     w.begin_array();
@@ -961,6 +1017,7 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
     let obj = val.as_object()?;
     let credits = obj.get("credits")?.as_u64()?;
     let payout_per_circle = obj.get("payout_per_circle")?.as_u64()?;
+    let payout_per_square = obj.get("payout_per_square")?.as_u64()?;
 
     let caps_arr = obj.get("storage_capacities")?.as_array()?;
     if caps_arr.len() != 4 {
@@ -976,15 +1033,8 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
     let base_loading_speed = obj.get("base_loading_speed")?.as_f32()?;
     let base_unloading_speed = obj.get("base_unloading_speed")?.as_f32()?;
 
-    let dr_obj = obj.get("delivery_rate")?.as_object()?;
-    let delivery_rate = DeliveryRateTracker {
-        window_seconds: dr_obj.get("window_seconds")?.as_f32()?,
-        elapsed: dr_obj.get("elapsed")?.as_f32()?,
-        current_window_count: dr_obj.get("current_window_count")?.as_u32()?,
-        last_window_count: dr_obj.get("last_window_count")?.as_u32()?,
-        circles_per_minute: dr_obj.get("circles_per_minute")?.as_f32()?,
-        completed_windows: dr_obj.get("completed_windows")?.as_u64()?,
-    };
+    let delivery_rate = read_delivery_rate(obj.get("delivery_rate")?)?;
+    let square_delivery_rate = read_delivery_rate(obj.get("square_delivery_rate")?)?;
 
     let fac_arr = obj.get("facilities")?.as_array()?;
     let mut facilities = Vec::with_capacity(fac_arr.len());
@@ -1033,10 +1083,12 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
     Some(SavedLogisticsState {
         credits,
         payout_per_circle,
+        payout_per_square,
         storage_capacities,
         base_loading_speed,
         base_unloading_speed,
         delivery_rate,
+        square_delivery_rate,
         facilities,
         routes_trucks_purchased,
     })
@@ -1484,14 +1536,6 @@ mod json {
             }
         }
 
-        pub fn field_opt_f32(&mut self, key: &str, v: Option<f32>) {
-            self.field_key(key);
-            match v {
-                Some(n) => self.f32(n),
-                None => self.null(),
-            }
-        }
-
         pub fn field_opt_str(&mut self, key: &str, v: Option<&str>) {
             self.field_key(key);
             match v {
@@ -1611,14 +1655,6 @@ mod json {
         pub fn as_f32(&self) -> Option<f32> {
             match self {
                 Value::Number(n) => n.parse::<f32>().ok().filter(|v| v.is_finite()),
-                _ => None,
-            }
-        }
-
-        pub fn as_opt_f32(&self) -> Option<Option<f32>> {
-            match self {
-                Value::Null => Some(None),
-                Value::Number(n) => n.parse::<f32>().ok().filter(|v| v.is_finite()).map(Some),
                 _ => None,
             }
         }
@@ -1871,11 +1907,11 @@ mod tests {
         let seed_text = "harbor-\"7\"\\test";
         let num_seed = hash_seed(seed_text);
         let mut graph = RoadGraph::new_organic(num_seed, 1);
-        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut logistics = LogisticsWorld::new_city(&graph);
         let mut sim = TrafficSimulation::new(num_seed ^ 0x5452_4146_4649_4331);
-        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
 
-        // Advance simulation, purchase upgrades + a 2nd truck, and cycle a node rule.
+        // Advance simulation, purchase upgrades + another truck, and cycle a node rule.
         for _ in 0..300 {
             sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
         }
@@ -1884,7 +1920,10 @@ mod tests {
         let dst_id = logistics.dest_id;
         assert!(logistics.buy_upgrade(src_id, NodeUpgradeKind::AddBay, &mut graph));
         assert!(logistics.buy_upgrade(src_id, NodeUpgradeKind::StorageCapacity, &mut graph));
-        assert!(logistics.buy_upgrade(dst_id, NodeUpgradeKind::CirclePayout, &mut graph));
+        assert!(logistics.buy_upgrade(dst_id, NodeUpgradeKind::SalePayout, &mut graph));
+        if let Some(sq_dst) = logistics.square_dest_id {
+            assert!(logistics.buy_upgrade(sq_dst, NodeUpgradeKind::SalePayout, &mut graph));
+        }
         assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         graph.cycle_intersection_rule(0);
         for _ in 0..90 {
@@ -1898,7 +1937,7 @@ mod tests {
             2.4,
             true,
             2.0,
-            Some(1.65),
+            &[(src_id, 1.65)],
             &graph,
             &logistics,
             &sim,
@@ -1910,7 +1949,7 @@ mod tests {
         let summary = load_save_summary_from(&store, 1).expect("valid summary");
         assert_eq!(summary.seed, seed_text);
         assert_eq!(summary.credits, logistics.credits);
-        assert_eq!(summary.truck_count, 2);
+        assert_eq!(summary.truck_count, 3);
 
         let loaded = load_valid_save_from(&store, 1).expect("valid save");
         let mut restored = loaded.restore_world(1).expect("restore world");
@@ -1919,11 +1958,15 @@ mod tests {
         assert!((restored.camera_ppm - 2.4).abs() < 1e-6);
         assert!(restored.user_paused);
         assert!((restored.time_scale - 2.0).abs() < 1e-6);
-        assert_eq!(restored.paused_farm_rate, Some(1.65));
+        assert_eq!(restored.paused_farm_rates, vec![(src_id, 1.65)]);
         assert_eq!(restored.logistics.credits, logistics.credits);
         assert_eq!(
             restored.logistics.payout_per_circle,
             logistics.payout_per_circle
+        );
+        assert_eq!(
+            restored.logistics.payout_per_square,
+            logistics.payout_per_square
         );
         assert_eq!(restored.logistics.source().bays.len(), 2);
         assert_eq!(
@@ -1948,6 +1991,10 @@ mod tests {
             restored.logistics.destination().total_delivered,
             logistics.destination().total_delivered
         );
+        assert_eq!(
+            restored.logistics.square_destination().map(|d| d.total_delivered),
+            logistics.square_destination().map(|d| d.total_delivered)
+        );
         for (a, b) in sim.vehicles.iter().zip(restored.sim.vehicles.iter()) {
             assert_eq!(a.road_id, b.road_id);
             assert_eq!(a.distance_along_road.to_bits(), b.distance_along_road.to_bits());
@@ -1968,9 +2015,9 @@ mod tests {
 
         // Starting a new game overwrites the incompatible save cleanly.
         let graph = RoadGraph::new_organic(hash_seed("cedar-42"), 1);
-        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut logistics = LogisticsWorld::new_city(&graph);
         let mut sim = TrafficSimulation::new(123);
-        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
         let fresh = GameSave::capture(
             "cedar-42",
             10.0,
@@ -1978,7 +2025,7 @@ mod tests {
             1.5,
             false,
             1.0,
-            None,
+            &[],
             &graph,
             &logistics,
             &sim,
@@ -1991,9 +2038,9 @@ mod tests {
     #[test]
     fn restore_rejects_out_of_bounds_vehicle_and_mismatched_node_count() {
         let graph = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
-        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut logistics = LogisticsWorld::new_city(&graph);
         let mut sim = TrafficSimulation::new(99);
-        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
 
         let mut save = GameSave::capture(
             "harbor-7",
@@ -2002,7 +2049,7 @@ mod tests {
             1.0,
             false,
             1.0,
-            None,
+            &[],
             &graph,
             &logistics,
             &sim,
@@ -2022,7 +2069,7 @@ mod tests {
             1.0,
             false,
             1.0,
-            None,
+            &[],
             &graph,
             &logistics,
             &sim,
