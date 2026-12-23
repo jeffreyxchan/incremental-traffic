@@ -1079,9 +1079,9 @@ impl TruckType {
         }
     }
 
-    pub const CAB_LENGTH: f32 = 2.4;
-    pub const BED_LENGTH: f32 = 3.0;
-    pub const HITCH_GAP: f32 = 0.45;
+    pub const CAB_LENGTH: f32 = 4.8;
+    pub const BED_LENGTH: f32 = 6.0;
+    pub const HITCH_GAP: f32 = 0.90;
 
     /// Returns `(cab_center_offset, bed_center_offsets, hitch_center_offsets)` relative to the
     /// vehicle's logical midpoint (`+` forward toward cab nose, `-` backward toward last trailer).
@@ -1112,9 +1112,9 @@ impl TruckType {
     #[inline]
     pub const fn width(self) -> f32 {
         match self {
-            Self::Light => 2.25,
-            Self::Medium => 2.45,
-            Self::Heavy => 2.60,
+            Self::Light => 4.50,
+            Self::Medium => 4.90,
+            Self::Heavy => 5.20,
         }
     }
 
@@ -1218,7 +1218,7 @@ impl LogisticsRoute {
 }
 
 /// Lateral lane centerline offset (meters) on the 2-lane facility access driveway.
-pub const DRIVEWAY_LANE_OFFSET: f32 = 1.9;
+pub const DRIVEWAY_LANE_OFFSET: f32 = 2.8;
 /// Distance (meters) along the bay exit path before a departing truck releases its bay stall.
 pub const BAY_STALL_EXIT_CLEARANCE: f32 = 8.5;
 
@@ -1565,14 +1565,14 @@ impl LogisticsFacility {
         let right = self.right();
         let half = self.block_size * 0.5;
 
-        let bay_x = -4.5f32;
+        let bay_x = -9.5f32;
         let usable_y_min = -(half - 18.0);
         let usable_y_max = half - 13.0;
         let span = (usable_y_max - usable_y_min).max(12.0);
         let step = if count <= 1 {
             0.0
         } else {
-            (span / (count - 1) as f32).min(8.6)
+            (span / (count - 1) as f32).min(9.6)
         };
         let group_half = 0.5 * step * (count - 1) as f32;
         let center_y = 2.5f32.clamp(usable_y_min + group_half, usable_y_max - group_half);
@@ -1581,9 +1581,9 @@ impl LogisticsFacility {
         let return_y = -(half - 6.5);
         let p_gate_in = self.to_world(Vec2::new(-half, DRIVEWAY_LANE_OFFSET));
         let p_gate_out = self.to_world(Vec2::new(-half, -DRIVEWAY_LANE_OFFSET));
-        let p_ret_start = self.to_world(Vec2::new(1.5, return_y));
-        let p_ret_end = self.to_world(Vec2::new(-10.5, return_y));
-        let s_handle = ((half - 10.5) * 0.45).clamp(4.0, 11.0);
+        let p_ret_start = self.to_world(Vec2::new(2.5, return_y));
+        let p_ret_end = self.to_world(Vec2::new(-12.5, return_y));
+        let s_handle = ((half - 12.5) * 0.45).clamp(4.0, 11.0);
         let seg_return_straight = Spline1D::straight(p_ret_start, p_ret_end);
         let seg_gate_out = Spline1D::cubic(
             p_ret_end,

@@ -602,6 +602,12 @@ impl GameSave {
         sim.tick_count = self.sim.tick_count;
         sim.total_trips_completed = self.sim.total_trips_completed;
         sim.vehicles = self.sim.vehicles.clone();
+        for v in &mut sim.vehicles {
+            if let VehicleRole::DeliveryTruck(t) = v.role {
+                v.length = t.truck_type.length();
+                v.width = t.truck_type.width();
+            }
+        }
 
         Some(RestoredWorld {
             active_seed: self.active_seed.clone(),

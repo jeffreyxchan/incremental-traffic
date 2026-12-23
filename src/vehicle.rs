@@ -6119,8 +6119,14 @@ mod tests {
             assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, rid));
         }
 
-        for _ in 0..(900 * 60) {
+        for _ in 0..(1500 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
+            if logistics
+                .destination_for(CommodityKind::Core)
+                .is_some_and(|d| d.total_delivered >= 2)
+            {
+                break;
+            }
         }
 
         let spaceport = logistics.destination_for(CommodityKind::Core).unwrap();
@@ -6764,8 +6770,10 @@ mod tests {
         };
         let node5_pos = graph.nodes[5].position;
         let node5_r = graph.nodes[5].radius;
-        assert!((node5_r - 16.0).abs() < 1e-4, "2-lane radius={node5_r}");
-        assert!((inner_r - 6.8).abs() < 1e-4, "2-lane inner={inner_r}");
+        let expected_r = crate::road_graph::roundabout_outer_radius(graph.nodes[5].base_radius);
+        let expected_inner = crate::road_graph::roundabout_inner_radius(expected_r);
+        assert!((node5_r - expected_r).abs() < 1e-4, "2-lane radius={node5_r}");
+        assert!((inner_r - expected_inner).abs() < 1e-4, "2-lane inner={inner_r}");
 
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
         let find_road = |a: usize, b: usize| {
@@ -7414,8 +7422,10 @@ mod tests {
                         {
                             saw_mid_bridge_span = true;
                             let river_dist = river.dist_to_centerline(pose.position);
+                            let max_bridge_dist =
+                                river.half_width + edge.total_width() * 0.8 + graph.lane_width + 5.0;
                             assert!(
-                                river_dist <= river.half_width + 10.0,
+                                river_dist <= max_bridge_dist,
                                 "bridge-traversing vehicle drifted far from river channel: {river_dist}"
                             );
                         }

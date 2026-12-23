@@ -1648,6 +1648,9 @@ pub struct RoadGraph {
 }
 
 impl RoadGraph {
+    /// Standard per-lane width (meters) accommodating doubled articulated delivery trucks cleanly.
+    pub const DEFAULT_LANE_WIDTH: f32 = 5.6;
+
     /// Builds a clean `cols x rows` intersection grid with bidirectional multi-lane road corridors.
     #[allow(dead_code)]
     pub fn new_grid(
@@ -1659,7 +1662,7 @@ impl RoadGraph {
         assert!(cols >= 2 && rows >= 2, "Grid must be at least 2x2");
         assert!(lanes_per_direction >= 1, "Roads need at least 1 lane");
 
-        let lane_width = 3.8f32;
+        let lane_width = Self::DEFAULT_LANE_WIDTH;
         let half_corridor_width = lane_width * lanes_per_direction as f32;
         let intersection_radius = half_corridor_width + 2.4;
         let half_w = 0.5 * cols as f32 * block_spacing;
@@ -1730,7 +1733,7 @@ impl RoadGraph {
         assert!(lanes_per_direction >= 1, "Roads need at least 1 lane");
 
         let mut rng = DeterministicRng::new(seed ^ 0xA076_1D64_78BD_642F);
-        let lane_width = 3.8f32;
+        let lane_width = Self::DEFAULT_LANE_WIDTH;
         let half_corridor_width = lane_width * lanes_per_direction as f32;
         let base_radius = half_corridor_width + 2.4;
         let road_half_width = half_corridor_width + 1.1;
@@ -4870,7 +4873,7 @@ impl RoadGraph {
                                 }
                                 for seg in pts.windows(2) {
                                     let mid = (seg[0] + seg[1]) * 0.5;
-                                    if node.id == tc.existing_v && mid.distance(pb) < 28.0 {
+                                    if node.id == tc.existing_v && mid.distance(pb) < req + 8.0 {
                                         continue;
                                     }
                                     if point_segment_dist_sq(node.position, seg[0], seg[1])
@@ -7105,29 +7108,32 @@ mod tests {
             other => panic!("Expected Roundabout, got {other:?}"),
         };
         let roundabout_r = graph.nodes[node_id].radius;
+        let expected_single_r = roundabout_outer_radius(base_r);
+        let expected_single_inner = roundabout_inner_radius(expected_single_r);
         assert!(
-            (roundabout_r - (base_r + 6.0)).abs() < 1e-4 && (roundabout_r - 12.2).abs() < 1e-4,
-            "1-lane roundabout outer radius should match moderate sizing (12.2m): base={base_r}, roundabout={roundabout_r}"
+            (roundabout_r - expected_single_r).abs() < 1e-4,
+            "1-lane roundabout outer radius should match moderate sizing ({expected_single_r}m): base={base_r}, roundabout={roundabout_r}"
         );
         assert!(
-            (inner_r - 5.856).abs() < 1e-3 && roundabout_r - inner_r > 6.0,
-            "1-lane roundabout inner radius should scale moderately (~5.856m) with wide ring: inner={inner_r}, outer={roundabout_r}"
+            (inner_r - expected_single_inner).abs() < 1e-3 && roundabout_r - inner_r > 6.0,
+            "1-lane roundabout inner radius should scale moderately (~{expected_single_inner}m) with wide ring: inner={inner_r}, outer={roundabout_r}"
         );
 
         // Upgrading an attached edge while in Roundabout keeps enlarged scaling.
         graph.add_directed_road(node_id, 6, 2, graph.lane_width);
         let multi_base = 2.0 * graph.lane_width + 2.4;
+        let expected_multi_r = roundabout_outer_radius(multi_base);
+        let expected_multi_inner = roundabout_inner_radius(expected_multi_r);
         assert!(
-            (graph.nodes[node_id].radius - (multi_base + 6.0)).abs() < 1e-4
-                && (graph.nodes[node_id].radius - 16.0).abs() < 1e-4,
-            "2-lane roundabout outer radius should scale to 16.0m: got {}",
+            (graph.nodes[node_id].radius - expected_multi_r).abs() < 1e-4,
+            "2-lane roundabout outer radius should scale to {expected_multi_r}m: got {}",
             graph.nodes[node_id].radius
         );
         match graph.nodes[node_id].rule {
             TrafficRule::Roundabout { inner_radius } => {
                 assert!(
-                    (inner_radius - 6.8).abs() < 1e-4,
-                    "2-lane roundabout inner radius should clamp to 6.8m: got {inner_radius}"
+                    (inner_radius - expected_multi_inner).abs() < 1e-4,
+                    "2-lane roundabout inner radius should match {expected_multi_inner}m: got {inner_radius}"
                 );
             }
             other => panic!("Expected Roundabout after upgrade, got {other:?}"),

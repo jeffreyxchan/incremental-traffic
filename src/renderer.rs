@@ -697,13 +697,13 @@ impl InstancedWorldRenderer {
             // Gate threshold apron seamlessly bridging the external driveway into the courtyard.
             self.grid_layer.cpu_staging.push(QuadInstance::rect(
                 facility.to_world(Vec2::new(-half + 0.3, 0.0)),
-                Vec2::new(2.8, 8.6),
+                Vec2::new(2.8, DRIVEWAY_LANE_OFFSET * 4.0 + 1.0),
                 fwd,
                 [0.155, 0.185, 0.230, 1.0],
             ));
             self.grid_layer.cpu_staging.push(QuadInstance::rect(
                 facility.to_world(Vec2::new(-half + 0.8, 0.0)),
-                Vec2::new(0.45, 7.6),
+                Vec2::new(0.45, DRIVEWAY_LANE_OFFSET * 4.0),
                 fwd,
                 [gate_col[0], gate_col[1], gate_col[2], 0.32],
             ));
@@ -1057,7 +1057,7 @@ impl InstancedWorldRenderer {
                 fwd,
                 wall_col,
             ));
-            let gate_half_open = 4.6f32;
+            let gate_half_open = DRIVEWAY_LANE_OFFSET * 2.0 + 0.8;
             let front_wing_len = (half - gate_half_open).max(2.0);
             let front_wing_ly = gate_half_open + front_wing_len * 0.5;
             for &side_s in &[-1.0f32, 1.0f32] {
@@ -1082,30 +1082,30 @@ impl InstancedWorldRenderer {
                 ));
             }
 
-            // Lengthened loading / unloading bay stalls sized for multi-segment articulated trucks.
+            // Lengthened loading / unloading bay stalls sized for doubled multi-segment articulated trucks.
             for bay in &facility.bays {
                 self.grid_layer.cpu_staging.push(QuadInstance::rect(
                     bay.world_pos,
-                    Vec2::new(13.6, 4.6),
+                    Vec2::new(26.8, 6.2),
                     bay.heading,
                     stall_stripe,
                 ));
                 self.grid_layer.cpu_staging.push(QuadInstance::rect(
                     bay.world_pos,
-                    Vec2::new(12.8, 3.8),
+                    Vec2::new(25.8, 5.3),
                     bay.heading,
                     [0.090, 0.112, 0.145, 1.0],
                 ));
                 // Wheel-stop front curb & rear stall entry chevron mark
                 self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                    bay.world_pos + bay.heading * 6.25,
-                    Vec2::new(0.85, 3.4),
+                    bay.world_pos + bay.heading * 12.5,
+                    Vec2::new(0.95, 4.8),
                     bay.heading,
                     [0.78, 0.84, 0.92, 0.65],
                 ));
                 self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                    bay.world_pos - bay.heading * 6.15,
-                    Vec2::new(0.45, 3.0),
+                    bay.world_pos - bay.heading * 12.4,
+                    Vec2::new(0.55, 4.4),
                     bay.heading,
                     [stall_stripe[0], stall_stripe[1], stall_stripe[2], 0.45],
                 ));
@@ -3264,11 +3264,11 @@ impl InstancedWorldRenderer {
             }
 
             for bay in &facility.bays {
-                let bar_pos = bay.world_pos + fwd * 7.6;
-                let bar_w = 3.8f32;
+                let bar_pos = bay.world_pos + fwd * 14.3;
+                let bar_w = 4.6f32;
                 self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
                     bar_pos,
-                    Vec2::new(bar_w, 1.25),
+                    Vec2::new(bar_w, 1.45),
                     right,
                     [0.08, 0.10, 0.14, 0.92],
                 ));
@@ -3284,7 +3284,7 @@ impl InstancedWorldRenderer {
                     let fill_pos = bar_pos + right * ((fill_w - bar_w) * 0.5);
                     self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
                         fill_pos,
-                        Vec2::new(fill_w, 1.25),
+                        Vec2::new(fill_w, 1.45),
                         right,
                         fill_color,
                     ));
@@ -3310,7 +3310,7 @@ impl InstancedWorldRenderer {
                 for (idx, queued) in facility.spawn_queue.iter().take(visible).enumerate() {
                     let pip_y = top_y - idx as f32 * step_y;
                     let pip_pos = facility.to_world(Vec2::new(queue_x, pip_y));
-                    let mini_scale = 0.52f32;
+                    let mini_scale = 0.26f32;
                     let (cab_off, bed_offs, _) = queued.truck_type.segment_offsets();
                     for &boff in &bed_offs {
                         self.dynamic_layer.cpu_staging.push(QuadInstance::truck_bed(
@@ -3369,7 +3369,7 @@ impl InstancedWorldRenderer {
                 let hp = sim.vehicle_pose_at_offset(graph, logistics, vehicle, hitch_off);
                 staging.push(QuadInstance::rect(
                     hp.position,
-                    Vec2::new(TruckType::HITCH_GAP + 0.65, 0.46),
+                    Vec2::new(TruckType::HITCH_GAP + 1.30, 0.92),
                     hp.heading,
                     [0.24, 0.30, 0.38, 1.0],
                 ));
@@ -3383,13 +3383,13 @@ impl InstancedWorldRenderer {
                 vehicle.color[3],
             ];
             let cargo_count = truck.cargo.min(truck.max_load) as usize;
-            let item_scale = (vehicle.width / 2.45).clamp(0.88, 1.05);
+            let item_scale = (vehicle.width / 4.90).clamp(0.88, 1.05);
             for (bed_idx, &bed_off) in bed_offs.iter().enumerate() {
                 let bp = sim.vehicle_pose_at_offset(graph, logistics, vehicle, bed_off);
                 let is_last_bed = bed_idx + 1 == bed_offs.len();
                 staging.push(QuadInstance::truck_bed(
                     bp.position,
-                    TruckType::BED_LENGTH + 0.12,
+                    TruckType::BED_LENGTH + 0.24,
                     vehicle.width * 1.06,
                     bp.heading,
                     bed_frame_col,
@@ -3401,11 +3401,11 @@ impl InstancedWorldRenderer {
                     if item_idx >= cargo_count {
                         break;
                     }
-                    let local_x = if slot == 0 { 0.68 } else { -0.68 };
+                    let local_x = if slot == 0 { 1.36 } else { -1.36 };
                     let pip_pos = bp.position + bp.heading * local_x;
                     staging.push(QuadInstance::commodity_glyph(
                         pip_pos,
-                        1.42 * item_scale,
+                        2.84 * item_scale,
                         bp.heading,
                         [c[0], c[1], c[2], 1.0],
                         truck.commodity,
@@ -3417,15 +3417,15 @@ impl InstancedWorldRenderer {
             let cp = sim.vehicle_pose_at_offset(graph, logistics, vehicle, cab_off);
             staging.push(QuadInstance::truck_cab(
                 cp.position,
-                TruckType::CAB_LENGTH + 0.16,
+                TruckType::CAB_LENGTH + 0.32,
                 vehicle.width * 1.05,
                 cp.heading,
                 vehicle.color,
                 0.0,
             ));
             staging.push(QuadInstance::rect(
-                cp.position - cp.heading * 0.36,
-                Vec2::new(0.46, vehicle.width * 0.60),
+                cp.position - cp.heading * 0.72,
+                Vec2::new(0.92, vehicle.width * 0.60),
                 cp.heading,
                 badge_col,
             ));
@@ -3547,10 +3547,10 @@ fn push_facility_route_overlays(
         let ret_chev = [1.0, 0.88, 0.62, 0.72];
 
         for &rid in route.path_for(ret_dir) {
-            push_lane_highlight_strip(staging, graph, rid, 1.9, ret_col, Some(ret_chev));
+            push_lane_highlight_strip(staging, graph, rid, 2.7, ret_col, Some(ret_chev));
         }
         for &rid in route.path_for(out_dir) {
-            push_lane_highlight_strip(staging, graph, rid, 2.5, out_col, Some(out_chev));
+            push_lane_highlight_strip(staging, graph, rid, 3.5, out_col, Some(out_chev));
         }
     }
 }
@@ -3563,7 +3563,7 @@ fn push_path_editor_overlays(
     // Faint reference overlay of the previous active path.
     for &rid in pe.previous_path {
         if !pe.chosen_edges.contains(&rid) && !pe.valid_next_edges.contains(&rid) {
-            push_lane_highlight_strip(staging, graph, rid, 1.8, [0.48, 0.60, 0.78, 0.24], None);
+            push_lane_highlight_strip(staging, graph, rid, 2.6, [0.48, 0.60, 0.78, 0.24], None);
         }
     }
 
@@ -3576,7 +3576,7 @@ fn push_path_editor_overlays(
             staging,
             graph,
             rid,
-            2.55,
+            3.5,
             [0.24, 0.72, 0.98, 0.50],
             Some([0.74, 0.94, 1.0, 0.84]),
         );
@@ -3591,7 +3591,7 @@ fn push_path_editor_overlays(
             } else {
                 ([0.40, 0.86, 1.0, 0.82], [0.88, 0.98, 1.0, 0.98])
             };
-            push_lane_highlight_strip(staging, graph, hov_rid, 3.3, strip_col, Some(chev_col));
+            push_lane_highlight_strip(staging, graph, hov_rid, 4.4, strip_col, Some(chev_col));
             if let Some(end_node) = graph.nodes.get(edge.end_node) {
                 staging.push(QuadInstance::disc(
                     end_node.position,
@@ -3611,7 +3611,7 @@ fn push_path_editor_overlays(
         } else {
             ([0.30, 0.94, 0.60, 0.74], [0.84, 1.0, 0.90, 0.94])
         };
-        push_lane_highlight_strip(staging, graph, rid, 3.0, strip_col, Some(chev_col));
+        push_lane_highlight_strip(staging, graph, rid, 4.0, strip_col, Some(chev_col));
     }
 
     // Start, Target, and Current intersection marker rings.
@@ -4668,6 +4668,28 @@ mod tests {
                 .count(),
             5
         );
+
+        let light_cab = light_out
+            .iter()
+            .find(|q| q.rot_shape[2] == SHAPE_TRUCK_CAB)
+            .unwrap();
+        let light_bed = light_out
+            .iter()
+            .find(|q| q.rot_shape[2] == SHAPE_TRUCK_BED)
+            .unwrap();
+        let heavy_bed = heavy_out
+            .iter()
+            .find(|q| q.rot_shape[2] == SHAPE_TRUCK_BED)
+            .unwrap();
+        let light_cargo = light_out
+            .iter()
+            .find(|q| q.rot_shape[2] == SHAPE_COMMODITY_GLYPH)
+            .unwrap();
+        assert!((TruckType::Light.length() - 11.70).abs() < 1e-4);
+        assert!((TruckType::Heavy.length() - 25.50).abs() < 1e-4);
+        assert!(light_cab.pos_size[2] > 5.0 && light_bed.pos_size[2] > 6.0);
+        assert!(light_cargo.pos_size[2] > 2.4);
+        assert!(heavy_bed.pos_size[3] < graph.lane_width);
     }
 }
 

@@ -468,8 +468,8 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
     let wheel_col = Color::new(0.05, 0.07, 0.10, alpha);
     let pip_col = Color::new(ar, ag, ab, alpha);
 
-    // Scale meters -> UI pixels so Heavy (3 beds = 12.75m) fills the doubled icon width cleanly.
-    let scale = ((rect.w - 10.0) / TruckType::Heavy.length()).max(2.4);
+    // Scale meters -> UI pixels so Heavy (3 beds = 25.5m) fills the doubled icon width cleanly.
+    let scale = ((rect.w - 10.0) / TruckType::Heavy.length()).max(1.2);
     let total_w = kind.length() * scale;
     let start_x = cx - total_w * 0.5;
     let beds = kind.cargo_beds();
