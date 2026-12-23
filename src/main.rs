@@ -9,17 +9,21 @@
 //! - True GPU instanced rendering (<= 3 world draw calls per frame)
 
 mod logistics;
+mod menu;
 mod node_menu;
 mod renderer;
 mod road_graph;
 mod settings;
 mod vehicle;
 
-use macroquad::miniquad;
 use macroquad::prelude::*;
 
 use logistics::{
     FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS, DELIVERY_RATE_WINDOW_SECONDS,
+};
+use menu::{
+    draw_preview_world_labels, preview_camera_for_bounds, AppScreen, FrontPageAction, FrontPageUi,
+    NewGameAction, NewGameLayout, NewGameUi, DEFAULT_SEED,
 };
 use node_menu::{NodeMenu, NodeMenuOutcome};
 use renderer::InstancedWorldRenderer;
@@ -33,8 +37,6 @@ const MAX_FRAME_DT: f32 = 0.1;
 const LANES_PER_DIRECTION: usize = 1;
 const DELIVERY_TRUCK_COUNT: usize = 1;
 const AMBIENT_VEHICLE_COUNT: usize = 0;
-const DEFAULT_SEED: &str = "harbor-7";
-const MAX_SEED_CHARS: usize = 32;
 /// Base exponential zoom multiplier per normalized scroll notch at 1.0x sensitivity.
 const WHEEL_ZOOM_BASE: f32 = 1.08;
 const MAX_WHEEL_NOTCHES_PER_FRAME: f32 = 4.0;
@@ -123,8 +125,8 @@ impl CameraRig {
         let min_b = g_min.min(l_min);
         let max_b = g_max.max(l_max);
         let span = max_b - min_b;
-        let fit_w = (screen_width() * 0.86) / span.x.max(1.0);
-        let fit_h = (screen_height() * 0.76) / span.y.max(1.0);
+        let fit_w = (screen_width() * 0.76) / span.x.max(1.0);
+        let fit_h = (screen_height() * 0.66) / span.y.max(1.0);
         let ppm = fit_w.min(fit_h).clamp(0.75, 5.0);
 
         Self {
@@ -279,517 +281,8 @@ impl CameraRig {
     }
 }
 
-#[derive(Default)]
-struct KeyRepeatState {
-    hold_time: f32,
-    repeat_accum: f32,
-}
-
-impl KeyRepeatState {
-    fn step(&mut self, key: KeyCode, dt: f32) -> bool {
-        if is_key_pressed(key) {
-            self.hold_time = 0.0;
-            self.repeat_accum = 0.0;
-            return true;
-        }
-        if is_key_down(key) {
-            self.hold_time += dt;
-            if self.hold_time >= 0.36 {
-                self.repeat_accum += dt;
-                if self.repeat_accum >= 0.042 {
-                    self.repeat_accum -= 0.042;
-                    return true;
-                }
-            }
-        } else {
-            self.hold_time = 0.0;
-            self.repeat_accum = 0.0;
-        }
-        false
-    }
-}
-
-struct SeedUiUpdate {
-    regenerate: bool,
-    consumed_escape: bool,
-    block_camera_keys: bool,
-    block_camera_mouse: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SeedPanelLayout {
-    panel: Rect,
-    input: Rect,
-    button: Rect,
-}
-
-/// Interactive HUD widget providing a seed text box and a "Regenerate" button.
-struct SeedControlUi {
-    text: String,
-    active_seed: String,
-    cursor: usize,
-    focused: bool,
-    select_all: bool,
-    blink_timer: f32,
-    backspace_repeat: KeyRepeatState,
-    delete_repeat: KeyRepeatState,
-    left_repeat: KeyRepeatState,
-    right_repeat: KeyRepeatState,
-    hovered_input: bool,
-    hovered_button: bool,
-    pressed_button: bool,
-    mouse_captured: bool,
-}
-
-impl SeedControlUi {
-    fn new(initial_seed: &str) -> Self {
-        Self {
-            text: initial_seed.to_owned(),
-            active_seed: initial_seed.to_owned(),
-            cursor: initial_seed.chars().count(),
-            focused: false,
-            select_all: false,
-            blink_timer: 0.0,
-            backspace_repeat: KeyRepeatState::default(),
-            delete_repeat: KeyRepeatState::default(),
-            left_repeat: KeyRepeatState::default(),
-            right_repeat: KeyRepeatState::default(),
-            hovered_input: false,
-            hovered_button: false,
-            pressed_button: false,
-            mouse_captured: false,
-        }
-    }
-
-    fn clear_transient_state(&mut self) {
-        self.focused = false;
-        self.select_all = false;
-        self.pressed_button = false;
-        self.mouse_captured = false;
-        self.hovered_input = false;
-        self.hovered_button = false;
-    }
-
-    fn layout_for_size(
-        sw: f32,
-        top_left_rect: Rect,
-        top_right_rect: Option<Rect>,
-    ) -> SeedPanelLayout {
-        let panel_w = 344.0;
-        let panel_h = 92.0;
-        let min_x = top_left_rect.x + top_left_rect.w + 10.0;
-        let max_x = match top_right_rect {
-            Some(tr) => tr.x - 10.0,
-            None => sw - 14.0,
-        };
-        let (panel_x, panel_y) = if max_x - min_x >= panel_w {
-            let centered = ((sw - panel_w) * 0.5).clamp(min_x, max_x - panel_w);
-            (centered, 14.0)
-        } else {
-            (14.0, 178.0)
-        };
-        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
-        let input = Rect::new(panel_x + 12.0, panel_y + 34.0, 200.0, 30.0);
-        let button = Rect::new(input.x + input.w + 8.0, panel_y + 34.0, 112.0, 30.0);
-        SeedPanelLayout {
-            panel,
-            input,
-            button,
-        }
-    }
-
-    fn layout(top_left_rect: Rect, top_right_rect: Option<Rect>) -> SeedPanelLayout {
-        Self::layout_for_size(screen_width(), top_left_rect, top_right_rect)
-    }
-
-    fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-        s.char_indices()
-            .nth(char_idx)
-            .map(|(b, _)| b)
-            .unwrap_or(s.len())
-    }
-
-    fn insert_str(&mut self, incoming: &str) {
-        let cleaned: String = incoming.chars().filter(|&c| !c.is_control()).collect();
-        if cleaned.is_empty() {
-            return;
-        }
-        if self.select_all {
-            self.text.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        }
-        let current_len = self.text.chars().count();
-        let room = MAX_SEED_CHARS.saturating_sub(current_len);
-        if room == 0 {
-            return;
-        }
-        let to_insert: String = cleaned.chars().take(room).collect();
-        let byte_idx = Self::char_to_byte_idx(&self.text, self.cursor);
-        self.text.insert_str(byte_idx, &to_insert);
-        self.cursor += to_insert.chars().count();
-        self.blink_timer = 0.0;
-    }
-
-    fn update(
-        &mut self,
-        dt: f32,
-        modal_blocking: bool,
-        top_left_rect: Rect,
-        top_right_rect: Option<Rect>,
-        bottom_bar_rect: Rect,
-        settings_btn_rect: Rect,
-    ) -> SeedUiUpdate {
-        // Always drain char queue every frame so stray keystrokes while unfocused
-        // or while Settings is open never queue up.
-        let mut typed_chars = Vec::new();
-        while let Some(ch) = get_char_pressed() {
-            typed_chars.push(ch);
-        }
-
-        if modal_blocking {
-            self.clear_transient_state();
-            return SeedUiUpdate {
-                regenerate: false,
-                consumed_escape: false,
-                block_camera_keys: true,
-                block_camera_mouse: true,
-            };
-        }
-
-        let layout = Self::layout(top_left_rect, top_right_rect);
-        let mouse_screen = Vec2::from(mouse_position());
-        self.hovered_input = layout.input.contains(mouse_screen);
-        self.hovered_button = layout.button.contains(mouse_screen);
-
-        let over_hud = layout.panel.contains(mouse_screen)
-            || top_left_rect.contains(mouse_screen)
-            || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
-            || bottom_bar_rect.contains(mouse_screen)
-            || settings_btn_rect.contains(mouse_screen);
-
-        let mut regenerate = false;
-        let mut consumed_escape = false;
-
-        let any_mouse_pressed = is_mouse_button_pressed(MouseButton::Left)
-            || is_mouse_button_pressed(MouseButton::Right)
-            || is_mouse_button_pressed(MouseButton::Middle);
-        let any_mouse_down = is_mouse_button_down(MouseButton::Left)
-            || is_mouse_button_down(MouseButton::Right)
-            || is_mouse_button_down(MouseButton::Middle);
-
-        if is_mouse_button_pressed(MouseButton::Left) {
-            if self.hovered_input {
-                self.focused = true;
-                self.blink_timer = 0.0;
-                self.select_all = false;
-                self.mouse_captured = true;
-
-                // Position caret near clicked character inside the input box.
-                let click_rel_x = mouse_screen.x - (layout.input.x + 8.0);
-                let char_count = self.text.chars().count();
-                let mut best_idx = char_count;
-                let mut best_dist = f32::INFINITY;
-                for idx in 0..=char_count {
-                    let byte_end = Self::char_to_byte_idx(&self.text, idx);
-                    let w = measure_text(&self.text[..byte_end], None, 16, 1.0).width;
-                    let d = (w - click_rel_x).abs();
-                    if d < best_dist {
-                        best_dist = d;
-                        best_idx = idx;
-                    }
-                }
-                self.cursor = best_idx;
-            } else if self.hovered_button {
-                self.focused = false;
-                self.select_all = false;
-                self.pressed_button = true;
-                self.mouse_captured = true;
-            } else if over_hud {
-                self.focused = false;
-                self.select_all = false;
-                self.mouse_captured = true;
-            } else {
-                self.focused = false;
-                self.select_all = false;
-            }
-        } else if any_mouse_pressed && over_hud {
-            self.focused = false;
-            self.select_all = false;
-            self.mouse_captured = true;
-        }
-
-        if is_mouse_button_released(MouseButton::Left) {
-            if self.pressed_button && self.hovered_button {
-                regenerate = true;
-            }
-            self.pressed_button = false;
-        }
-
-        let block_camera_mouse = self.mouse_captured || over_hud;
-        if !any_mouse_down {
-            self.mouse_captured = false;
-            self.pressed_button = false;
-        }
-
-        if self.focused {
-            self.blink_timer = (self.blink_timer + dt) % 1.0;
-
-            let ctrl = is_key_down(KeyCode::LeftControl)
-                || is_key_down(KeyCode::RightControl)
-                || is_key_down(KeyCode::LeftSuper)
-                || is_key_down(KeyCode::RightSuper);
-
-            if ctrl && is_key_pressed(KeyCode::A) {
-                self.select_all = true;
-            }
-
-            if ctrl && is_key_pressed(KeyCode::V) {
-                if let Some(clipboard_text) = miniquad::window::clipboard_get() {
-                    self.insert_str(&clipboard_text);
-                }
-            }
-
-            if !ctrl {
-                let typed: String = typed_chars
-                    .into_iter()
-                    .filter(|&c| !c.is_control())
-                    .collect();
-                if !typed.is_empty() {
-                    self.insert_str(&typed);
-                }
-            }
-
-            if self.backspace_repeat.step(KeyCode::Backspace, dt) {
-                if self.select_all {
-                    self.text.clear();
-                    self.cursor = 0;
-                    self.select_all = false;
-                } else if self.cursor > 0 {
-                    let start = Self::char_to_byte_idx(&self.text, self.cursor - 1);
-                    let end = Self::char_to_byte_idx(&self.text, self.cursor);
-                    self.text.replace_range(start..end, "");
-                    self.cursor -= 1;
-                }
-                self.blink_timer = 0.0;
-            }
-
-            if self.delete_repeat.step(KeyCode::Delete, dt) {
-                if self.select_all {
-                    self.text.clear();
-                    self.cursor = 0;
-                    self.select_all = false;
-                } else {
-                    let char_len = self.text.chars().count();
-                    if self.cursor < char_len {
-                        let start = Self::char_to_byte_idx(&self.text, self.cursor);
-                        let end = Self::char_to_byte_idx(&self.text, self.cursor + 1);
-                        self.text.replace_range(start..end, "");
-                    }
-                }
-                self.blink_timer = 0.0;
-            }
-
-            if self.left_repeat.step(KeyCode::Left, dt) {
-                self.select_all = false;
-                self.cursor = self.cursor.saturating_sub(1);
-                self.blink_timer = 0.0;
-            }
-
-            if self.right_repeat.step(KeyCode::Right, dt) {
-                self.select_all = false;
-                let char_len = self.text.chars().count();
-                self.cursor = (self.cursor + 1).min(char_len);
-                self.blink_timer = 0.0;
-            }
-
-            if is_key_pressed(KeyCode::Home) {
-                self.select_all = false;
-                self.cursor = 0;
-                self.blink_timer = 0.0;
-            }
-
-            if is_key_pressed(KeyCode::End) {
-                self.select_all = false;
-                self.cursor = self.text.chars().count();
-                self.blink_timer = 0.0;
-            }
-
-            if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
-                regenerate = true;
-            }
-
-            if is_key_pressed(KeyCode::Escape) {
-                self.focused = false;
-                self.select_all = false;
-                consumed_escape = true;
-            }
-        }
-
-        if regenerate {
-            self.active_seed = self.text.clone();
-        }
-
-        SeedUiUpdate {
-            regenerate,
-            consumed_escape,
-            block_camera_keys: self.focused,
-            block_camera_mouse,
-        }
-    }
-
-    fn draw(&self, graph: &RoadGraph, top_left_rect: Rect, top_right_rect: Option<Rect>) {
-        let layout = Self::layout(top_left_rect, top_right_rect);
-        let p = layout.panel;
-
-        draw_rectangle(p.x, p.y, p.w, p.h, Color::new(0.05, 0.07, 0.10, 0.86));
-        draw_rectangle_lines(
-            p.x,
-            p.y,
-            p.w,
-            p.h,
-            1.5,
-            Color::new(0.24, 0.34, 0.46, 0.85),
-        );
-
-        let title_color = Color::new(0.92, 0.95, 1.0, 1.0);
-        let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
-        let muted_color = Color::new(0.72, 0.79, 0.88, 1.0);
-
-        draw_text("MAP SEED", p.x + 12.0, p.y + 22.0, 18.0, title_color);
-        let meta_label = format!("{} nodes / {} roads", graph.nodes.len(), graph.edges.len() / 2);
-        let meta_w = measure_text(&meta_label, None, 15, 1.0).width;
-        draw_text(
-            &meta_label,
-            p.x + p.w - meta_w - 12.0,
-            p.y + 22.0,
-            15.0,
-            accent_color,
-        );
-
-        // Seed text box
-        let inp = layout.input;
-        draw_rectangle(inp.x, inp.y, inp.w, inp.h, Color::new(0.03, 0.045, 0.07, 0.96));
-        let (inp_border, inp_thickness) = if self.focused {
-            (Color::new(0.36, 0.78, 0.98, 0.98), 2.0)
-        } else if self.hovered_input {
-            (Color::new(0.38, 0.56, 0.76, 0.95), 1.5)
-        } else {
-            (Color::new(0.24, 0.34, 0.46, 0.85), 1.2)
-        };
-        draw_rectangle_lines(inp.x, inp.y, inp.w, inp.h, inp_thickness, inp_border);
-
-        let text_x = inp.x + 8.0;
-        let text_y = inp.y + 20.0;
-        let max_text_w = inp.w - 16.0;
-
-        if self.text.is_empty() && !self.focused {
-            draw_text(
-                "Enter seed...",
-                text_x,
-                text_y,
-                16.0,
-                Color::new(0.46, 0.53, 0.64, 0.85),
-            );
-        } else {
-            // Trim visible start/end if seed text exceeds box width so caret stays visible.
-            let char_count = self.text.chars().count();
-            let clamped_cursor = self.cursor.min(char_count);
-            let mut start_char = 0usize;
-            while start_char < clamped_cursor {
-                let b_start = Self::char_to_byte_idx(&self.text, start_char);
-                let b_cur = Self::char_to_byte_idx(&self.text, clamped_cursor);
-                if measure_text(&self.text[b_start..b_cur], None, 16, 1.0).width <= max_text_w {
-                    break;
-                }
-                start_char += 1;
-            }
-            let b_vis_start = Self::char_to_byte_idx(&self.text, start_char);
-            let mut end_char = char_count;
-            while end_char > clamped_cursor {
-                let b_end = Self::char_to_byte_idx(&self.text, end_char);
-                if measure_text(&self.text[b_vis_start..b_end], None, 16, 1.0).width <= max_text_w
-                {
-                    break;
-                }
-                end_char -= 1;
-            }
-            let b_vis_end = Self::char_to_byte_idx(&self.text, end_char);
-            let visible_text = &self.text[b_vis_start..b_vis_end];
-
-            if self.select_all && self.focused && !visible_text.is_empty() {
-                let sel_w = measure_text(visible_text, None, 16, 1.0)
-                    .width
-                    .min(max_text_w);
-                draw_rectangle(
-                    text_x - 1.0,
-                    inp.y + 5.0,
-                    sel_w + 2.0,
-                    inp.h - 10.0,
-                    Color::new(0.24, 0.56, 0.82, 0.45),
-                );
-            }
-
-            draw_text(visible_text, text_x, text_y, 16.0, title_color);
-
-            if self.focused && self.blink_timer < 0.55 {
-                let b_cur = Self::char_to_byte_idx(&self.text, clamped_cursor);
-                let prefix_w =
-                    measure_text(&self.text[b_vis_start..b_cur], None, 16, 1.0).width;
-                let caret_x = (text_x + prefix_w).min(inp.x + inp.w - 6.0);
-                draw_line(
-                    caret_x,
-                    inp.y + 6.0,
-                    caret_x,
-                    inp.y + inp.h - 6.0,
-                    1.6,
-                    accent_color,
-                );
-            }
-        }
-
-        // Regenerate button
-        let btn = layout.button;
-        let btn_bg = if self.pressed_button {
-            Color::new(0.14, 0.36, 0.56, 1.0)
-        } else if self.hovered_button {
-            Color::new(0.24, 0.56, 0.82, 1.0)
-        } else {
-            Color::new(0.16, 0.43, 0.65, 0.96)
-        };
-        draw_rectangle(btn.x, btn.y, btn.w, btn.h, btn_bg);
-        draw_rectangle_lines(
-            btn.x,
-            btn.y,
-            btn.w,
-            btn.h,
-            1.4,
-            Color::new(0.42, 0.78, 0.98, 0.92),
-        );
-        let btn_label = "Regenerate";
-        let btn_dims = measure_text(btn_label, None, 16, 1.0);
-        draw_text(
-            btn_label,
-            btn.x + (btn.w - btn_dims.width) * 0.5,
-            btn.y + 20.0,
-            16.0,
-            title_color,
-        );
-
-        let hint = if self.active_seed.is_empty() {
-            "Active: (empty)  |  Enter or click Regenerate".to_owned()
-        } else if self.active_seed.chars().count() > 16 {
-            let short: String = self.active_seed.chars().take(15).collect();
-            format!("Active: \"{}...\" | Enter or Regenerate", short)
-        } else {
-            format!("Active: \"{}\"  |  Enter or Regenerate", self.active_seed)
-        };
-        draw_text(&hint, p.x + 12.0, p.y + 82.0, 14.0, muted_color);
-    }
-}
-
 fn top_left_hud_rect(has_hover_hint: bool) -> Rect {
-    let panel_h = if has_hover_hint { 154.0 } else { 132.0 };
+    let panel_h = if has_hover_hint { 174.0 } else { 150.0 };
     Rect::new(14.0, 14.0, 344.0, panel_h)
 }
 
@@ -885,7 +378,7 @@ fn draw_hud(
     logistics: &LogisticsWorld,
     sim: &TrafficSimulation,
     renderer: &InstancedWorldRenderer,
-    seed_ui: &SeedControlUi,
+    active_seed: &str,
     paused: bool,
     time_scale: f32,
     hovered_node: Option<NodeId>,
@@ -994,6 +487,16 @@ fn draw_hud(
         muted_color,
     );
 
+    let seed_label = if active_seed.is_empty() {
+        "Seed: (empty)".to_owned()
+    } else if active_seed.chars().count() > 24 {
+        let short: String = active_seed.chars().take(23).collect();
+        format!("Seed: \"{}...\"", short)
+    } else {
+        format!("Seed: \"{}\"", active_seed)
+    };
+    draw_text(&seed_label, panel_x + 12.0, panel_y + 136.0, 15.0, accent_color);
+
     if let Some(fid) = hovered_facility {
         let fac = &logistics.facilities[fid];
         let col = match fac.kind {
@@ -1003,7 +506,7 @@ fn draw_hud(
         draw_text(
             &format!("{}  (Click to open menu)", fac.name),
             panel_x + 12.0,
-            panel_y + 138.0,
+            panel_y + 160.0,
             16.0,
             col,
         );
@@ -1016,7 +519,7 @@ fn draw_hud(
                 node.rule.label()
             ),
             panel_x + 12.0,
-            panel_y + 138.0,
+            panel_y + 160.0,
             16.0,
             Color::new(0.96, 0.78, 0.30, 1.0),
         );
@@ -1298,9 +801,6 @@ fn draw_hud(
         }
     }
 
-    // Top-center (or stacked on narrow screens) seed generator panel
-    seed_ui.draw(graph, top_left, top_right);
-
     // --- Bottom Compact Controls Bar ---
     let (bar, controls_text) = bottom_controls_bar_rect();
     draw_rectangle(bar.x, bar.y, bar.w, bar.h, Color::new(0.05, 0.07, 0.10, 0.82));
@@ -1317,10 +817,11 @@ fn draw_hud(
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    // 1. Initialize the procedural curvy road network, Farm/Market logistics hubs, and single test truck.
-    let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+    // 1. Initialize world instances for both the menu/preview and active gameplay.
+    let mut active_seed = DEFAULT_SEED.to_owned();
+    let (mut preview_graph, mut preview_logistics, mut preview_sim) = generate_world(DEFAULT_SEED);
+    let (mut graph, mut logistics, mut sim) = generate_world(&active_seed);
     let mut paused_farm_rate: Option<f32> = None;
-    let mut seed_ui = SeedControlUi::new(DEFAULT_SEED);
 
     // 2. Initialize GPU instanced renderer directly against Macroquad's miniquad backend.
     let mut renderer = {
@@ -1330,225 +831,391 @@ async fn main() {
         InstancedWorldRenderer::new(ctx)
     };
 
-    // 3. Configure camera, popups, settings, & deterministic fixed-timestep simulation state.
+    // 3. Configure screens, camera, popups, settings, & fixed-timestep state.
+    let mut screen = AppScreen::FrontPage;
+    let mut front_page = FrontPageUi::new();
+    let mut new_game_ui = NewGameUi::new(DEFAULT_SEED);
+
     let mut camera_rig = CameraRig::fit_graph(&graph, &logistics);
     let mut settings = GameSettings::default();
     let mut settings_menu = SettingsMenu::new();
     let mut node_menu = NodeMenu::new();
     let mut accumulator = 0.0f32;
+    let mut preview_accum = 0.0f32;
     let mut user_paused = false;
     let mut time_scale = 1.0f32;
     let mut prev_has_hover_hint = false;
+    let mut hud_mouse_captured = false;
 
     loop {
         let frame_dt = get_frame_time().min(MAX_FRAME_DT);
 
-        let top_left_rect = top_left_hud_rect(prev_has_hover_hint);
-        let top_right_rect = top_right_hud_rect(top_left_rect);
-        let (bottom_bar_rect, _) = bottom_controls_bar_rect();
-        let settings_btn_rect = settings_button_rect();
+        match screen {
+            AppScreen::FrontPage => {
+                let settings_outcome =
+                    settings_menu.update_with_options(&mut settings, false, false, false);
+                let action = front_page.update(settings_outcome.is_open);
 
-        let modal_blocking = settings_menu.is_open || node_menu.is_open();
-        let seed_outcome = seed_ui.update(
-            frame_dt,
-            modal_blocking,
-            top_left_rect,
-            top_right_rect,
-            bottom_bar_rect,
-            settings_btn_rect,
-        );
-
-        if seed_outcome.regenerate {
-            let (new_graph, mut new_logistics, new_sim) = generate_world(&seed_ui.active_seed);
-            new_logistics.apply_cheats_tuning(
-                settings.storage_capacities,
-                settings.base_loading_speed,
-                settings.base_unloading_speed,
-            );
-            graph = new_graph;
-            logistics = new_logistics;
-            paused_farm_rate = None;
-            sim = new_sim;
-            node_menu.dismiss();
-            accumulator = 0.0;
-            renderer.invalidate_static_cache();
-            camera_rig.reset(&graph, &logistics);
-        }
-
-        // Coordinate Settings modal (top priority, pauses sim) vs Source/Destination Node Menu vs Seed UI.
-        let prev_settings = settings;
-        let mut node_outcome = NodeMenuOutcome::default();
-        let settings_outcome = if settings_menu.is_open {
-            settings_menu.update(&mut settings)
-        } else if node_menu.is_open() {
-            node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
-            if node_outcome.consumed_escape || node_outcome.is_open {
-                SettingsFrameOutcome {
-                    cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
-                    ..Default::default()
+                match action {
+                    FrontPageAction::NewGame => {
+                        let (pg, pl, ps) = generate_world(&new_game_ui.preview_seed);
+                        preview_graph = pg;
+                        preview_logistics = pl;
+                        preview_sim = ps;
+                        preview_accum = 0.0;
+                        new_game_ui.clear_transient_state();
+                        renderer.invalidate_static_cache();
+                        screen = AppScreen::NewGame;
+                    }
+                    FrontPageAction::OpenSettings => {
+                        settings_menu.open();
+                    }
+                    FrontPageAction::None => {}
                 }
-            } else {
-                // Node popup just closed via outside click; check if that click hit the Settings button.
-                settings_menu.update(&mut settings)
-            }
-        } else if seed_outcome.consumed_escape {
-            // Esc unfocused an active seed box this frame; don't simultaneously open Settings.
-            SettingsFrameOutcome::default()
-        } else {
-            settings_menu.update(&mut settings)
-        };
 
-        if settings.storage_capacities != prev_settings.storage_capacities
-            || (settings.base_loading_speed - prev_settings.base_loading_speed).abs() > 1e-5
-            || (settings.base_unloading_speed - prev_settings.base_unloading_speed).abs() > 1e-5
-        {
-            logistics.apply_cheats_tuning(
-                settings.storage_capacities,
-                settings.base_loading_speed,
-                settings.base_unloading_speed,
-            );
-        }
-
-        // Ignore cheat keyboard hotkeys while the user is typing into the Seed text box.
-        let allow_cheat_grant = settings_menu.is_open || !seed_outcome.block_camera_keys;
-        if allow_cheat_grant && settings_outcome.cheat_money_grant > 0 {
-            logistics.credits = logistics
-                .credits
-                .saturating_add(settings_outcome.cheat_money_grant);
-        }
-
-        if settings_outcome.just_opened {
-            node_menu.dismiss();
-            seed_ui.clear_transient_state();
-            camera_rig.cancel_drag();
-        }
-
-        let ui_consumes_world =
-            settings_outcome.consumes_world_input || node_outcome.consumes_world_input;
-
-        let mut hovered_node = None;
-        let mut hovered_facility = None;
-
-        if !ui_consumes_world {
-            if !seed_outcome.block_camera_keys {
-                // Simulation playback & logistics verification hotkeys
-                if is_key_pressed(KeyCode::Space) {
-                    user_paused = !user_paused;
-                }
-                if is_key_pressed(KeyCode::Key1) {
-                    time_scale = 1.0;
-                    user_paused = false;
-                }
-                if is_key_pressed(KeyCode::Key2) {
-                    time_scale = 2.0;
-                    user_paused = false;
-                }
-                if is_key_pressed(KeyCode::Key3) {
-                    time_scale = 4.0;
-                    user_paused = false;
-                }
-                if is_key_pressed(KeyCode::P) {
-                    let src = logistics.source_id;
-                    let farm = &mut logistics.facilities[src];
-                    if let Some(saved_rate) = paused_farm_rate.take() {
-                        farm.production_rate += saved_rate;
-                    } else {
-                        paused_farm_rate = Some(farm.production_rate);
-                        farm.production_rate = 0.0;
+                // Gently animate the ambient map in the background behind the Front Page.
+                if screen == AppScreen::FrontPage && !settings_outcome.is_open {
+                    preview_accum += frame_dt;
+                    let mut substeps = 0u32;
+                    while preview_accum >= FIXED_DT && substeps < 4 {
+                        preview_sim.update(&mut preview_graph, &mut preview_logistics, FIXED_DT);
+                        preview_accum -= FIXED_DT;
+                        substeps += 1;
+                    }
+                    if substeps == 4 {
+                        preview_accum = 0.0;
                     }
                 }
-                if is_key_pressed(KeyCode::X) {
-                    let src = logistics.source_id;
-                    logistics.facilities[src].inventory = 0;
-                    logistics.facilities[src].production_accum = 0.0;
+
+                let bg_camera =
+                    CameraRig::fit_graph(&preview_graph, &preview_logistics).to_camera2d();
+                clear_background(BG_COLOR);
+                {
+                    let mut gl = unsafe { get_internal_gl() };
+                    gl.flush();
+                    renderer.render(
+                        gl.quad_context,
+                        &bg_camera,
+                        &preview_graph,
+                        &preview_logistics,
+                        &preview_sim,
+                        None,
+                        None,
+                    );
+                }
+                set_default_camera();
+                front_page.draw(settings_outcome.is_open);
+                settings_menu.draw_with_options(&settings, 0, false, false);
+            }
+
+            AppScreen::NewGame => {
+                let settings_was_open = settings_menu.is_open;
+                let ng_action = new_game_ui.update(frame_dt, settings_was_open);
+                let settings_outcome = if settings_was_open {
+                    settings_menu.update_with_options(&mut settings, false, false, false)
+                } else {
+                    SettingsFrameOutcome::default()
+                };
+
+                match ng_action {
+                    NewGameAction::BackToFrontPage => {
+                        front_page.clear_transient_state();
+                        screen = AppScreen::FrontPage;
+                    }
+                    NewGameAction::OpenSettings => {
+                        settings_menu.open();
+                    }
+                    NewGameAction::RegeneratePreview(seed) => {
+                        let (pg, pl, ps) = generate_world(&seed);
+                        preview_graph = pg;
+                        preview_logistics = pl;
+                        preview_sim = ps;
+                        preview_accum = 0.0;
+                        renderer.invalidate_static_cache();
+                    }
+                    NewGameAction::StartGame(seed) => {
+                        active_seed = seed;
+                        let (new_graph, mut new_logistics, new_sim) = generate_world(&active_seed);
+                        new_logistics.apply_cheats_tuning(
+                            settings.storage_capacities,
+                            settings.base_loading_speed,
+                            settings.base_unloading_speed,
+                        );
+                        graph = new_graph;
+                        logistics = new_logistics;
+                        sim = new_sim;
+                        paused_farm_rate = None;
+                        node_menu.dismiss();
+                        settings_menu.dismiss();
+                        accumulator = 0.0;
+                        user_paused = false;
+                        time_scale = 1.0;
+                        prev_has_hover_hint = false;
+                        hud_mouse_captured = false;
+                        renderer.invalidate_static_cache();
+                        camera_rig.reset(&graph, &logistics);
+                        screen = AppScreen::InGame;
+                    }
+                    NewGameAction::None => {}
+                }
+
+                if screen == AppScreen::NewGame {
+                    let layout = NewGameLayout::compute(screen_width(), screen_height());
+                    let preview_camera = preview_camera_for_bounds(
+                        &preview_graph,
+                        &preview_logistics,
+                        layout.map_viewport,
+                    );
+
+                    clear_background(BG_COLOR);
+                    new_game_ui.draw_chrome(
+                        &preview_graph,
+                        &preview_logistics,
+                        settings_outcome.is_open,
+                    );
+                    {
+                        let mut gl = unsafe { get_internal_gl() };
+                        gl.flush();
+                        renderer.render_in_viewport(
+                            gl.quad_context,
+                            &preview_camera,
+                            &preview_graph,
+                            &preview_logistics,
+                            &preview_sim,
+                            None,
+                            None,
+                            Some(layout.map_viewport),
+                        );
+                    }
+                    set_default_camera();
+                    draw_preview_world_labels(
+                        &preview_camera,
+                        layout.map_viewport,
+                        &preview_logistics,
+                    );
+                    new_game_ui.draw_preview_frame_overlay();
+                    settings_menu.draw_with_options(&settings, 0, false, false);
                 }
             }
 
-            // Camera pan/zoom, Source/Destination node menu click, & intersection rule click-to-cycle
-            let clicked_world = camera_rig.update(
-                frame_dt,
-                &graph,
-                &logistics,
-                settings.scroll_sensitivity,
-                seed_outcome.block_camera_keys,
-                seed_outcome.block_camera_mouse,
-            );
-            let camera = camera_rig.to_camera2d();
-            let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
-            if !seed_outcome.block_camera_mouse {
-                hovered_facility = logistics.pick_facility(&graph, mouse_world);
-                if hovered_facility.is_none() {
-                    hovered_node = graph.pick_intersection(mouse_world);
-                }
-            }
+            AppScreen::InGame => {
+                // Keep character queue drained while in gameplay so stray typing doesn't carry into menus.
+                while get_char_pressed().is_some() {}
 
-            if let Some(click_pos) = clicked_world {
-                if let Some(fid) = logistics.pick_facility(&graph, click_pos) {
+                let top_left_rect = top_left_hud_rect(prev_has_hover_hint);
+                let top_right_rect = top_right_hud_rect(top_left_rect);
+                let (bottom_bar_rect, _) = bottom_controls_bar_rect();
+                let settings_btn_rect = settings_button_rect();
+
+                let mouse_screen = Vec2::from(mouse_position());
+                let over_hud = top_left_rect.contains(mouse_screen)
+                    || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
+                    || bottom_bar_rect.contains(mouse_screen)
+                    || settings_btn_rect.contains(mouse_screen);
+
+                let any_mouse_pressed = is_mouse_button_pressed(MouseButton::Left)
+                    || is_mouse_button_pressed(MouseButton::Right)
+                    || is_mouse_button_pressed(MouseButton::Middle);
+                let any_mouse_down = is_mouse_button_down(MouseButton::Left)
+                    || is_mouse_button_down(MouseButton::Right)
+                    || is_mouse_button_down(MouseButton::Middle);
+
+                if any_mouse_pressed && over_hud {
+                    hud_mouse_captured = true;
+                }
+                let block_camera_mouse = hud_mouse_captured || over_hud;
+                if !any_mouse_down {
+                    hud_mouse_captured = false;
+                }
+
+                // Coordinate Settings modal (top priority, pauses sim) vs Source/Destination Node Menu.
+                let prev_settings = settings;
+                let mut node_outcome = NodeMenuOutcome::default();
+                let settings_outcome = if settings_menu.is_open {
+                    settings_menu.update_with_options(&mut settings, true, true, true)
+                } else if node_menu.is_open() {
+                    node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
+                    if node_outcome.consumed_escape || node_outcome.is_open {
+                        SettingsFrameOutcome {
+                            cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
+                            ..Default::default()
+                        }
+                    } else {
+                        // Node popup just closed via outside click; check if that click hit the Settings button.
+                        settings_menu.update_with_options(&mut settings, true, true, true)
+                    }
+                } else {
+                    settings_menu.update_with_options(&mut settings, true, true, true)
+                };
+
+                if settings.storage_capacities != prev_settings.storage_capacities
+                    || (settings.base_loading_speed - prev_settings.base_loading_speed).abs()
+                        > 1e-5
+                    || (settings.base_unloading_speed - prev_settings.base_unloading_speed).abs()
+                        > 1e-5
+                {
+                    logistics.apply_cheats_tuning(
+                        settings.storage_capacities,
+                        settings.base_loading_speed,
+                        settings.base_unloading_speed,
+                    );
+                }
+
+                if settings_outcome.cheat_money_grant > 0 {
+                    logistics.credits = logistics
+                        .credits
+                        .saturating_add(settings_outcome.cheat_money_grant);
+                }
+
+                if settings_outcome.return_to_menu {
+                    node_menu.dismiss();
+                    settings_menu.dismiss();
                     camera_rig.cancel_drag();
-                    node_menu.open(fid);
-                } else if let Some(node_id) = graph.pick_intersection(click_pos) {
-                    if graph.cycle_intersection_rule(node_id).is_some() {
-                        for vehicle in &mut sim.vehicles {
-                            if vehicle.claimed_node == Some(node_id) {
-                                vehicle.claimed_node = None;
+                    hud_mouse_captured = false;
+                    front_page.clear_transient_state();
+                    let (pg, pl, ps) = generate_world(&new_game_ui.preview_seed);
+                    preview_graph = pg;
+                    preview_logistics = pl;
+                    preview_sim = ps;
+                    preview_accum = 0.0;
+                    renderer.invalidate_static_cache();
+                    screen = AppScreen::FrontPage;
+                    next_frame().await;
+                    continue;
+                }
+
+                if settings_outcome.just_opened {
+                    node_menu.dismiss();
+                    camera_rig.cancel_drag();
+                    hud_mouse_captured = false;
+                }
+
+                let ui_consumes_world =
+                    settings_outcome.consumes_world_input || node_outcome.consumes_world_input;
+
+                let mut hovered_node = None;
+                let mut hovered_facility = None;
+
+                if !ui_consumes_world {
+                    // Simulation playback & logistics verification hotkeys
+                    if is_key_pressed(KeyCode::Space) {
+                        user_paused = !user_paused;
+                    }
+                    if is_key_pressed(KeyCode::Key1) {
+                        time_scale = 1.0;
+                        user_paused = false;
+                    }
+                    if is_key_pressed(KeyCode::Key2) {
+                        time_scale = 2.0;
+                        user_paused = false;
+                    }
+                    if is_key_pressed(KeyCode::Key3) {
+                        time_scale = 4.0;
+                        user_paused = false;
+                    }
+                    if is_key_pressed(KeyCode::P) {
+                        let src = logistics.source_id;
+                        let farm = &mut logistics.facilities[src];
+                        if let Some(saved_rate) = paused_farm_rate.take() {
+                            farm.production_rate += saved_rate;
+                        } else {
+                            paused_farm_rate = Some(farm.production_rate);
+                            farm.production_rate = 0.0;
+                        }
+                    }
+                    if is_key_pressed(KeyCode::X) {
+                        let src = logistics.source_id;
+                        logistics.facilities[src].inventory = 0;
+                        logistics.facilities[src].production_accum = 0.0;
+                    }
+
+                    // Camera pan/zoom, Source/Destination node menu click, & intersection rule click-to-cycle
+                    let clicked_world = camera_rig.update(
+                        frame_dt,
+                        &graph,
+                        &logistics,
+                        settings.scroll_sensitivity,
+                        false,
+                        block_camera_mouse,
+                    );
+                    let camera = camera_rig.to_camera2d();
+                    let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
+                    if !block_camera_mouse {
+                        hovered_facility = logistics.pick_facility(&graph, mouse_world);
+                        if hovered_facility.is_none() {
+                            hovered_node = graph.pick_intersection(mouse_world);
+                        }
+                    }
+
+                    if let Some(click_pos) = clicked_world {
+                        if let Some(fid) = logistics.pick_facility(&graph, click_pos) {
+                            camera_rig.cancel_drag();
+                            node_menu.open(fid);
+                        } else if let Some(node_id) = graph.pick_intersection(click_pos) {
+                            if graph.cycle_intersection_rule(node_id).is_some() {
+                                for vehicle in &mut sim.vehicles {
+                                    if vehicle.claimed_node == Some(node_id) {
+                                        vehicle.claimed_node = None;
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                prev_has_hover_hint = hovered_facility.is_some() || hovered_node.is_some();
+
+                let effective_paused = user_paused || settings_outcome.is_open;
+                let camera = camera_rig.to_camera2d();
+                let highlighted_facility = node_menu.open_facility.or(hovered_facility);
+
+                // Deterministic fixed-timestep traffic & logistics simulation update
+                if !effective_paused {
+                    accumulator += frame_dt * time_scale;
+                    let mut substeps = 0u32;
+                    while accumulator >= FIXED_DT && substeps < 8 {
+                        sim.update(&mut graph, &mut logistics, FIXED_DT);
+                        accumulator -= FIXED_DT;
+                        substeps += 1;
+                    }
+                    if substeps == 8 {
+                        accumulator = 0.0;
+                    }
+                }
+
+                // Render pass: clear backdrop, flush Macroquad state, run <= 3 GPU instanced draws.
+                clear_background(BG_COLOR);
+                {
+                    let mut gl = unsafe { get_internal_gl() };
+                    gl.flush();
+                    renderer.render(
+                        gl.quad_context,
+                        &camera,
+                        &graph,
+                        &logistics,
+                        &sim,
+                        hovered_node,
+                        highlighted_facility,
+                    );
+                }
+
+                // Screen-space facility badges, HUD telemetry, node popup, & settings modal.
+                set_default_camera();
+                draw_world_labels(&camera, &logistics);
+                draw_hud(
+                    &graph,
+                    &logistics,
+                    &sim,
+                    &renderer,
+                    &active_seed,
+                    effective_paused,
+                    time_scale,
+                    hovered_node,
+                    hovered_facility,
+                );
+                node_menu.draw(&logistics, &sim);
+                settings_menu.draw_with_options(&settings, logistics.credits, true, true);
             }
         }
-        prev_has_hover_hint = hovered_facility.is_some() || hovered_node.is_some();
-
-        let effective_paused = user_paused || settings_outcome.is_open;
-        let camera = camera_rig.to_camera2d();
-        let highlighted_facility = node_menu.open_facility.or(hovered_facility);
-
-        // Deterministic fixed-timestep traffic & logistics simulation update
-        if !effective_paused {
-            accumulator += frame_dt * time_scale;
-            let mut substeps = 0u32;
-            while accumulator >= FIXED_DT && substeps < 8 {
-                sim.update(&mut graph, &mut logistics, FIXED_DT);
-                accumulator -= FIXED_DT;
-                substeps += 1;
-            }
-            if substeps == 8 {
-                accumulator = 0.0;
-            }
-        }
-
-        // Render pass: clear backdrop, flush Macroquad state, run <= 3 GPU instanced draws.
-        clear_background(BG_COLOR);
-        {
-            let mut gl = unsafe { get_internal_gl() };
-            gl.flush();
-            renderer.render(
-                gl.quad_context,
-                &camera,
-                &graph,
-                &logistics,
-                &sim,
-                hovered_node,
-                highlighted_facility,
-            );
-        }
-
-        // Screen-space facility badges, HUD telemetry, node popup, & settings modal.
-        set_default_camera();
-        draw_world_labels(&camera, &logistics);
-        draw_hud(
-            &graph,
-            &logistics,
-            &sim,
-            &renderer,
-            &seed_ui,
-            effective_paused,
-            time_scale,
-            hovered_node,
-            hovered_facility,
-        );
-        node_menu.draw(&logistics, &sim);
-        settings_menu.draw(&settings, logistics.credits);
 
         next_frame().await;
     }
@@ -1621,18 +1288,10 @@ mod tests {
     fn hud_panels_do_not_overlap_at_desktop_or_narrow_widths() {
         let top_left = top_left_hud_rect(true);
 
-        // 1280x800 desktop layout: Top-Center sits cleanly between Top-Left and Top-Right.
         let top_right_desktop = top_right_hud_rect_for_width(1280.0, top_left).unwrap();
-        let seed_desktop =
-            SeedControlUi::layout_for_size(1280.0, top_left, Some(top_right_desktop));
-        assert!(!rects_overlap(seed_desktop.panel, top_left));
-        assert!(!rects_overlap(seed_desktop.panel, top_right_desktop));
         assert!(!rects_overlap(top_left, top_right_desktop));
 
-        // Narrower viewport (e.g. 900px): stacks below Top-Left without overlapping either card.
         let top_right_narrow = top_right_hud_rect_for_width(900.0, top_left).unwrap();
-        let seed_narrow = SeedControlUi::layout_for_size(900.0, top_left, Some(top_right_narrow));
-        assert!(!rects_overlap(seed_narrow.panel, top_left));
-        assert!(!rects_overlap(seed_narrow.panel, top_right_narrow));
+        assert!(!rects_overlap(top_left, top_right_narrow));
     }
 }

@@ -158,6 +158,8 @@ pub struct SettingsFrameOutcome {
     pub consumes_world_input: bool,
     /// Cheat credits granted on this frame via the Cheats tab button or hotkey.
     pub cheat_money_grant: u64,
+    /// True if the player clicked "Main Menu" inside Settings.
+    pub return_to_menu: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +182,7 @@ struct PopupLayout {
     content: Rect,
     footer: Rect,
     reset_button: Rect,
+    menu_button: Rect,
     done_button: Rect,
     // Controls tab
     minus_button: Rect,
@@ -289,7 +292,20 @@ impl SettingsMenu {
     }
 
     /// Processes keyboard/mouse interactions for the HUD Settings button and popup rectangle.
+    #[allow(dead_code)]
     pub fn update(&mut self, settings: &mut GameSettings) -> SettingsFrameOutcome {
+        self.update_with_options(settings, true, false, true)
+    }
+
+    /// Processes keyboard/mouse interactions with control over HUD button visibility,
+    /// whether the footer offers a "Main Menu" return button, and whether cheat actions are active.
+    pub fn update_with_options(
+        &mut self,
+        settings: &mut GameSettings,
+        show_hud_button: bool,
+        can_return_to_menu: bool,
+        allow_cheats: bool,
+    ) -> SettingsFrameOutcome {
         let sw = screen_width();
         let sh = screen_height();
         let layout = compute_layout(sw, sh);
@@ -313,6 +329,7 @@ impl SettingsMenu {
                 just_opened: false,
                 consumes_world_input: true,
                 cheat_money_grant: 0,
+                return_to_menu: false,
             };
         }
 
@@ -325,17 +342,18 @@ impl SettingsMenu {
                 just_opened,
                 consumes_world_input: was_open || self.is_open,
                 cheat_money_grant: 0,
+                return_to_menu: false,
             };
         }
 
-        // Trigger Give Money hotkey anytime (default `M`).
-        if is_key_pressed(settings.cheat_money_key) {
+        // Trigger Give Money hotkey anytime (default `M`) when in active gameplay.
+        if allow_cheats && is_key_pressed(settings.cheat_money_key) {
             cheat_money_grant = cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
         }
 
         // Handle HUD Settings button click when popup is closed.
         if !self.is_open {
-            if left_pressed && layout.hud_button.contains(mouse) {
+            if show_hud_button && left_pressed && layout.hud_button.contains(mouse) {
                 self.open();
                 just_opened = true;
             }
@@ -344,6 +362,7 @@ impl SettingsMenu {
                 just_opened,
                 consumes_world_input: self.is_open,
                 cheat_money_grant,
+                return_to_menu: false,
             };
         }
 
@@ -412,6 +431,19 @@ impl SettingsMenu {
                     just_opened: false,
                     consumes_world_input: true,
                     cheat_money_grant,
+                    return_to_menu: false,
+                };
+            }
+
+            // 1b. Optional Main Menu footer button (available during active gameplay).
+            if can_return_to_menu && layout.menu_button.contains(mouse) {
+                self.dismiss();
+                return SettingsFrameOutcome {
+                    is_open: false,
+                    just_opened: false,
+                    consumes_world_input: true,
+                    cheat_money_grant: 0,
+                    return_to_menu: true,
                 };
             }
 
@@ -424,6 +456,7 @@ impl SettingsMenu {
                         just_opened: false,
                         consumes_world_input: true,
                         cheat_money_grant,
+                        return_to_menu: false,
                     };
                 }
             }
@@ -454,7 +487,7 @@ impl SettingsMenu {
                     }
                 }
                 SettingsTab::Cheats => {
-                    if layout.give_money_button.contains(mouse) {
+                    if allow_cheats && layout.give_money_button.contains(mouse) {
                         cheat_money_grant = cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
                     } else if layout.rebind_money_key_button.contains(mouse) {
                         self.listening_for_money_key = true;
@@ -525,17 +558,32 @@ impl SettingsMenu {
             just_opened: false,
             consumes_world_input: true,
             cheat_money_grant,
+            return_to_menu: false,
         }
     }
 
     /// Draws the HUD Settings button (always visible) and the modal popup rectangle when open.
+    #[allow(dead_code)]
     pub fn draw(&self, settings: &GameSettings, current_credits: u64) {
+        self.draw_with_options(settings, current_credits, true, false);
+    }
+
+    /// Draws the Settings modal (with optional HUD button and optional footer Main Menu button).
+    pub fn draw_with_options(
+        &self,
+        settings: &GameSettings,
+        current_credits: u64,
+        show_hud_button: bool,
+        can_return_to_menu: bool,
+    ) {
         let sw = screen_width();
         let sh = screen_height();
         let layout = compute_layout(sw, sh);
         let mouse = Vec2::from(mouse_position());
 
-        self.draw_hud_button(layout.hud_button, mouse);
+        if show_hud_button {
+            self.draw_hud_button(layout.hud_button, mouse);
+        }
 
         if !self.is_open {
             return;
@@ -791,6 +839,39 @@ impl SettingsMenu {
                 muted_color
             },
         );
+
+        if can_return_to_menu {
+            let menu_hovered = layout.menu_button.contains(mouse);
+            draw_rectangle(
+                layout.menu_button.x,
+                layout.menu_button.y,
+                layout.menu_button.w,
+                layout.menu_button.h,
+                if menu_hovered {
+                    Color::new(0.18, 0.24, 0.34, 0.95)
+                } else {
+                    Color::new(0.10, 0.14, 0.21, 0.90)
+                },
+            );
+            draw_rectangle_lines(
+                layout.menu_button.x,
+                layout.menu_button.y,
+                layout.menu_button.w,
+                layout.menu_button.h,
+                1.0,
+                if menu_hovered {
+                    accent_color
+                } else {
+                    Color::new(0.28, 0.40, 0.54, 0.85)
+                },
+            );
+            draw_centered_text(
+                "Main Menu",
+                layout.menu_button,
+                15.0,
+                if menu_hovered { title_color } else { muted_color },
+            );
+        }
 
         let done_hovered = layout.done_button.contains(mouse);
         draw_rectangle(
@@ -1845,6 +1926,11 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
 
     let reset_button = Rect::new(footer.x + 19.0, footer.y + 9.0, 118.0, 32.0);
     let done_button = Rect::new(footer.x + footer.w - 121.0, footer.y + 9.0, 102.0, 32.0);
+    let gap_start = reset_button.x + reset_button.w + 10.0;
+    let gap_end = (done_button.x - 10.0).max(gap_start + 60.0);
+    let menu_w = 114.0f32.min(gap_end - gap_start);
+    let menu_x = gap_start + ((gap_end - gap_start) - menu_w) * 0.5;
+    let menu_button = Rect::new(menu_x, footer.y + 9.0, menu_w, 32.0);
 
     // Controls tab slider row geometry inside content card
     let row_y = content.y + 68.0;
@@ -1988,6 +2074,7 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
         content,
         footer,
         reset_button,
+        menu_button,
         done_button,
         minus_button,
         plus_button,

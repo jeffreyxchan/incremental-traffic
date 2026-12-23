@@ -10,13 +10,14 @@
 //! whether 100 or 10,000+ vehicles are active.
 
 use macroquad::camera::{Camera, Camera2D};
-use macroquad::math::Vec2;
+use macroquad::math::{Rect, Vec2};
 use macroquad::miniquad::{
-    Backend, BlendFactor, BlendState, BlendValue, BufferId, BufferLayout, BufferSource, BufferType,
-    BufferUsage, Equation, PassAction, Pipeline, PipelineParams, RenderingBackend, ShaderMeta,
-    ShaderSource, UniformBlockLayout, UniformDesc, UniformType, UniformsSource, VertexAttribute,
-    VertexFormat, VertexStep,
+    self, Backend, BlendFactor, BlendState, BlendValue, BufferId, BufferLayout, BufferSource,
+    BufferType, BufferUsage, Equation, PassAction, Pipeline, PipelineParams, RenderingBackend,
+    ShaderMeta, ShaderSource, UniformBlockLayout, UniformDesc, UniformType, UniformsSource,
+    VertexAttribute, VertexFormat, VertexStep,
 };
+use macroquad::window::{screen_height, screen_width};
 
 use crate::logistics::{BayActivity, FacilityId, FacilityKind, LogisticsWorld};
 use crate::road_graph::{
@@ -306,6 +307,32 @@ impl InstancedWorldRenderer {
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
     ) {
+        self.render_in_viewport(
+            ctx,
+            camera,
+            graph,
+            logistics,
+            sim,
+            hovered_node,
+            highlighted_facility,
+            None,
+        );
+    }
+
+    /// Renders the instanced world into either the full screen (`viewport_rect == None`)
+    /// or clipped inside a logical screen-space `Rect` (used by the New Game map preview).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_in_viewport(
+        &mut self,
+        ctx: &mut dyn RenderingBackend,
+        camera: &Camera2D,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        sim: &TrafficSimulation,
+        hovered_node: Option<NodeId>,
+        highlighted_facility: Option<FacilityId>,
+        viewport_rect: Option<Rect>,
+    ) {
         if self.cached_revision != graph.geometry_revision {
             self.rebuild_static_layers(ctx, graph, logistics);
             self.cached_revision = graph.geometry_revision;
@@ -321,36 +348,56 @@ impl InstancedWorldRenderer {
 
         ctx.begin_default_pass(PassAction::Nothing);
         ctx.apply_pipeline(&self.pipeline);
+
+        let mut scissor_empty = false;
+        if let Some(rect) = viewport_rect {
+            let (screen_w_px, screen_h_px) = miniquad::window::screen_size();
+            let logical_w = screen_width().max(1.0);
+            let logical_h = screen_height().max(1.0);
+            let (vp, sc) = compute_viewport_and_scissor_px(
+                rect,
+                logical_w,
+                logical_h,
+                screen_w_px,
+                screen_h_px,
+            );
+            ctx.apply_viewport(vp.0, vp.1, vp.2, vp.3);
+            ctx.apply_scissor_rect(sc.0, sc.1, sc.2, sc.3);
+            scissor_empty = sc.2 <= 0 || sc.3 <= 0;
+        }
+
         ctx.apply_uniforms(UniformsSource::table(&uniforms));
 
-        if self.grid_layer.count > 0 {
-            ctx.apply_bindings_from_slice(
-                &[self.quad_vb, self.grid_layer.buffer],
-                self.quad_ib,
-                &[],
-            );
-            ctx.draw(0, 6, self.grid_layer.count as i32);
-            draw_calls += 1;
-        }
+        if !scissor_empty {
+            if self.grid_layer.count > 0 {
+                ctx.apply_bindings_from_slice(
+                    &[self.quad_vb, self.grid_layer.buffer],
+                    self.quad_ib,
+                    &[],
+                );
+                ctx.draw(0, 6, self.grid_layer.count as i32);
+                draw_calls += 1;
+            }
 
-        if self.road_layer.count > 0 {
-            ctx.apply_bindings_from_slice(
-                &[self.quad_vb, self.road_layer.buffer],
-                self.quad_ib,
-                &[],
-            );
-            ctx.draw(0, 6, self.road_layer.count as i32);
-            draw_calls += 1;
-        }
+            if self.road_layer.count > 0 {
+                ctx.apply_bindings_from_slice(
+                    &[self.quad_vb, self.road_layer.buffer],
+                    self.quad_ib,
+                    &[],
+                );
+                ctx.draw(0, 6, self.road_layer.count as i32);
+                draw_calls += 1;
+            }
 
-        if self.dynamic_layer.count > 0 {
-            ctx.apply_bindings_from_slice(
-                &[self.quad_vb, self.dynamic_layer.buffer],
-                self.quad_ib,
-                &[],
-            );
-            ctx.draw(0, 6, self.dynamic_layer.count as i32);
-            draw_calls += 1;
+            if self.dynamic_layer.count > 0 {
+                ctx.apply_bindings_from_slice(
+                    &[self.quad_vb, self.dynamic_layer.buffer],
+                    self.quad_ib,
+                    &[],
+                );
+                ctx.draw(0, 6, self.dynamic_layer.count as i32);
+                draw_calls += 1;
+            }
         }
 
         ctx.end_render_pass();
@@ -1637,3 +1684,55 @@ fragment float4 fragmentShader(RasterizerData in [[stage_in]])
         pub view_proj: [f32; 16],
     }
 }
+
+/// Converts a top-left logical screen `Rect` into bottom-left physical-pixel
+/// `(viewport, scissor)` tuples suitable for `miniquad::RenderingBackend`.
+pub fn compute_viewport_and_scissor_px(
+    rect: Rect,
+    logical_w: f32,
+    logical_h: f32,
+    screen_w_px: f32,
+    screen_h_px: f32,
+) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let scale_x = screen_w_px / logical_w.max(1.0);
+    let scale_y = screen_h_px / logical_h.max(1.0);
+
+    let vx = (rect.x * scale_x).round() as i32;
+    let vw = (rect.w * scale_x).round().max(1.0) as i32;
+    let vh = (rect.h * scale_y).round().max(1.0) as i32;
+    let vy = (screen_h_px - (rect.y + rect.h) * scale_y).round() as i32;
+
+    let sx0 = (rect.x * scale_x).round().clamp(0.0, screen_w_px) as i32;
+    let sx1 = ((rect.x + rect.w) * scale_x)
+        .round()
+        .clamp(0.0, screen_w_px) as i32;
+    let sy_top = (rect.y * scale_y).round().clamp(0.0, screen_h_px) as i32;
+    let sy_bot = ((rect.y + rect.h) * scale_y)
+        .round()
+        .clamp(0.0, screen_h_px) as i32;
+    let sw = (sx1 - sx0).max(0);
+    let sh = (sy_bot - sy_top).max(0);
+    let sy = (screen_h_px.round() as i32 - sy_bot).max(0);
+
+    ((vx, vy, vw, vh), (sx0, sy, sw, sh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_and_scissor_convert_top_left_logical_to_bottom_left_physical_pixels() {
+        // 1x DPI: logical 1280x800 == physical 1280x800
+        let rect = Rect::new(24.0, 80.0, 600.0, 500.0);
+        let (vp, sc) = compute_viewport_and_scissor_px(rect, 1280.0, 800.0, 1280.0, 800.0);
+        assert_eq!(vp, (24, 220, 600, 500));
+        assert_eq!(sc, (24, 220, 600, 500));
+
+        // 2x HiDPI: logical 1280x800 -> physical 2560x1600
+        let (vp_hi, sc_hi) = compute_viewport_and_scissor_px(rect, 1280.0, 800.0, 2560.0, 1600.0);
+        assert_eq!(vp_hi, (48, 440, 1200, 1000));
+        assert_eq!(sc_hi, (48, 440, 1200, 1000));
+    }
+}
+
