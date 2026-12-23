@@ -2,6 +2,11 @@
 
 use macroquad::prelude::*;
 
+use crate::logistics::{
+    DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED, DEFAULT_STORAGE_CAPACITIES,
+    MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
+};
+
 /// Minimum configurable mouse scroll zoom sensitivity multiplier.
 pub const MIN_SCROLL_SENSITIVITY: f32 = 0.10;
 /// Maximum configurable mouse scroll zoom sensitivity multiplier.
@@ -10,6 +15,8 @@ pub const MAX_SCROLL_SENSITIVITY: f32 = 3.00;
 pub const DEFAULT_SCROLL_SENSITIVITY: f32 = 1.00;
 /// Step delta applied by the `-` / `+` fine-adjustment buttons.
 const SENSITIVITY_STEP: f32 = 0.10;
+/// Step delta applied by the `-` / `+` buttons on loading/unloading speed sliders.
+const TRANSFER_SPEED_STEP: f32 = 0.10;
 /// Width of the HUD Settings button aligned in the bottom-right corner.
 pub const HUD_BUTTON_WIDTH: f32 = 132.0;
 
@@ -25,6 +32,12 @@ pub struct GameSettings {
     pub scroll_sensitivity: f32,
     /// Hotkey that triggers the Give Money cheat (defaults to `M`).
     pub cheat_money_key: KeyCode,
+    /// Configurable Farm storage capacities for upgrade levels 1 through 4.
+    pub storage_capacities: [u32; 4],
+    /// Configurable base Farm bay loading speed (circles/sec).
+    pub base_loading_speed: f32,
+    /// Configurable base Market bay unloading speed (circles/sec).
+    pub base_unloading_speed: f32,
 }
 
 impl Default for GameSettings {
@@ -32,6 +45,9 @@ impl Default for GameSettings {
         Self {
             scroll_sensitivity: DEFAULT_SCROLL_SENSITIVITY,
             cheat_money_key: DEFAULT_CHEAT_MONEY_KEY,
+            storage_capacities: DEFAULT_STORAGE_CAPACITIES,
+            base_loading_speed: DEFAULT_BASE_LOADING_SPEED,
+            base_unloading_speed: DEFAULT_BASE_UNLOADING_SPEED,
         }
     }
 }
@@ -61,13 +77,54 @@ impl GameSettings {
         self.cheat_money_key = key;
     }
 
+    pub fn set_storage_capacity(&mut self, level_idx: usize, value: u32) {
+        if let Some(slot) = self.storage_capacities.get_mut(level_idx) {
+            *slot = value.clamp(MIN_STORAGE_CAPACITY, MAX_STORAGE_CAPACITY);
+        }
+    }
+
+    pub fn adjust_storage_capacity(&mut self, level_idx: usize, delta: i32) {
+        if let Some(&current) = self.storage_capacities.get(level_idx) {
+            let next = (current as i32 + delta)
+                .clamp(MIN_STORAGE_CAPACITY as i32, MAX_STORAGE_CAPACITY as i32)
+                as u32;
+            self.set_storage_capacity(level_idx, next);
+        }
+    }
+
+    pub fn set_base_loading_speed(&mut self, value: f32) {
+        self.base_loading_speed = value.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+    }
+
+    pub fn adjust_base_loading_speed(&mut self, delta: f32) {
+        let raw = self.base_loading_speed + delta;
+        let snapped = (raw * 20.0).round() / 20.0;
+        self.set_base_loading_speed(snapped);
+    }
+
+    pub fn set_base_unloading_speed(&mut self, value: f32) {
+        self.base_unloading_speed = value.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+    }
+
+    pub fn adjust_base_unloading_speed(&mut self, delta: f32) {
+        let raw = self.base_unloading_speed + delta;
+        let snapped = (raw * 20.0).round() / 20.0;
+        self.set_base_unloading_speed(snapped);
+    }
+
     pub fn reset_cheats(&mut self) {
         self.cheat_money_key = DEFAULT_CHEAT_MONEY_KEY;
+        self.storage_capacities = DEFAULT_STORAGE_CAPACITIES;
+        self.base_loading_speed = DEFAULT_BASE_LOADING_SPEED;
+        self.base_unloading_speed = DEFAULT_BASE_UNLOADING_SPEED;
     }
 
     #[inline]
     pub fn is_cheats_default(&self) -> bool {
         self.cheat_money_key == DEFAULT_CHEAT_MONEY_KEY
+            && self.storage_capacities == DEFAULT_STORAGE_CAPACITIES
+            && (self.base_loading_speed - DEFAULT_BASE_LOADING_SPEED).abs() < 0.005
+            && (self.base_unloading_speed - DEFAULT_BASE_UNLOADING_SPEED).abs() < 0.005
     }
 }
 
@@ -103,6 +160,16 @@ pub struct SettingsFrameOutcome {
     pub cheat_money_grant: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StorageLevelLayout {
+    cell: Rect,
+    sub5_button: Rect,
+    sub1_button: Rect,
+    value_box: Rect,
+    add1_button: Rect,
+    add5_button: Rect,
+}
+
 /// Screen-space geometry for the HUD button and centered popup rectangle.
 #[derive(Clone, Copy, Debug)]
 struct PopupLayout {
@@ -114,12 +181,43 @@ struct PopupLayout {
     footer: Rect,
     reset_button: Rect,
     done_button: Rect,
+    // Controls tab
     minus_button: Rect,
     plus_button: Rect,
     slider_track: Rect,
     slider_hit: Rect,
+    // Cheats tab: Give Money
+    money_card: Rect,
     give_money_button: Rect,
     rebind_money_key_button: Rect,
+    // Cheats tab: Farm Storage Capacity (Levels 1-4)
+    storage_card: Rect,
+    storage_levels: [StorageLevelLayout; 4],
+    // Cheats tab: Bay Loading & Unloading Speed
+    speed_card: Rect,
+    loading_minus_button: Rect,
+    loading_plus_button: Rect,
+    loading_slider_track: Rect,
+    loading_slider_hit: Rect,
+    unloading_minus_button: Rect,
+    unloading_plus_button: Rect,
+    unloading_slider_track: Rect,
+    unloading_slider_hit: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveSlider {
+    ScrollSensitivity,
+    LoadingSpeed,
+    UnloadingSpeed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldStepper {
+    ScrollSensitivity(i8),
+    Storage { level_idx: usize, delta: i32 },
+    LoadingSpeed(i8),
+    UnloadingSpeed(i8),
 }
 
 /// Interactive tabbed settings popup controller.
@@ -127,7 +225,8 @@ struct PopupLayout {
 pub struct SettingsMenu {
     pub is_open: bool,
     pub active_tab: SettingsTab,
-    dragging_slider: bool,
+    active_slider: Option<ActiveSlider>,
+    held_stepper: Option<(HeldStepper, f32, f32)>,
     listening_for_money_key: bool,
 }
 
@@ -142,20 +241,23 @@ impl SettingsMenu {
         Self {
             is_open: false,
             active_tab: SettingsTab::Controls,
-            dragging_slider: false,
+            active_slider: None,
+            held_stepper: None,
             listening_for_money_key: false,
         }
     }
 
     pub fn open(&mut self) {
         self.is_open = true;
-        self.dragging_slider = false;
+        self.active_slider = None;
+        self.held_stepper = None;
         self.listening_for_money_key = false;
     }
 
     pub fn dismiss(&mut self) {
         self.is_open = false;
-        self.dragging_slider = false;
+        self.active_slider = None;
+        self.held_stepper = None;
         self.listening_for_money_key = false;
     }
 
@@ -170,7 +272,8 @@ impl SettingsMenu {
     pub fn select_tab(&mut self, tab: SettingsTab) {
         if self.active_tab != tab {
             self.active_tab = tab;
-            self.dragging_slider = false;
+            self.active_slider = None;
+            self.held_stepper = None;
             self.listening_for_money_key = false;
         }
     }
@@ -244,14 +347,57 @@ impl SettingsMenu {
             };
         }
 
-        // Popup is currently open: handle slider drag release first.
+        // Popup is currently open: handle slider drag & hold-to-repeat stepper releases first.
         if !left_down {
-            self.dragging_slider = false;
+            self.active_slider = None;
+            self.held_stepper = None;
         }
 
-        if self.dragging_slider && left_down {
-            let value = slider_x_to_value(mouse.x, layout.slider_track);
-            settings.set_scroll_sensitivity(value);
+        if let Some(slider) = self.active_slider {
+            if left_down {
+                match slider {
+                    ActiveSlider::ScrollSensitivity => {
+                        let value = slider_x_to_value(mouse.x, layout.slider_track);
+                        settings.set_scroll_sensitivity(value);
+                    }
+                    ActiveSlider::LoadingSpeed => {
+                        let value = slider_x_to_range(
+                            mouse.x,
+                            layout.loading_slider_track,
+                            MIN_TRANSFER_SPEED,
+                            MAX_TRANSFER_SPEED,
+                        );
+                        settings.set_base_loading_speed(value);
+                    }
+                    ActiveSlider::UnloadingSpeed => {
+                        let value = slider_x_to_range(
+                            mouse.x,
+                            layout.unloading_slider_track,
+                            MIN_TRANSFER_SPEED,
+                            MAX_TRANSFER_SPEED,
+                        );
+                        settings.set_base_unloading_speed(value);
+                    }
+                }
+            }
+        }
+
+        if !left_pressed && left_down {
+            if let Some((stepper, ref mut hold_t, ref mut repeat_t)) = self.held_stepper {
+                if stepper_rect(&layout, stepper).contains(mouse) {
+                    let dt = get_frame_time().min(0.1);
+                    *hold_t += dt;
+                    if *hold_t >= 0.35 {
+                        *repeat_t += dt;
+                        while *repeat_t >= 0.06 {
+                            *repeat_t -= 0.06;
+                            apply_stepper(settings, stepper);
+                        }
+                    }
+                } else {
+                    self.held_stepper = None;
+                }
+            }
         }
 
         if left_pressed {
@@ -294,11 +440,15 @@ impl SettingsMenu {
             match self.active_tab {
                 SettingsTab::Controls => {
                     if layout.minus_button.contains(mouse) {
-                        settings.adjust_scroll_sensitivity(-SENSITIVITY_STEP);
+                        let stepper = HeldStepper::ScrollSensitivity(-1);
+                        apply_stepper(settings, stepper);
+                        self.held_stepper = Some((stepper, 0.0, 0.0));
                     } else if layout.plus_button.contains(mouse) {
-                        settings.adjust_scroll_sensitivity(SENSITIVITY_STEP);
+                        let stepper = HeldStepper::ScrollSensitivity(1);
+                        apply_stepper(settings, stepper);
+                        self.held_stepper = Some((stepper, 0.0, 0.0));
                     } else if layout.slider_hit.contains(mouse) {
-                        self.dragging_slider = true;
+                        self.active_slider = Some(ActiveSlider::ScrollSensitivity);
                         let value = slider_x_to_value(mouse.x, layout.slider_track);
                         settings.set_scroll_sensitivity(value);
                     }
@@ -308,6 +458,63 @@ impl SettingsMenu {
                         cheat_money_grant = cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
                     } else if layout.rebind_money_key_button.contains(mouse) {
                         self.listening_for_money_key = true;
+                    } else if layout.loading_minus_button.contains(mouse) {
+                        let stepper = HeldStepper::LoadingSpeed(-1);
+                        apply_stepper(settings, stepper);
+                        self.held_stepper = Some((stepper, 0.0, 0.0));
+                    } else if layout.loading_plus_button.contains(mouse) {
+                        let stepper = HeldStepper::LoadingSpeed(1);
+                        apply_stepper(settings, stepper);
+                        self.held_stepper = Some((stepper, 0.0, 0.0));
+                    } else if layout.loading_slider_hit.contains(mouse) {
+                        self.active_slider = Some(ActiveSlider::LoadingSpeed);
+                        let value = slider_x_to_range(
+                            mouse.x,
+                            layout.loading_slider_track,
+                            MIN_TRANSFER_SPEED,
+                            MAX_TRANSFER_SPEED,
+                        );
+                        settings.set_base_loading_speed(value);
+                    } else if layout.unloading_minus_button.contains(mouse) {
+                        let stepper = HeldStepper::UnloadingSpeed(-1);
+                        apply_stepper(settings, stepper);
+                        self.held_stepper = Some((stepper, 0.0, 0.0));
+                    } else if layout.unloading_plus_button.contains(mouse) {
+                        let stepper = HeldStepper::UnloadingSpeed(1);
+                        apply_stepper(settings, stepper);
+                        self.held_stepper = Some((stepper, 0.0, 0.0));
+                    } else if layout.unloading_slider_hit.contains(mouse) {
+                        self.active_slider = Some(ActiveSlider::UnloadingSpeed);
+                        let value = slider_x_to_range(
+                            mouse.x,
+                            layout.unloading_slider_track,
+                            MIN_TRANSFER_SPEED,
+                            MAX_TRANSFER_SPEED,
+                        );
+                        settings.set_base_unloading_speed(value);
+                    } else {
+                        for (level_idx, row) in layout.storage_levels.iter().enumerate() {
+                            let delta = if row.sub5_button.contains(mouse) {
+                                Some(-5)
+                            } else if row.sub1_button.contains(mouse) {
+                                Some(-1)
+                            } else if row.add1_button.contains(mouse) {
+                                Some(1)
+                            } else if row.add5_button.contains(mouse) {
+                                Some(5)
+                            } else {
+                                None
+                            };
+                            if let Some(d) = delta {
+                                let stepper = HeldStepper::Storage {
+                                    level_idx,
+                                    delta: d,
+                                };
+                                apply_stepper(settings, stepper);
+                                self.held_stepper = Some((stepper, 0.0, 0.0));
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -355,7 +562,7 @@ impl SettingsMenu {
         draw_rectangle_lines(p.x, p.y, p.w, p.h, 2.0, border_color);
 
         // 3. Header bar with title, PAUSED pill, and [X] close button.
-        let header_h = 46.0;
+        let header_h = 44.0;
         draw_rectangle(
             p.x + 1.0,
             p.y + 1.0,
@@ -371,10 +578,10 @@ impl SettingsMenu {
             1.0,
             Color::new(0.22, 0.32, 0.44, 0.85),
         );
-        draw_text("SETTINGS", p.x + 20.0, p.y + 30.0, 21.0, title_color);
+        draw_text("SETTINGS", p.x + 20.0, p.y + 29.0, 21.0, title_color);
 
         // Small amber PAUSED badge next to SETTINGS title.
-        let badge_rect = Rect::new(p.x + 126.0, p.y + 12.0, 72.0, 22.0);
+        let badge_rect = Rect::new(p.x + 126.0, p.y + 11.0, 72.0, 22.0);
         draw_rectangle(
             badge_rect.x,
             badge_rect.y,
@@ -651,21 +858,7 @@ impl SettingsMenu {
     ) {
         let c = layout.content;
         let card = Rect::new(c.x, c.y, c.w, 126.0);
-        draw_rectangle(
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            Color::new(0.08, 0.115, 0.168, 0.85),
-        );
-        draw_rectangle_lines(
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            1.0,
-            Color::new(0.20, 0.30, 0.42, 0.70),
-        );
+        draw_card_box(card);
 
         draw_text(
             "Mouse Scroll Sensitivity",
@@ -677,22 +870,7 @@ impl SettingsMenu {
 
         let value_text = format!("{:.2}x", settings.scroll_sensitivity);
         let value_badge = Rect::new(card.x + card.w - 82.0, card.y + 11.0, 66.0, 24.0);
-        draw_rectangle(
-            value_badge.x,
-            value_badge.y,
-            value_badge.w,
-            value_badge.h,
-            Color::new(0.11, 0.24, 0.36, 0.85),
-        );
-        draw_rectangle_lines(
-            value_badge.x,
-            value_badge.y,
-            value_badge.w,
-            value_badge.h,
-            1.0,
-            Color::new(0.36, 0.78, 0.98, 0.65),
-        );
-        draw_centered_text(&value_text, value_badge, 15.0, accent_color);
+        draw_value_badge(value_badge, &value_text, accent_color, 15.0);
 
         draw_text(
             "Adjusts zoom speed for mouse wheel and trackpad scrolling.",
@@ -702,70 +880,35 @@ impl SettingsMenu {
             muted_color,
         );
 
-        draw_step_button(layout.minus_button, false, mouse, accent_color, muted_color);
-        draw_step_button(layout.plus_button, true, mouse, accent_color, muted_color);
-
-        let tr = layout.slider_track;
-        let t = value_to_slider_t(settings.scroll_sensitivity);
-        let knob_x = tr.x + t * tr.w;
-        let knob_y = tr.y + tr.h * 0.5;
-        let slider_hovered = self.dragging_slider || layout.slider_hit.contains(mouse);
-
-        draw_rectangle(
-            tr.x,
-            tr.y,
-            tr.w,
-            tr.h,
-            Color::new(0.14, 0.19, 0.27, 1.0),
+        draw_step_button(
+            layout.minus_button,
+            false,
+            true,
+            mouse,
+            accent_color,
+            muted_color,
         );
-        draw_rectangle(
-            tr.x,
-            tr.y,
-            (knob_x - tr.x).max(0.0),
-            tr.h,
+        draw_step_button(
+            layout.plus_button,
+            true,
+            true,
+            mouse,
+            accent_color,
+            muted_color,
+        );
+
+        draw_slider_widget(
+            layout.slider_track,
+            layout.slider_hit,
+            value_to_slider_t(settings.scroll_sensitivity),
+            value_to_slider_t(DEFAULT_SCROLL_SENSITIVITY),
+            self.active_slider == Some(ActiveSlider::ScrollSensitivity),
+            mouse,
             accent_color,
         );
-        draw_rectangle_lines(
-            tr.x,
-            tr.y,
-            tr.w,
-            tr.h,
-            1.0,
-            Color::new(0.26, 0.38, 0.52, 0.85),
-        );
 
-        let default_t = value_to_slider_t(DEFAULT_SCROLL_SENSITIVITY);
-        let default_x = tr.x + default_t * tr.w;
-        draw_line(
-            default_x,
-            tr.y - 4.0,
-            default_x,
-            tr.y + tr.h + 4.0,
-            1.5,
-            Color::new(0.72, 0.79, 0.88, 0.65),
-        );
-
-        let knob_r = if slider_hovered { 9.5 } else { 8.0 };
-        draw_circle(
-            knob_x,
-            knob_y,
-            knob_r + 1.5,
-            Color::new(0.05, 0.08, 0.12, 0.95),
-        );
-        draw_circle(
-            knob_x,
-            knob_y,
-            knob_r,
-            if self.dragging_slider {
-                Color::new(0.72, 0.93, 1.0, 1.0)
-            } else if slider_hovered {
-                Color::new(0.95, 0.98, 1.0, 1.0)
-            } else {
-                Color::new(0.86, 0.93, 0.99, 1.0)
-            },
-        );
-        draw_circle_lines(knob_x, knob_y, knob_r, 1.5, accent_color);
-
+        let tr = layout.slider_track;
+        let default_x = tr.x + value_to_slider_t(DEFAULT_SCROLL_SENSITIVITY) * tr.w;
         let label_y = tr.y + tr.h + 21.0;
         let dim_label = Color::new(0.56, 0.64, 0.74, 1.0);
         draw_text("0.10x (Slow)", tr.x, label_y, 13.0, dim_label);
@@ -789,6 +932,71 @@ impl SettingsMenu {
             13.0,
             dim_label,
         );
+
+        // Quick-reference Shortcuts card below the sensitivity slider.
+        let ref_card = Rect::new(c.x, c.y + 138.0, c.w, (c.h - 138.0).max(120.0));
+        draw_card_box(ref_card);
+        draw_text(
+            "Controls & Hotkeys",
+            ref_card.x + 16.0,
+            ref_card.y + 26.0,
+            18.0,
+            title_color,
+        );
+        draw_text(
+            "Camera navigation, facility management, and simulation playback.",
+            ref_card.x + 16.0,
+            ref_card.y + 46.0,
+            14.0,
+            muted_color,
+        );
+
+        let money_key_str = format!("[{}]", key_label(settings.cheat_money_key));
+        let shortcuts: [(&str, &str); 10] = [
+            ("WASD / Arrows / Drag", "Pan camera"),
+            ("Wheel / Q, E / -, +", "Zoom camera"),
+            ("R", "Reset camera view"),
+            ("Click Road Node", "Cycle intersection rule"),
+            ("Click Farm / Market", "Open upgrades & trucks"),
+            ("Space", "Pause / Resume"),
+            ("1 / 2 / 3", "Speed (1x / 2x / 4x)"),
+            ("P / X", "Farm prod / Clear stock"),
+            (&money_key_str, "Give cheat money"),
+            ("Esc", "Toggle Settings / Close"),
+        ];
+
+        let col_gap = 12.0;
+        let col_w = (ref_card.w - 32.0 - col_gap) * 0.5;
+        let row_h = 36.0;
+        let row_gap = 6.0;
+        let start_y = ref_card.y + 62.0;
+        for (idx, (keys, desc)) in shortcuts.iter().enumerate() {
+            let col = idx / 5;
+            let row = idx % 5;
+            let rx = ref_card.x + 16.0 + col as f32 * (col_w + col_gap);
+            let ry = start_y + row as f32 * (row_h + row_gap);
+            if ry + row_h > ref_card.y + ref_card.h - 6.0 {
+                continue;
+            }
+            let box_rect = Rect::new(rx, ry, col_w, row_h);
+            draw_rectangle(
+                box_rect.x,
+                box_rect.y,
+                box_rect.w,
+                box_rect.h,
+                Color::new(0.055, 0.08, 0.12, 0.85),
+            );
+            draw_rectangle_lines(
+                box_rect.x,
+                box_rect.y,
+                box_rect.w,
+                box_rect.h,
+                1.0,
+                Color::new(0.18, 0.27, 0.38, 0.65),
+            );
+            draw_text(keys, box_rect.x + 9.0, box_rect.y + 15.0, 13.5, accent_color);
+            draw_text(desc, box_rect.x + 9.0, box_rect.y + 30.0, 13.0, muted_color);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -802,34 +1010,29 @@ impl SettingsMenu {
         accent_color: Color,
         muted_color: Color,
     ) {
-        let c = layout.content;
         let emerald = Color::new(0.30, 0.96, 0.58, 1.0);
         let amber = Color::new(0.98, 0.76, 0.24, 1.0);
 
-        let card = Rect::new(c.x, c.y, c.w, 126.0);
-        draw_rectangle(
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            Color::new(0.08, 0.115, 0.168, 0.85),
-        );
-        draw_rectangle_lines(
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            1.0,
-            Color::new(0.20, 0.30, 0.42, 0.70),
+        // --- Card 1: Give Money ---
+        let money_card = layout.money_card;
+        draw_card_box(money_card);
+        draw_text(
+            "Give Money",
+            money_card.x + 16.0,
+            money_card.y + 24.0,
+            18.0,
+            title_color,
         );
 
-        draw_text("Give Money", card.x + 16.0, card.y + 28.0, 18.0, title_color);
-
-        // Live Funds pill on top right of card.
         let funds_str = format!("Funds: ${}", current_credits);
         let funds_dims = measure_text(&funds_str, None, 15, 1.0);
         let badge_w = (funds_dims.width + 20.0).max(96.0);
-        let funds_badge = Rect::new(card.x + card.w - badge_w - 16.0, card.y + 11.0, badge_w, 24.0);
+        let funds_badge = Rect::new(
+            money_card.x + money_card.w - badge_w - 16.0,
+            money_card.y + 8.0,
+            badge_w,
+            23.0,
+        );
         draw_rectangle(
             funds_badge.x,
             funds_badge.y,
@@ -848,18 +1051,17 @@ impl SettingsMenu {
         draw_centered_text(&funds_str, funds_badge, 15.0, emerald);
 
         draw_text(
-            &format!(
+            format!(
                 "Grants +${} immediately. Works anytime via hotkey [{}].",
                 CHEAT_MONEY_GRANT,
                 key_label(settings.cheat_money_key)
             ),
-            card.x + 16.0,
-            card.y + 50.0,
-            14.0,
+            money_card.x + 16.0,
+            money_card.y + 42.0,
+            13.5,
             muted_color,
         );
 
-        // Give Money action button.
         let gm = layout.give_money_button;
         let gm_hovered = gm.contains(mouse);
         draw_rectangle(
@@ -888,16 +1090,15 @@ impl SettingsMenu {
         draw_centered_text(
             &format!("+ Give ${}", CHEAT_MONEY_GRANT),
             gm,
-            16.0,
+            15.5,
             emerald,
         );
 
-        // Keybind selector on right of action row.
         let rb = layout.rebind_money_key_button;
         let rb_hovered = rb.contains(mouse);
         draw_text(
             "Hotkey:",
-            rb.x - 58.0,
+            rb.x - 56.0,
             rb.y + rb.h * 0.5 + 5.0,
             14.0,
             muted_color,
@@ -944,7 +1145,492 @@ impl SettingsMenu {
                 title_color
             },
         );
+
+        // --- Card 2: Farm Storage Capacity (Levels 1-4) ---
+        let storage_card = layout.storage_card;
+        draw_card_box(storage_card);
+        draw_text(
+            "Farm Storage Capacity",
+            storage_card.x + 16.0,
+            storage_card.y + 23.0,
+            18.0,
+            title_color,
+        );
+
+        let tiers_summary = format!(
+            "{} / {} / {} / {}",
+            settings.storage_capacities[0],
+            settings.storage_capacities[1],
+            settings.storage_capacities[2],
+            settings.storage_capacities[3]
+        );
+        let tiers_dims = measure_text(&tiers_summary, None, 14, 1.0);
+        let tiers_w = (tiers_dims.width + 18.0).max(98.0);
+        let tiers_badge = Rect::new(
+            storage_card.x + storage_card.w - tiers_w - 16.0,
+            storage_card.y + 8.0,
+            tiers_w,
+            22.0,
+        );
+        draw_value_badge(tiers_badge, &tiers_summary, accent_color, 14.0);
+
+        draw_text(
+            "Configure max Circle storage for each Farm upgrade level (1-96).",
+            storage_card.x + 16.0,
+            storage_card.y + 41.0,
+            13.5,
+            muted_color,
+        );
+
+        for (idx, row) in layout.storage_levels.iter().enumerate() {
+            let cap = settings.storage_capacities[idx];
+            let is_modified = cap != DEFAULT_STORAGE_CAPACITIES[idx];
+            let cell_hovered = row.cell.contains(mouse);
+
+            draw_rectangle(
+                row.cell.x,
+                row.cell.y,
+                row.cell.w,
+                row.cell.h,
+                if cell_hovered {
+                    Color::new(0.075, 0.105, 0.155, 0.95)
+                } else {
+                    Color::new(0.055, 0.08, 0.12, 0.90)
+                },
+            );
+            draw_rectangle_lines(
+                row.cell.x,
+                row.cell.y,
+                row.cell.w,
+                row.cell.h,
+                1.0,
+                if is_modified {
+                    Color::new(0.30, 0.80, 0.56, 0.55)
+                } else {
+                    Color::new(0.19, 0.28, 0.40, 0.72)
+                },
+            );
+
+            draw_text(
+                format!("Level {}", idx + 1),
+                row.cell.x + 10.0,
+                row.cell.y + 21.0,
+                14.5,
+                title_color,
+            );
+
+            let can_dec = cap > MIN_STORAGE_CAPACITY;
+            let can_inc = cap < MAX_STORAGE_CAPACITY;
+            draw_text_button(
+                row.sub5_button,
+                "-5",
+                can_dec,
+                mouse,
+                accent_color,
+                muted_color,
+            );
+            draw_text_button(
+                row.sub1_button,
+                "-",
+                can_dec,
+                mouse,
+                accent_color,
+                muted_color,
+            );
+
+            draw_rectangle(
+                row.value_box.x,
+                row.value_box.y,
+                row.value_box.w,
+                row.value_box.h,
+                Color::new(0.035, 0.052, 0.082, 0.96),
+            );
+            draw_rectangle_lines(
+                row.value_box.x,
+                row.value_box.y,
+                row.value_box.w,
+                row.value_box.h,
+                1.0,
+                if is_modified {
+                    Color::new(0.30, 0.90, 0.56, 0.65)
+                } else {
+                    Color::new(0.24, 0.34, 0.46, 0.80)
+                },
+            );
+            draw_centered_text(
+                &cap.to_string(),
+                row.value_box,
+                14.5,
+                if is_modified { emerald } else { title_color },
+            );
+
+            draw_text_button(
+                row.add1_button,
+                "+",
+                can_inc,
+                mouse,
+                accent_color,
+                muted_color,
+            );
+            draw_text_button(
+                row.add5_button,
+                "+5",
+                can_inc,
+                mouse,
+                accent_color,
+                muted_color,
+            );
+        }
+
+        // --- Card 3: Bay Loading & Unloading Speed ---
+        let speed_card = layout.speed_card;
+        draw_card_box(speed_card);
+        draw_text(
+            "Bay Loading & Unloading Speed",
+            speed_card.x + 16.0,
+            speed_card.y + 23.0,
+            18.0,
+            title_color,
+        );
+        draw_text(
+            "Base transfer rate per bay (0.10 - 5.00/s; tick mark = default).",
+            speed_card.x + 16.0,
+            speed_card.y + 41.0,
+            13.5,
+            muted_color,
+        );
+
+        // Row 1: Farm Loading Speed
+        draw_text(
+            "Farm Loading Speed",
+            speed_card.x + 16.0,
+            speed_card.y + 65.0,
+            15.0,
+            title_color,
+        );
+        draw_text(
+            format!("(Def: {:.2}/s)", DEFAULT_BASE_LOADING_SPEED),
+            speed_card.x + 166.0,
+            speed_card.y + 65.0,
+            13.0,
+            Color::new(0.56, 0.64, 0.74, 1.0),
+        );
+        let load_badge = Rect::new(
+            speed_card.x + speed_card.w - 16.0 - 78.0,
+            speed_card.y + 50.0,
+            78.0,
+            21.0,
+        );
+        draw_value_badge(
+            load_badge,
+            &format!("{:.2}/s", settings.base_loading_speed),
+            emerald,
+            14.5,
+        );
+
+        draw_step_button(
+            layout.loading_minus_button,
+            false,
+            settings.base_loading_speed > MIN_TRANSFER_SPEED + 0.005,
+            mouse,
+            emerald,
+            muted_color,
+        );
+        draw_step_button(
+            layout.loading_plus_button,
+            true,
+            settings.base_loading_speed < MAX_TRANSFER_SPEED - 0.005,
+            mouse,
+            emerald,
+            muted_color,
+        );
+        draw_slider_widget(
+            layout.loading_slider_track,
+            layout.loading_slider_hit,
+            range_to_slider_t(
+                settings.base_loading_speed,
+                MIN_TRANSFER_SPEED,
+                MAX_TRANSFER_SPEED,
+            ),
+            range_to_slider_t(
+                DEFAULT_BASE_LOADING_SPEED,
+                MIN_TRANSFER_SPEED,
+                MAX_TRANSFER_SPEED,
+            ),
+            self.active_slider == Some(ActiveSlider::LoadingSpeed),
+            mouse,
+            emerald,
+        );
+
+        // Row 2: Market Unloading Speed
+        draw_text(
+            "Market Unloading Speed",
+            speed_card.x + 16.0,
+            speed_card.y + 125.0,
+            15.0,
+            title_color,
+        );
+        draw_text(
+            format!("(Def: {:.2}/s)", DEFAULT_BASE_UNLOADING_SPEED),
+            speed_card.x + 190.0,
+            speed_card.y + 125.0,
+            13.0,
+            Color::new(0.56, 0.64, 0.74, 1.0),
+        );
+        let unload_badge = Rect::new(
+            speed_card.x + speed_card.w - 16.0 - 78.0,
+            speed_card.y + 110.0,
+            78.0,
+            21.0,
+        );
+        draw_value_badge(
+            unload_badge,
+            &format!("{:.2}/s", settings.base_unloading_speed),
+            amber,
+            14.5,
+        );
+
+        draw_step_button(
+            layout.unloading_minus_button,
+            false,
+            settings.base_unloading_speed > MIN_TRANSFER_SPEED + 0.005,
+            mouse,
+            amber,
+            muted_color,
+        );
+        draw_step_button(
+            layout.unloading_plus_button,
+            true,
+            settings.base_unloading_speed < MAX_TRANSFER_SPEED - 0.005,
+            mouse,
+            amber,
+            muted_color,
+        );
+        draw_slider_widget(
+            layout.unloading_slider_track,
+            layout.unloading_slider_hit,
+            range_to_slider_t(
+                settings.base_unloading_speed,
+                MIN_TRANSFER_SPEED,
+                MAX_TRANSFER_SPEED,
+            ),
+            range_to_slider_t(
+                DEFAULT_BASE_UNLOADING_SPEED,
+                MIN_TRANSFER_SPEED,
+                MAX_TRANSFER_SPEED,
+            ),
+            self.active_slider == Some(ActiveSlider::UnloadingSpeed),
+            mouse,
+            amber,
+        );
     }
+}
+
+fn apply_stepper(settings: &mut GameSettings, stepper: HeldStepper) {
+    match stepper {
+        HeldStepper::ScrollSensitivity(dir) => {
+            settings.adjust_scroll_sensitivity(dir as f32 * SENSITIVITY_STEP);
+        }
+        HeldStepper::Storage { level_idx, delta } => {
+            settings.adjust_storage_capacity(level_idx, delta);
+        }
+        HeldStepper::LoadingSpeed(dir) => {
+            settings.adjust_base_loading_speed(dir as f32 * TRANSFER_SPEED_STEP);
+        }
+        HeldStepper::UnloadingSpeed(dir) => {
+            settings.adjust_base_unloading_speed(dir as f32 * TRANSFER_SPEED_STEP);
+        }
+    }
+}
+
+fn stepper_rect(layout: &PopupLayout, stepper: HeldStepper) -> Rect {
+    match stepper {
+        HeldStepper::ScrollSensitivity(dir) => {
+            if dir < 0 {
+                layout.minus_button
+            } else {
+                layout.plus_button
+            }
+        }
+        HeldStepper::Storage { level_idx, delta } => {
+            let row = layout.storage_levels[level_idx];
+            match delta {
+                d if d <= -5 => row.sub5_button,
+                d if d < 0 => row.sub1_button,
+                d if d >= 5 => row.add5_button,
+                _ => row.add1_button,
+            }
+        }
+        HeldStepper::LoadingSpeed(dir) => {
+            if dir < 0 {
+                layout.loading_minus_button
+            } else {
+                layout.loading_plus_button
+            }
+        }
+        HeldStepper::UnloadingSpeed(dir) => {
+            if dir < 0 {
+                layout.unloading_minus_button
+            } else {
+                layout.unloading_plus_button
+            }
+        }
+    }
+}
+
+fn draw_card_box(card: Rect) {
+    draw_rectangle(
+        card.x,
+        card.y,
+        card.w,
+        card.h,
+        Color::new(0.08, 0.115, 0.168, 0.85),
+    );
+    draw_rectangle_lines(
+        card.x,
+        card.y,
+        card.w,
+        card.h,
+        1.0,
+        Color::new(0.20, 0.30, 0.42, 0.70),
+    );
+}
+
+fn draw_value_badge(rect: Rect, text: &str, accent: Color, font_size: f32) {
+    draw_rectangle(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        Color::new(accent.r * 0.22, accent.g * 0.24, accent.b * 0.30, 0.55),
+    );
+    draw_rectangle_lines(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        1.0,
+        Color::new(accent.r, accent.g, accent.b, 0.65),
+    );
+    draw_centered_text(text, rect, font_size, accent);
+}
+
+fn draw_slider_widget(
+    tr: Rect,
+    hit: Rect,
+    t: f32,
+    default_t: f32,
+    is_dragging: bool,
+    mouse: Vec2,
+    accent_color: Color,
+) {
+    let knob_x = tr.x + t * tr.w;
+    let knob_y = tr.y + tr.h * 0.5;
+    let slider_hovered = is_dragging || hit.contains(mouse);
+
+    draw_rectangle(
+        tr.x,
+        tr.y,
+        tr.w,
+        tr.h,
+        Color::new(0.14, 0.19, 0.27, 1.0),
+    );
+    draw_rectangle(
+        tr.x,
+        tr.y,
+        (knob_x - tr.x).max(0.0),
+        tr.h,
+        accent_color,
+    );
+    draw_rectangle_lines(
+        tr.x,
+        tr.y,
+        tr.w,
+        tr.h,
+        1.0,
+        Color::new(0.26, 0.38, 0.52, 0.85),
+    );
+
+    let default_x = tr.x + default_t * tr.w;
+    draw_line(
+        default_x,
+        tr.y - 4.0,
+        default_x,
+        tr.y + tr.h + 4.0,
+        1.5,
+        Color::new(0.84, 0.90, 0.98, 0.72),
+    );
+
+    let knob_r = if slider_hovered { 9.0 } else { 7.5 };
+    draw_circle(
+        knob_x,
+        knob_y,
+        knob_r + 1.5,
+        Color::new(0.05, 0.08, 0.12, 0.95),
+    );
+    draw_circle(
+        knob_x,
+        knob_y,
+        knob_r,
+        if is_dragging {
+            Color::new(0.88, 0.97, 1.0, 1.0)
+        } else if slider_hovered {
+            Color::new(0.95, 0.98, 1.0, 1.0)
+        } else {
+            Color::new(0.86, 0.93, 0.99, 1.0)
+        },
+    );
+    draw_circle_lines(knob_x, knob_y, knob_r, 1.5, accent_color);
+}
+
+fn draw_text_button(
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    mouse: Vec2,
+    accent_color: Color,
+    muted_color: Color,
+) {
+    let hovered = enabled && rect.contains(mouse);
+    draw_rectangle(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        if !enabled {
+            Color::new(0.07, 0.095, 0.14, 0.55)
+        } else if hovered {
+            Color::new(0.14, 0.22, 0.32, 0.95)
+        } else {
+            Color::new(0.10, 0.145, 0.21, 0.90)
+        },
+    );
+    draw_rectangle_lines(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        1.0,
+        if !enabled {
+            Color::new(0.18, 0.24, 0.33, 0.45)
+        } else if hovered {
+            accent_color
+        } else {
+            Color::new(0.24, 0.34, 0.46, 0.80)
+        },
+    );
+    draw_centered_text(
+        label,
+        rect,
+        13.0,
+        if !enabled {
+            Color::new(0.42, 0.48, 0.58, 0.55)
+        } else if hovered {
+            Color::new(0.96, 0.99, 1.0, 1.0)
+        } else {
+            muted_color
+        },
+    );
 }
 
 /// Human-readable short key label for HUD & keybind UI badges.
@@ -1066,17 +1752,20 @@ fn detect_bindable_key_pressed() -> Option<KeyCode> {
 fn draw_step_button(
     rect: Rect,
     is_plus: bool,
+    enabled: bool,
     mouse: Vec2,
     accent_color: Color,
     muted_color: Color,
 ) {
-    let hovered = rect.contains(mouse);
+    let hovered = enabled && rect.contains(mouse);
     draw_rectangle(
         rect.x,
         rect.y,
         rect.w,
         rect.h,
-        if hovered {
+        if !enabled {
+            Color::new(0.07, 0.095, 0.14, 0.55)
+        } else if hovered {
             Color::new(0.14, 0.22, 0.32, 0.95)
         } else {
             Color::new(0.10, 0.145, 0.21, 0.90)
@@ -1088,7 +1777,9 @@ fn draw_step_button(
         rect.w,
         rect.h,
         1.0,
-        if hovered {
+        if !enabled {
+            Color::new(0.18, 0.24, 0.33, 0.45)
+        } else if hovered {
             accent_color
         } else {
             Color::new(0.24, 0.34, 0.46, 0.80)
@@ -1097,8 +1788,10 @@ fn draw_step_button(
 
     let cx = rect.x + rect.w * 0.5;
     let cy = rect.y + rect.h * 0.5;
-    let half = 5.0;
-    let col = if hovered {
+    let half = 4.5;
+    let col = if !enabled {
+        Color::new(0.42, 0.48, 0.58, 0.55)
+    } else if hovered {
         Color::new(0.95, 0.98, 1.0, 1.0)
     } else {
         muted_color
@@ -1126,17 +1819,17 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
         btn_h,
     );
 
-    let popup_w = 540.0f32.min((sw - 32.0).max(280.0));
-    let popup_h = 304.0f32.min((sh - 32.0).max(250.0));
+    let popup_w = 560.0f32.min((sw - 32.0).max(280.0));
+    let popup_h = 576.0f32.min((sh - 24.0).max(300.0));
     let popup_x = (sw - popup_w) * 0.5;
     let popup_y = (sh - popup_h) * 0.5;
     let popup = Rect::new(popup_x, popup_y, popup_w, popup_h);
 
-    let header_h = 46.0;
-    let close_button = Rect::new(popup_x + popup_w - 38.0, popup_y + 9.0, 28.0, 28.0);
-    let tab_bar = Rect::new(popup_x + 1.0, popup_y + header_h, popup_w - 2.0, 38.0);
+    let header_h = 44.0;
+    let close_button = Rect::new(popup_x + popup_w - 38.0, popup_y + 8.0, 28.0, 28.0);
+    let tab_bar = Rect::new(popup_x + 1.0, popup_y + header_h, popup_w - 2.0, 36.0);
 
-    let footer_h = 54.0;
+    let footer_h = 50.0;
     let footer = Rect::new(
         popup_x + 1.0,
         popup_y + popup_h - footer_h,
@@ -1145,13 +1838,13 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
     );
     let content = Rect::new(
         popup_x + 20.0,
-        tab_bar.y + tab_bar.h + 16.0,
+        tab_bar.y + tab_bar.h + 12.0,
         popup_w - 40.0,
-        footer.y - (tab_bar.y + tab_bar.h) - 28.0,
+        footer.y - (tab_bar.y + tab_bar.h) - 24.0,
     );
 
-    let reset_button = Rect::new(footer.x + 19.0, footer.y + 11.0, 118.0, 32.0);
-    let done_button = Rect::new(footer.x + footer.w - 121.0, footer.y + 11.0, 102.0, 32.0);
+    let reset_button = Rect::new(footer.x + 19.0, footer.y + 9.0, 118.0, 32.0);
+    let done_button = Rect::new(footer.x + footer.w - 121.0, footer.y + 9.0, 102.0, 32.0);
 
     // Controls tab slider row geometry inside content card
     let row_y = content.y + 68.0;
@@ -1169,16 +1862,122 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
     );
     let slider_hit = Rect::new(track_x - 8.0, row_y - 4.0, track_w + 16.0, btn_size + 8.0);
 
-    // Cheats tab action row geometry inside content card
-    let cheat_row_y = content.y + 72.0;
-    let cheat_btn_h = 34.0;
-    let give_money_button = Rect::new(content.x + 16.0, cheat_row_y, 168.0, cheat_btn_h);
+    // Cheats tab Card 1: Give Money
+    let money_card = Rect::new(content.x, content.y, content.w, 100.0);
+    let cheat_row_y = money_card.y + 57.0;
+    let cheat_btn_h = 32.0;
+    let give_money_button = Rect::new(money_card.x + 16.0, cheat_row_y, 168.0, cheat_btn_h);
     let rebind_w = 104.0;
     let rebind_money_key_button = Rect::new(
-        content.x + content.w - 16.0 - rebind_w,
+        money_card.x + money_card.w - 16.0 - rebind_w,
         cheat_row_y,
         rebind_w,
         cheat_btn_h,
+    );
+
+    // Cheats tab Card 2: Farm Storage Capacity (Levels 1-4 in 2x2 grid)
+    let storage_card = Rect::new(content.x, money_card.y + money_card.h + 8.0, content.w, 130.0);
+    let grid_y = storage_card.y + 50.0;
+    let cell_gap_x = 10.0;
+    let cell_gap_y = 6.0;
+    let cell_w = (storage_card.w - 32.0 - cell_gap_x) * 0.5;
+    let cell_h = 32.0;
+
+    let mut storage_levels = [StorageLevelLayout {
+        cell: Rect::default(),
+        sub5_button: Rect::default(),
+        sub1_button: Rect::default(),
+        value_box: Rect::default(),
+        add1_button: Rect::default(),
+        add5_button: Rect::default(),
+    }; 4];
+
+    for (idx, slot) in storage_levels.iter_mut().enumerate() {
+        let col = (idx % 2) as f32;
+        let row = (idx / 2) as f32;
+        let cell = Rect::new(
+            storage_card.x + 16.0 + col * (cell_w + cell_gap_x),
+            grid_y + row * (cell_h + cell_gap_y),
+            cell_w,
+            cell_h,
+        );
+        let btn_h = 22.0;
+        let btn_y = cell.y + (cell.h - btn_h) * 0.5;
+        let w5 = 26.0;
+        let w1 = 22.0;
+        let wv = 38.0;
+        let gap = 4.0;
+        let add5_x = cell.x + cell.w - 8.0 - w5;
+        let add1_x = add5_x - gap - w1;
+        let val_x = add1_x - gap - wv;
+        let sub1_x = val_x - gap - w1;
+        let sub5_x = sub1_x - gap - w5;
+        *slot = StorageLevelLayout {
+            cell,
+            sub5_button: Rect::new(sub5_x, btn_y, w5, btn_h),
+            sub1_button: Rect::new(sub1_x, btn_y, w1, btn_h),
+            value_box: Rect::new(val_x, btn_y, wv, btn_h),
+            add1_button: Rect::new(add1_x, btn_y, w1, btn_h),
+            add5_button: Rect::new(add5_x, btn_y, w5, btn_h),
+        };
+    }
+
+    // Cheats tab Card 3: Bay Loading & Unloading Speed
+    let speed_card = Rect::new(
+        content.x,
+        storage_card.y + storage_card.h + 8.0,
+        content.w,
+        (content.y + content.h - (storage_card.y + storage_card.h + 8.0)).max(152.0),
+    );
+    let speed_btn_size = 24.0;
+    let load_row_y = speed_card.y + 75.0;
+    let loading_minus_button = Rect::new(speed_card.x + 16.0, load_row_y, speed_btn_size, speed_btn_size);
+    let loading_plus_button = Rect::new(
+        speed_card.x + speed_card.w - 16.0 - speed_btn_size,
+        load_row_y,
+        speed_btn_size,
+        speed_btn_size,
+    );
+    let speed_track_x = loading_minus_button.x + loading_minus_button.w + 12.0;
+    let speed_track_w = (loading_plus_button.x - 12.0 - speed_track_x).max(40.0);
+    let speed_track_h = 6.0;
+    let loading_slider_track = Rect::new(
+        speed_track_x,
+        load_row_y + (speed_btn_size - speed_track_h) * 0.5,
+        speed_track_w,
+        speed_track_h,
+    );
+    let loading_slider_hit = Rect::new(
+        speed_track_x - 8.0,
+        load_row_y - 4.0,
+        speed_track_w + 16.0,
+        speed_btn_size + 8.0,
+    );
+
+    let unload_row_y = speed_card.y + 135.0;
+    let unloading_minus_button = Rect::new(
+        speed_card.x + 16.0,
+        unload_row_y,
+        speed_btn_size,
+        speed_btn_size,
+    );
+    let unloading_plus_button = Rect::new(
+        speed_card.x + speed_card.w - 16.0 - speed_btn_size,
+        unload_row_y,
+        speed_btn_size,
+        speed_btn_size,
+    );
+    let unloading_slider_track = Rect::new(
+        speed_track_x,
+        unload_row_y + (speed_btn_size - speed_track_h) * 0.5,
+        speed_track_w,
+        speed_track_h,
+    );
+    let unloading_slider_hit = Rect::new(
+        speed_track_x - 8.0,
+        unload_row_y - 4.0,
+        speed_track_w + 16.0,
+        speed_btn_size + 8.0,
     );
 
     PopupLayout {
@@ -1194,16 +1993,28 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
         plus_button,
         slider_track,
         slider_hit,
+        money_card,
         give_money_button,
         rebind_money_key_button,
+        storage_card,
+        storage_levels,
+        speed_card,
+        loading_minus_button,
+        loading_plus_button,
+        loading_slider_track,
+        loading_slider_hit,
+        unloading_minus_button,
+        unloading_plus_button,
+        unloading_slider_track,
+        unloading_slider_hit,
     }
 }
 
 fn tab_rects(tab_bar: Rect) -> Vec<(SettingsTab, Rect)> {
     let mut result = Vec::with_capacity(SettingsTab::ALL.len());
     let mut x = tab_bar.x + 19.0;
-    let y = tab_bar.y + 6.0;
-    let h = tab_bar.h - 6.0;
+    let y = tab_bar.y + 5.0;
+    let h = tab_bar.h - 5.0;
     for &tab in SettingsTab::ALL {
         let label = tab.label();
         let text_w = label.len() as f32 * 9.0;
@@ -1215,17 +2026,27 @@ fn tab_rects(tab_bar: Rect) -> Vec<(SettingsTab, Rect)> {
 }
 
 #[inline]
+pub fn range_to_slider_t(value: f32, min_val: f32, max_val: f32) -> f32 {
+    let span = (max_val - min_val).max(1e-4);
+    ((value - min_val) / span).clamp(0.0, 1.0)
+}
+
+#[inline]
+pub fn slider_x_to_range(mouse_x: f32, track: Rect, min_val: f32, max_val: f32) -> f32 {
+    let t = ((mouse_x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
+    let raw = min_val + t * (max_val - min_val);
+    let snapped = (raw * 20.0).round() / 20.0;
+    snapped.clamp(min_val, max_val)
+}
+
+#[inline]
 pub fn value_to_slider_t(value: f32) -> f32 {
-    let span = MAX_SCROLL_SENSITIVITY - MIN_SCROLL_SENSITIVITY;
-    ((value - MIN_SCROLL_SENSITIVITY) / span).clamp(0.0, 1.0)
+    range_to_slider_t(value, MIN_SCROLL_SENSITIVITY, MAX_SCROLL_SENSITIVITY)
 }
 
 #[inline]
 pub fn slider_x_to_value(mouse_x: f32, track: Rect) -> f32 {
-    let t = ((mouse_x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
-    let raw = MIN_SCROLL_SENSITIVITY + t * (MAX_SCROLL_SENSITIVITY - MIN_SCROLL_SENSITIVITY);
-    let snapped = (raw * 20.0).round() / 20.0;
-    snapped.clamp(MIN_SCROLL_SENSITIVITY, MAX_SCROLL_SENSITIVITY)
+    slider_x_to_range(mouse_x, track, MIN_SCROLL_SENSITIVITY, MAX_SCROLL_SENSITIVITY)
 }
 
 #[cfg(test)]
@@ -1255,18 +2076,36 @@ mod tests {
     }
 
     #[test]
-    fn game_settings_defaults_cheat_money_key_to_m_and_resets() {
+    fn game_settings_defaults_cheats_and_clamps_storage_and_speeds() {
         let mut settings = GameSettings::default();
         assert_eq!(settings.cheat_money_key, KeyCode::M);
         assert_eq!(key_label(settings.cheat_money_key), "M");
+        assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
+        assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
+        assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
         assert!(settings.is_cheats_default());
 
         settings.set_cheat_money_key(KeyCode::G);
         assert_eq!(settings.cheat_money_key, KeyCode::G);
         assert!(!settings.is_cheats_default());
 
+        settings.adjust_storage_capacity(0, -10);
+        assert_eq!(settings.storage_capacities[0], MIN_STORAGE_CAPACITY);
+        settings.adjust_storage_capacity(3, 500);
+        assert_eq!(settings.storage_capacities[3], MAX_STORAGE_CAPACITY);
+        settings.set_storage_capacity(1, 20);
+        assert_eq!(settings.storage_capacities[1], 20);
+
+        settings.set_base_loading_speed(0.01);
+        assert!((settings.base_loading_speed - MIN_TRANSFER_SPEED).abs() < 1e-6);
+        settings.set_base_unloading_speed(20.0);
+        assert!((settings.base_unloading_speed - MAX_TRANSFER_SPEED).abs() < 1e-6);
+
         settings.reset_cheats();
         assert_eq!(settings.cheat_money_key, KeyCode::M);
+        assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
+        assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
+        assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
         assert!(settings.is_cheats_default());
     }
 
@@ -1313,6 +2152,23 @@ mod tests {
         let default_x = track.x + value_to_slider_t(DEFAULT_SCROLL_SENSITIVITY) * track.w;
         assert!((slider_x_to_value(default_x, track) - DEFAULT_SCROLL_SENSITIVITY).abs() < 1e-5);
 
+        let load_default_x = layout.loading_slider_track.x
+            + range_to_slider_t(
+                DEFAULT_BASE_LOADING_SPEED,
+                MIN_TRANSFER_SPEED,
+                MAX_TRANSFER_SPEED,
+            ) * layout.loading_slider_track.w;
+        assert!(
+            (slider_x_to_range(
+                load_default_x,
+                layout.loading_slider_track,
+                MIN_TRANSFER_SPEED,
+                MAX_TRANSFER_SPEED,
+            ) - DEFAULT_BASE_LOADING_SPEED)
+                .abs()
+                < 1e-5
+        );
+
         let tabs = tab_rects(layout.tab_bar);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[0].0, SettingsTab::Controls);
@@ -1320,7 +2176,7 @@ mod tests {
         assert!(layout.popup.contains(tabs[0].1.point()));
         assert!(layout.popup.contains(tabs[1].1.point()));
 
-        // Verify Give Money button and Hotkey rebind button sit cleanly inside content with no overlap.
+        // Verify Give Money, 4 Storage Level cells, and Speed sliders fit cleanly inside content.
         assert!(layout.content.contains(layout.give_money_button.point()));
         assert!(layout
             .content
@@ -1328,6 +2184,24 @@ mod tests {
         assert!(
             layout.give_money_button.x + layout.give_money_button.w
                 < layout.rebind_money_key_button.x - 60.0
+        );
+
+        for row in &layout.storage_levels {
+            assert!(layout.storage_card.contains(row.cell.point()));
+            assert!(row.cell.contains(row.sub5_button.point()));
+            assert!(row.cell.contains(row.add5_button.point()));
+            assert!(row.sub5_button.x + row.sub5_button.w < row.sub1_button.x);
+            assert!(row.sub1_button.x + row.sub1_button.w < row.value_box.x);
+            assert!(row.value_box.x + row.value_box.w < row.add1_button.x);
+            assert!(row.add1_button.x + row.add1_button.w < row.add5_button.x);
+        }
+
+        assert!(layout.speed_card.contains(layout.loading_minus_button.point()));
+        assert!(layout.speed_card.contains(layout.loading_plus_button.point()));
+        assert!(layout.speed_card.contains(layout.unloading_minus_button.point()));
+        assert!(layout.speed_card.contains(layout.unloading_plus_button.point()));
+        assert!(
+            layout.speed_card.y + layout.speed_card.h <= layout.content.y + layout.content.h + 0.5
         );
     }
 }

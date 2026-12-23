@@ -1154,15 +1154,40 @@ impl InstancedWorldRenderer {
                         0.0,
                     ));
 
-                    // Live Circle inventory pips (adapts cleanly up to 48 when storage is upgraded)
-                    let cols: u32 = if facility.max_inventory > 24 { 6 } else { 4 };
-                    let (dx, dy, diam, start_x, start_y) = if cols == 6 {
-                        (4.6, 4.7, 3.2, 4.5, -7.8)
+                    // Live Circle inventory pips (adapts cleanly across configured capacities 1..=96)
+                    let slot_count = facility.max_inventory.max(facility.inventory).max(1);
+                    let (cols, dx, dy, diam, start_x, start_y) = if slot_count <= 24 {
+                        let cols = 4u32;
+                        let dx = 6.4f32;
+                        let dy = 6.2f32;
+                        let diam = 4.2f32;
+                        let used_cols = slot_count.min(cols);
+                        let rows = slot_count.div_ceil(cols);
+                        let start_x = 16.0 - 0.5 * (used_cols - 1) as f32 * dx;
+                        let start_y = 9.0 - 0.5 * (rows - 1) as f32 * dy;
+                        (cols, dx, dy, diam, start_x, start_y)
+                    } else if slot_count <= 48 {
+                        let cols = 6u32;
+                        let dx = 4.6f32;
+                        let dy = 4.7f32;
+                        let diam = 3.2f32;
+                        let rows = slot_count.div_ceil(cols);
+                        let start_x = 16.0 - 0.5 * (cols - 1) as f32 * dx;
+                        let start_y = 9.0 - 0.5 * (rows - 1) as f32 * dy;
+                        (cols, dx, dy, diam, start_x, start_y)
                     } else {
-                        (6.4, 6.2, 4.2, 6.4, -7.2)
+                        let cols = ((slot_count as f32 * (26.0 / 36.0)).sqrt().ceil() as u32)
+                            .clamp(7, 10);
+                        let rows = slot_count.div_ceil(cols);
+                        let dx = 25.0 / (cols - 1).max(1) as f32;
+                        let dy = (35.0 / (rows - 1).max(1) as f32).min(dx * 1.15);
+                        let diam = (dx.min(dy) * 0.72).clamp(1.6, 3.0);
+                        let start_x = 16.0 - 0.5 * (cols - 1) as f32 * dx;
+                        let start_y = 9.0 - 0.5 * (rows - 1) as f32 * dy;
+                        (cols, dx, dy, diam, start_x, start_y)
                     };
                     let grid_origin = center + Vec2::new(start_x, start_y);
-                    for i in 0..facility.inventory.min(48) {
+                    for i in 0..facility.inventory.min(96) {
                         let col = (i % cols) as f32;
                         let row = (i / cols) as f32;
                         let pip_pos = grid_origin + Vec2::new(col * dx, row * dy);

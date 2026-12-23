@@ -1359,7 +1359,12 @@ async fn main() {
         );
 
         if seed_outcome.regenerate {
-            let (new_graph, new_logistics, new_sim) = generate_world(&seed_ui.active_seed);
+            let (new_graph, mut new_logistics, new_sim) = generate_world(&seed_ui.active_seed);
+            new_logistics.apply_cheats_tuning(
+                settings.storage_capacities,
+                settings.base_loading_speed,
+                settings.base_unloading_speed,
+            );
             graph = new_graph;
             logistics = new_logistics;
             paused_farm_rate = None;
@@ -1371,6 +1376,7 @@ async fn main() {
         }
 
         // Coordinate Settings modal (top priority, pauses sim) vs Source/Destination Node Menu vs Seed UI.
+        let prev_settings = settings;
         let mut node_outcome = NodeMenuOutcome::default();
         let settings_outcome = if settings_menu.is_open {
             settings_menu.update(&mut settings)
@@ -1391,6 +1397,17 @@ async fn main() {
         } else {
             settings_menu.update(&mut settings)
         };
+
+        if settings.storage_capacities != prev_settings.storage_capacities
+            || (settings.base_loading_speed - prev_settings.base_loading_speed).abs() > 1e-5
+            || (settings.base_unloading_speed - prev_settings.base_unloading_speed).abs() > 1e-5
+        {
+            logistics.apply_cheats_tuning(
+                settings.storage_capacities,
+                settings.base_loading_speed,
+                settings.base_unloading_speed,
+            );
+        }
 
         // Ignore cheat keyboard hotkeys while the user is typing into the Seed text box.
         let allow_cheat_grant = settings_menu.is_open || !seed_outcome.block_camera_keys;

@@ -29,6 +29,26 @@ pub const STARTING_CREDITS: u64 = 150;
 /// Base payout earned for each Circle accepted at the Market.
 pub const BASE_CIRCLE_PAYOUT: u64 = 10;
 
+/// Default Farm storage capacities across upgrade levels 1 through 4.
+pub const DEFAULT_STORAGE_CAPACITIES: [u32; 4] = [4, 8, 12, 16];
+/// Minimum configurable Farm storage capacity for any upgrade level.
+pub const MIN_STORAGE_CAPACITY: u32 = 1;
+/// Maximum configurable Farm storage capacity for any upgrade level.
+pub const MAX_STORAGE_CAPACITY: u32 = 96;
+
+/// Default base Farm bay loading speed (circles/sec, half of original 2.20/s).
+pub const DEFAULT_BASE_LOADING_SPEED: f32 = 1.10;
+/// Default base Market bay unloading speed (circles/sec, half of original 2.50/s).
+pub const DEFAULT_BASE_UNLOADING_SPEED: f32 = 1.25;
+/// Incremental loading speed added per Farm Loading Speed upgrade (half of original 1.00/s).
+pub const LOADING_SPEED_UPGRADE_STEP: f32 = 0.50;
+/// Incremental unloading speed added per Market Unloading Speed upgrade (half of original 1.20/s).
+pub const UNLOADING_SPEED_UPGRADE_STEP: f32 = 0.60;
+/// Minimum configurable base loading/unloading speed (circles/sec).
+pub const MIN_TRANSFER_SPEED: f32 = 0.10;
+/// Maximum configurable base loading/unloading speed (circles/sec).
+pub const MAX_TRANSFER_SPEED: f32 = 5.00;
+
 /// Cargo shape/commodity types carried by delivery fleets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommodityKind {
@@ -382,6 +402,12 @@ pub struct LogisticsWorld {
     pub credits: u64,
     /// Credits awarded per Circle accepted at the Market.
     pub payout_per_circle: u64,
+    /// Configured Farm storage capacities for upgrade levels 1 through 4.
+    pub storage_capacities: [u32; 4],
+    /// Configured base Farm loading rate per bay (circles/s) before node upgrades.
+    pub base_loading_speed: f32,
+    /// Configured base Market unloading rate per bay (circles/s) before node upgrades.
+    pub base_unloading_speed: f32,
     /// Destination throughput tracker calculated every 10 simulated seconds.
     pub delivery_rate: DeliveryRateTracker,
     cached_graph_revision: u64,
@@ -392,6 +418,30 @@ impl LogisticsWorld {
     /// a procedural organic [`RoadGraph`], placing pads clear of roads and intersections
     /// (with no local storage at the Market).
     pub fn new_farm_and_market(graph: &RoadGraph) -> Self {
+        Self::new_farm_and_market_with_tuning(
+            graph,
+            DEFAULT_STORAGE_CAPACITIES,
+            DEFAULT_BASE_LOADING_SPEED,
+            DEFAULT_BASE_UNLOADING_SPEED,
+        )
+    }
+
+    /// Creates the Farm and Market initialized with explicit storage tier capacities
+    /// and base loading/unloading speeds.
+    pub fn new_farm_and_market_with_tuning(
+        graph: &RoadGraph,
+        storage_capacities: [u32; 4],
+        base_loading_speed: f32,
+        base_unloading_speed: f32,
+    ) -> Self {
+        let storage_capacities =
+            storage_capacities.map(|c| c.clamp(MIN_STORAGE_CAPACITY, MAX_STORAGE_CAPACITY));
+        let base_loading_speed = base_loading_speed.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+        let base_unloading_speed =
+            base_unloading_speed.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+        let initial_cap = storage_capacities[0];
+        let initial_inv = initial_cap.min(4);
+
         let (farm_host, farm_center, market_host, market_center, block_size) =
             if !graph.is_procedural {
                 let spacing = graph.block_spacing;
@@ -431,12 +481,12 @@ impl LogisticsWorld {
             host_node: farm_host,
             block_center: farm_center,
             block_size,
-            inventory: 8,
-            max_inventory: 24,
+            inventory: initial_inv,
+            max_inventory: initial_cap,
             production_rate: 1.15,
             production_accum: 0.0,
-            transfer_rate: 2.2,
-            total_produced: 8,
+            transfer_rate: base_loading_speed,
+            total_produced: initial_inv as u64,
             total_delivered: 0,
             activity_pulse: 0.0,
             bays: (0..INITIAL_FACILITY_BAYS)
@@ -460,7 +510,7 @@ impl LogisticsWorld {
             max_inventory: 0,
             production_rate: 0.0,
             production_accum: 0.0,
-            transfer_rate: 2.5,
+            transfer_rate: base_unloading_speed,
             total_produced: 0,
             total_delivered: 0,
             activity_pulse: 0.0,
@@ -491,8 +541,46 @@ impl LogisticsWorld {
             dest_id,
             credits: STARTING_CREDITS,
             payout_per_circle: BASE_CIRCLE_PAYOUT,
+            storage_capacities,
+            base_loading_speed,
+            base_unloading_speed,
             delivery_rate: DeliveryRateTracker::default(),
             cached_graph_revision: graph.geometry_revision,
+        }
+    }
+
+    /// Applies updated Cheats settings live to active facilities while preserving
+    /// purchased upgrade levels.
+    pub fn apply_cheats_tuning(
+        &mut self,
+        storage_capacities: [u32; 4],
+        base_loading_speed: f32,
+        base_unloading_speed: f32,
+    ) {
+        let storage_capacities =
+            storage_capacities.map(|c| c.clamp(MIN_STORAGE_CAPACITY, MAX_STORAGE_CAPACITY));
+        let base_loading_speed = base_loading_speed.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+        let base_unloading_speed =
+            base_unloading_speed.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+
+        self.storage_capacities = storage_capacities;
+        self.base_loading_speed = base_loading_speed;
+        self.base_unloading_speed = base_unloading_speed;
+
+        for fac in &mut self.facilities {
+            match fac.kind {
+                FacilityKind::Source => {
+                    let lvl = (fac.upgrades.storage_level as usize).min(3);
+                    fac.max_inventory = storage_capacities[lvl];
+                    fac.inventory = fac.inventory.min(fac.max_inventory);
+                    fac.transfer_rate = base_loading_speed
+                        + fac.upgrades.transfer_level as f32 * LOADING_SPEED_UPGRADE_STEP;
+                }
+                FacilityKind::Destination => {
+                    fac.transfer_rate = base_unloading_speed
+                        + fac.upgrades.transfer_level as f32 * UNLOADING_SPEED_UPGRADE_STEP;
+                }
+            }
         }
     }
 
@@ -581,6 +669,8 @@ impl LogisticsWorld {
                 let store_lvl = fac.upgrades.storage_level;
                 let load_lvl = fac.upgrades.transfer_level;
                 let bay_lvl = fac.upgrades.bay_upgrades;
+                let next_cap_idx = (store_lvl as usize + 1).min(3);
+                let next_cap = self.storage_capacities[next_cap_idx];
 
                 vec![
                     UpgradeOffer {
@@ -603,7 +693,7 @@ impl LogisticsWorld {
                         detail: if store_lvl + 1 >= 4 {
                             format!("{} max (Maxed)", fac.max_inventory)
                         } else {
-                            format!("{} -> {} circles", fac.max_inventory, fac.max_inventory + 8)
+                            format!("{} -> {} circles", fac.max_inventory, next_cap)
                         },
                         cost: scaled_cost(35, store_lvl, 1.60),
                     },
@@ -613,9 +703,9 @@ impl LogisticsWorld {
                         level: load_lvl + 1,
                         max_level: None,
                         detail: format!(
-                            "{:.1}/s -> {:.1}/s",
+                            "{:.2}/s -> {:.2}/s",
                             fac.transfer_rate,
-                            fac.transfer_rate + 1.0
+                            fac.transfer_rate + LOADING_SPEED_UPGRADE_STEP
                         ),
                         cost: scaled_cost(45, load_lvl, 1.55),
                     },
@@ -645,9 +735,9 @@ impl LogisticsWorld {
                         level: unload_lvl + 1,
                         max_level: None,
                         detail: format!(
-                            "{:.1}/s -> {:.1}/s",
+                            "{:.2}/s -> {:.2}/s",
                             fac.transfer_rate,
-                            fac.transfer_rate + 1.2
+                            fac.transfer_rate + UNLOADING_SPEED_UPGRADE_STEP
                         ),
                         cost: scaled_cost(45, unload_lvl, 1.55),
                     },
@@ -710,15 +800,21 @@ impl LogisticsWorld {
                 fac.upgrades.production_level += 1;
             }
             NodeUpgradeKind::StorageCapacity if fac.kind == FacilityKind::Source => {
-                fac.max_inventory = (fac.max_inventory + 8).min(48);
-                fac.upgrades.storage_level += 1;
+                let next_lvl = fac.upgrades.storage_level + 1;
+                if (next_lvl as usize) < self.storage_capacities.len() {
+                    fac.upgrades.storage_level = next_lvl;
+                    fac.max_inventory = self.storage_capacities[next_lvl as usize];
+                    fac.inventory = fac.inventory.min(fac.max_inventory);
+                } else {
+                    return false;
+                }
             }
             NodeUpgradeKind::LoadingSpeed if fac.kind == FacilityKind::Source => {
-                fac.transfer_rate += 1.0;
+                fac.transfer_rate += LOADING_SPEED_UPGRADE_STEP;
                 fac.upgrades.transfer_level += 1;
             }
             NodeUpgradeKind::UnloadingSpeed if fac.kind == FacilityKind::Destination => {
-                fac.transfer_rate += 1.2;
+                fac.transfer_rate += UNLOADING_SPEED_UPGRADE_STEP;
                 fac.upgrades.transfer_level += 1;
             }
             NodeUpgradeKind::AddBay => {
@@ -1046,5 +1142,46 @@ mod tests {
                 "Farm and Market pads overlap on seed {seed_name}"
             );
         }
+    }
+
+    #[test]
+    fn default_storage_starts_at_four_and_upgrades_across_configurable_levels() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_farm_and_market(&graph);
+        world.credits = 5000;
+        let src = world.source_id;
+        let dst = world.dest_id;
+
+        // Default Level 1 capacity is 4 and base speeds are half of original (1.10/s & 1.25/s).
+        assert_eq!(world.source().max_inventory, 4);
+        assert_eq!(world.source().inventory, 4);
+        assert!((world.source().transfer_rate - 1.10).abs() < 1e-5);
+        assert!((world.destination().transfer_rate - 1.25).abs() < 1e-5);
+
+        // Upgrade through Levels 2, 3, and 4 -> [8, 12, 16].
+        assert!(world.buy_upgrade(src, NodeUpgradeKind::StorageCapacity, &mut graph));
+        assert_eq!(world.source().max_inventory, 8);
+        assert!(world.buy_upgrade(src, NodeUpgradeKind::StorageCapacity, &mut graph));
+        assert_eq!(world.source().max_inventory, 12);
+        assert!(world.buy_upgrade(src, NodeUpgradeKind::StorageCapacity, &mut graph));
+        assert_eq!(world.source().max_inventory, 16);
+        assert!(!world.buy_upgrade(src, NodeUpgradeKind::StorageCapacity, &mut graph));
+
+        // Buy 1 loading & 1 unloading speed upgrade, then apply live Cheats overrides.
+        assert!(world.buy_upgrade(src, NodeUpgradeKind::LoadingSpeed, &mut graph));
+        assert!(world.buy_upgrade(dst, NodeUpgradeKind::UnloadingSpeed, &mut graph));
+        assert!((world.source().transfer_rate - 1.60).abs() < 1e-5);
+        assert!((world.destination().transfer_rate - 1.85).abs() < 1e-5);
+
+        // Reconfigure Level 4 storage down to 3 and base speeds to 2.00 / 2.50 live.
+        world.facilities[src].inventory = 10;
+        world.apply_cheats_tuning([4, 8, 12, 3], 2.00, 2.50);
+        assert_eq!(world.source().max_inventory, 3);
+        assert_eq!(world.source().inventory, 3);
+        assert!((world.source().transfer_rate - (2.00 + LOADING_SPEED_UPGRADE_STEP)).abs() < 1e-5);
+        assert!(
+            (world.destination().transfer_rate - (2.50 + UNLOADING_SPEED_UPGRADE_STEP)).abs()
+                < 1e-5
+        );
     }
 }
