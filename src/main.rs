@@ -12,6 +12,7 @@ mod intersection_menu;
 mod logistics;
 mod menu;
 mod node_menu;
+mod path_editor;
 mod renderer;
 mod road_graph;
 mod save;
@@ -32,6 +33,7 @@ use menu::{
     DEFAULT_SEED,
 };
 use node_menu::{NodeMenu, NodeMenuOutcome};
+use path_editor::{PathEditor, PathEditorOutcome};
 use renderer::InstancedWorldRenderer;
 use road_graph::{hash_seed, NodeId, RoadGraph, TrafficRuleKind};
 use save::{
@@ -1325,6 +1327,7 @@ async fn main() {
     let mut settings_menu = SettingsMenu::new();
     let mut node_menu = NodeMenu::new();
     let mut intersection_menu = IntersectionMenu::new();
+    let mut path_editor = PathEditor::default();
     let mut accumulator = 0.0f32;
     let mut preview_accum = 0.0f32;
     let mut autosave_timer = 0.0f32;
@@ -1375,6 +1378,7 @@ async fn main() {
                             front_page.set_save_summary(Some(summary));
                             node_menu.dismiss();
                             intersection_menu.dismiss();
+                            path_editor.cancel();
                             escape_menu.dismiss();
                             settings_menu.dismiss();
                             accumulator = 0.0;
@@ -1419,6 +1423,7 @@ async fn main() {
                         &preview_graph,
                         &preview_logistics,
                         &preview_sim,
+                        None,
                         None,
                         None,
                         None,
@@ -1477,6 +1482,7 @@ async fn main() {
                         paused_farm_rates.clear();
                         node_menu.dismiss();
                         intersection_menu.dismiss();
+                        path_editor = PathEditor::default();
                         escape_menu.dismiss();
                         settings_menu.dismiss();
                         accumulator = 0.0;
@@ -1532,6 +1538,7 @@ async fn main() {
                             None,
                             None,
                             None,
+                            None,
                             Some(layout.map_viewport),
                         );
                     }
@@ -1563,7 +1570,10 @@ async fn main() {
                     || intersection_rect.contains(mouse_screen)
                     || bottom_bar_rect.contains(mouse_screen)
                     || settings_btn_rect.contains(mouse_screen)
-                    || expand_btn_rect.contains(mouse_screen);
+                    || expand_btn_rect.contains(mouse_screen)
+                    || path_editor
+                        .panel_rect()
+                        .is_some_and(|r| r.contains(mouse_screen));
 
                 let any_mouse_pressed = is_mouse_button_pressed(MouseButton::Left)
                     || is_mouse_button_pressed(MouseButton::Right)
@@ -1581,9 +1591,10 @@ async fn main() {
                 }
 
                 // Coordinate Settings modal, Escape Menu (1: Main Menu, 2: Settings), Node Menu,
-                // and the left-side Intersection tool palette.
+                // Path Editor, and the left-side Intersection tool palette.
                 let prev_settings = settings;
                 let mut node_outcome = NodeMenuOutcome::default();
+                let mut path_editor_outcome = PathEditorOutcome::default();
                 let mut escape_outcome = EscapeMenuOutcome::default();
                 let mut settings_outcome = SettingsFrameOutcome::default();
                 let mut intersection_outcome =
@@ -1611,7 +1622,15 @@ async fn main() {
                 } else if node_menu.is_open() {
                     intersection_menu.clear_transient_state();
                     node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
-                    if node_outcome.consumed_escape || node_outcome.is_open {
+                    if let Some(edit_req) = node_outcome.edit_request {
+                        intersection_menu.clear_tool();
+                        camera_rig.cancel_drag();
+                        path_editor.begin(&graph, &logistics, edit_req);
+                    }
+                    if node_outcome.consumed_escape
+                        || node_outcome.is_open
+                        || node_outcome.edit_request.is_some()
+                    {
                         settings_outcome = SettingsFrameOutcome {
                             cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
                             ..Default::default()
@@ -1629,7 +1648,33 @@ async fn main() {
                             );
                         }
                     }
+                } else if path_editor.is_active() {
+                    intersection_menu.clear_transient_state();
+                    path_editor_outcome =
+                        path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
+                    if path_editor_outcome.consumed_escape
+                        || path_editor_outcome.consumes_pointer_over_ui
+                        || path_editor_outcome.completed
+                        || path_editor_outcome.cancelled
+                    {
+                        settings_outcome = SettingsFrameOutcome {
+                            cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
+                            ..Default::default()
+                        };
+                    } else {
+                        escape_outcome = escape_menu.update();
+                        if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
+                            settings_outcome = settings_menu.update_with_options(
+                                &mut settings,
+                                true,
+                                true,
+                                true,
+                                false,
+                            );
+                        }
+                    }
                 } else {
+                    let _ = path_editor.update_ui(&graph, &mut logistics, &mut sim, frame_dt);
                     intersection_outcome = intersection_menu.update(false);
                     if !intersection_outcome.consumed_escape {
                         escape_outcome = escape_menu.update();
@@ -1697,6 +1742,7 @@ async fn main() {
                     autosave_timer = 0.0;
                     node_menu.dismiss();
                     intersection_menu.dismiss();
+                    path_editor = PathEditor::default();
                     escape_menu.dismiss();
                     settings_menu.dismiss();
                     camera_rig.cancel_drag();
@@ -1718,6 +1764,7 @@ async fn main() {
                 if settings_outcome.just_opened || escape_outcome.just_opened {
                     node_menu.dismiss();
                     intersection_menu.clear_transient_state();
+                    path_editor.cancel();
                     camera_rig.cancel_drag();
                     hud_mouse_captured = false;
                 }
@@ -1731,6 +1778,7 @@ async fn main() {
                     && !settings_menu.is_open
                     && !escape_menu.is_open
                     && !node_menu.is_open()
+                    && !path_editor.is_active()
                     && is_mouse_button_pressed(MouseButton::Left)
                     && expand_btn_rect.contains(mouse_screen)
                     && logistics.can_expand()
@@ -1754,8 +1802,9 @@ async fn main() {
                     }
                 }
 
-                let effective_block_camera_mouse =
-                    block_camera_mouse || intersection_outcome.consumes_mouse;
+                let effective_block_camera_mouse = block_camera_mouse
+                    || intersection_outcome.consumes_mouse
+                    || path_editor_outcome.consumes_pointer_over_ui;
 
                 let mut hovered_node = None;
                 let mut hovered_facility = None;
@@ -1805,7 +1854,7 @@ async fn main() {
                         }
                     }
 
-                    // Camera pan/zoom, Source/Destination node menu click, & intersection tool placement
+                    // Camera pan/zoom, Path Editor road clicks, Source/Destination node menu click, & intersection tool placement
                     let cam_outcome = camera_rig.update(
                         frame_dt,
                         &graph,
@@ -1814,40 +1863,70 @@ async fn main() {
                         false,
                         effective_block_camera_mouse,
                     );
-                    if cam_outcome.right_clicked && intersection_menu.selected_tool.is_some() {
-                        intersection_menu.clear_tool();
-                    }
 
                     let camera = camera_rig.to_camera2d();
                     let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
-                    if !effective_block_camera_mouse {
-                        match pick_world_target(&graph, &logistics, mouse_world) {
-                            Some(WorldTarget::Intersection(node_id)) => {
-                                hovered_node = Some(node_id);
-                            }
-                            Some(WorldTarget::Facility(fid)) => {
-                                hovered_facility = Some(fid);
-                            }
-                            None => {}
-                        }
-                    }
 
-                    if let Some(click_pos) = cam_outcome.left_click_world {
-                        match pick_world_target(&graph, &logistics, click_pos) {
-                            Some(WorldTarget::Intersection(node_id)) => {
-                                if let Some(tool) = intersection_menu.selected_tool {
-                                    apply_intersection_rule_and_clear_claims(
-                                        &mut graph, &mut sim, node_id, tool,
-                                    );
+                    if path_editor.is_active() {
+                        if cam_outcome.right_clicked {
+                            path_editor.handle_right_click(&graph);
+                        }
+                        if !effective_block_camera_mouse {
+                            path_editor.update_hover(
+                                mouse_world,
+                                &graph,
+                                camera_rig.pixels_per_meter,
+                            );
+                        } else {
+                            path_editor.clear_hover();
+                        }
+                        if let Some(click_pos) = cam_outcome.left_click_world {
+                            if !path_editor_outcome.consumes_pointer_over_ui {
+                                path_editor.handle_world_click(
+                                    click_pos,
+                                    &mut graph,
+                                    &mut logistics,
+                                    &mut sim,
+                                    camera_rig.pixels_per_meter,
+                                );
+                            }
+                        }
+                    } else {
+                        if cam_outcome.right_clicked && intersection_menu.selected_tool.is_some() {
+                            intersection_menu.clear_tool();
+                        }
+
+                        if !effective_block_camera_mouse {
+                            match pick_world_target(&graph, &logistics, mouse_world) {
+                                Some(WorldTarget::Intersection(node_id)) => {
+                                    hovered_node = Some(node_id);
                                 }
+                                Some(WorldTarget::Facility(fid)) => {
+                                    hovered_facility = Some(fid);
+                                }
+                                None => {}
                             }
-                            Some(WorldTarget::Facility(fid)) => {
-                                camera_rig.cancel_drag();
-                                node_menu.open(fid);
+                        }
+
+                        if let Some(click_pos) = cam_outcome.left_click_world {
+                            match pick_world_target(&graph, &logistics, click_pos) {
+                                Some(WorldTarget::Intersection(node_id)) => {
+                                    if let Some(tool) = intersection_menu.selected_tool {
+                                        apply_intersection_rule_and_clear_claims(
+                                            &mut graph, &mut sim, node_id, tool,
+                                        );
+                                    }
+                                }
+                                Some(WorldTarget::Facility(fid)) => {
+                                    camera_rig.cancel_drag();
+                                    node_menu.open(fid);
+                                }
+                                None => {}
                             }
-                            None => {}
                         }
                     }
+                } else {
+                    path_editor.clear_hover();
                 }
                 prev_has_hover_hint = hovered_facility.is_some() || hovered_node.is_some();
 
@@ -1904,10 +1983,12 @@ async fn main() {
                         hovered_node,
                         highlighted_facility,
                         intersection_menu.selected_tool,
+                        path_editor.render_view(),
                     );
                 }
 
-                // Screen-space facility badges, HUD telemetry, left intersection menu, node popup, Escape menu, & settings modal.
+                // Screen-space facility badges, HUD telemetry, left intersection menu, path editor,
+                // node popup, Escape menu, & settings modal.
                 set_default_camera();
                 draw_world_labels(&camera, &logistics);
                 draw_hud(
@@ -1923,15 +2004,17 @@ async fn main() {
                     intersection_menu.selected_tool,
                     any_modal_open,
                 );
-                intersection_menu.draw(any_modal_open);
+                intersection_menu.draw(any_modal_open || path_editor.is_active());
                 intersection_menu.draw_cursor_badge(
                     hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
                     !any_modal_open
+                        && !path_editor.is_active()
                         && !effective_block_camera_mouse
                         && !ui_consumes_world
                         && hovered_facility.is_none(),
                 );
-                node_menu.draw(&logistics, &sim);
+                node_menu.draw(&graph, &logistics, &sim);
+                path_editor.draw_ui(&graph, &logistics);
                 if settings_menu.is_open {
                     escape_menu.draw();
                     settings_menu.draw_with_options(&settings, logistics.credits, true, true);

@@ -8,7 +8,7 @@
 use macroquad::math::Vec2;
 
 use crate::logistics::{
-    BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsWorld, RouteId,
+    BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsWorld, RouteDirection, RouteId,
     BAY_STALL_EXIT_CLEARANCE, BAY_TIMEOUT_SECONDS,
 };
 pub use crate::road_graph::DeterministicRng;
@@ -602,8 +602,15 @@ impl TrafficSimulation {
                     let target_speed = self.truck_speed;
                     let initial_speed =
                         (target_speed * self.rng.range_f32(0.45, 0.8)).min(target_speed);
-                    let next_route =
-                        self.choose_truck_route(graph, logistics, road_id, lane_index, target_fid);
+                    let next_route = if graph.edges[road_id].end_node
+                        == logistics.facilities[target_fid].host_node
+                    {
+                        None
+                    } else {
+                        self.choose_truck_route(
+                            graph, logistics, road_id, lane_index, source_id, dest_id, target_fid,
+                        )
+                    };
 
                     self.vehicles.push(Vehicle {
                         id: next_id,
@@ -1230,9 +1237,10 @@ impl TrafficSimulation {
             let edge_len = graph.edges[road_id].length();
             if self.vehicles[idx].distance_along_road >= edge_len {
                 let overflow = self.vehicles[idx].distance_along_road - edge_len;
-                let target_facility = self.vehicles[idx]
+                let truck_route_info = self.vehicles[idx]
                     .as_truck()
-                    .and_then(TruckState::driving_target_facility);
+                    .and_then(|t| t.driving_target_facility().map(|fid| (t.source_id, t.dest_id, fid)));
+                let target_facility = truck_route_info.map(|(_, _, fid)| fid);
                 let end_node_id = graph.edges[road_id].end_node;
                 let arriving_fid = target_facility
                     .filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
@@ -1257,10 +1265,10 @@ impl TrafficSimulation {
                     continue;
                 }
 
-                let chosen = self.vehicles[idx].next_route.or_else(|| match target_facility {
-                    Some(fid) => {
-                        self.choose_truck_route(graph, logistics, road_id, lane_index, fid)
-                    }
+                let chosen = self.vehicles[idx].next_route.or_else(|| match truck_route_info {
+                    Some((src_id, dst_id, fid)) => self.choose_truck_route(
+                        graph, logistics, road_id, lane_index, src_id, dst_id, fid,
+                    ),
                     None => self.choose_ambient_route(graph, road_id, lane_index),
                 });
 
@@ -1287,9 +1295,9 @@ impl TrafficSimulation {
                     self.vehicles[idx].next_route = if arriving_next {
                         None
                     } else {
-                        match target_facility {
-                            Some(fid) => self.choose_truck_route(
-                                graph, logistics, next_road, next_lane, fid,
+                        match truck_route_info {
+                            Some((src_id, dst_id, fid)) => self.choose_truck_route(
+                                graph, logistics, next_road, next_lane, src_id, dst_id, fid,
                             ),
                             None => self.choose_ambient_route(graph, next_road, next_lane),
                         }
@@ -1540,8 +1548,15 @@ impl TrafficSimulation {
                     } else {
                         truck.source_id
                     };
-                    let out_route =
-                        self.choose_truck_route_from_node(graph, logistics, host_node, target_fid);
+                    let out_route = self.choose_truck_route_from_node(
+                        graph,
+                        logistics,
+                        host_node,
+                        truck.source_id,
+                        truck.dest_id,
+                        target_fid,
+                        None,
+                    );
 
                     truck.phase = if next_phase_to_dest {
                         TruckPhase::HeadingToDestination
@@ -1910,8 +1925,17 @@ impl TrafficSimulation {
             {
                 let host_node = logistics.facilities[facility_id].host_node;
                 if out_route.is_none() {
-                    out_route =
-                        self.choose_truck_route_from_node(graph, logistics, host_node, target_fid);
+                    if let Some(truck) = self.vehicles[idx].as_truck().copied() {
+                        out_route = self.choose_truck_route_from_node(
+                            graph,
+                            logistics,
+                            host_node,
+                            truck.source_id,
+                            truck.dest_id,
+                            target_fid,
+                            None,
+                        );
+                    }
                     if let Some(FacilityDrive::Exiting {
                         out_route: ref mut stored,
                         ..
@@ -2028,18 +2052,19 @@ impl TrafficSimulation {
 
             let road_id = self.vehicles[idx].road_id;
             let lane_index = self.vehicles[idx].lane_index;
-            let target_facility = self.vehicles[idx]
+            let truck_route_info = self.vehicles[idx]
                 .as_truck()
-                .and_then(TruckState::driving_target_facility);
+                .and_then(|t| t.driving_target_facility().map(|fid| (t.source_id, t.dest_id, fid)));
+            let target_facility = truck_route_info.map(|(_, _, fid)| fid);
             let end_node_id = graph.edges[road_id].end_node;
             let arriving_at_target_facility =
                 target_facility.filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
 
             if arriving_at_target_facility.is_none() && self.vehicles[idx].next_route.is_none() {
-                self.vehicles[idx].next_route = match target_facility {
-                    Some(fid) => {
-                        self.choose_truck_route(graph, logistics, road_id, lane_index, fid)
-                    }
+                self.vehicles[idx].next_route = match truck_route_info {
+                    Some((src_id, dst_id, fid)) => self.choose_truck_route(
+                        graph, logistics, road_id, lane_index, src_id, dst_id, fid,
+                    ),
                     None => self.choose_ambient_route(graph, road_id, lane_index),
                 };
             }
@@ -2625,8 +2650,18 @@ impl TrafficSimulation {
                         logistics.facilities[target_fid].host_node == next_end;
                     self.vehicles[idx].next_route = if arrives_immediately {
                         None
+                    } else if let Some(truck) = self.vehicles[idx].as_truck().copied() {
+                        self.choose_truck_route(
+                            graph,
+                            logistics,
+                            out_road,
+                            out_lane,
+                            truck.source_id,
+                            truck.dest_id,
+                            target_fid,
+                        )
                     } else {
-                        self.choose_truck_route(graph, logistics, out_road, out_lane, target_fid)
+                        None
                     };
 
                     let b_idx = self.bucket_index(out_road, out_lane);
@@ -3801,7 +3836,7 @@ impl TrafficSimulation {
             let next_route = if arrives_next {
                 None
             } else {
-                self.choose_truck_route(graph, logistics, road_id, lane_index, src)
+                self.choose_truck_route(graph, logistics, road_id, lane_index, src, dst, src)
             };
 
             self.vehicles.push(Vehicle {
@@ -3837,6 +3872,59 @@ impl TrafficSimulation {
         }
 
         false
+    }
+
+    /// Clears uncommitted upcoming intersection turns for trucks on `(source_id, dest_id)`
+    /// heading in `dir` so they immediately adopt a newly edited or reset path.
+    pub fn refresh_pending_truck_routes(
+        &mut self,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        source_id: FacilityId,
+        dest_id: FacilityId,
+        dir: RouteDirection,
+    ) {
+        let want_to_dest = dir == RouteDirection::ToDestination;
+        for v in &mut self.vehicles {
+            let VehicleRole::DeliveryTruck(truck) = v.role else {
+                continue;
+            };
+            if truck.source_id != source_id || truck.dest_id != dest_id {
+                continue;
+            }
+            let matches_dir = match truck.phase {
+                TruckPhase::HeadingToDestination => want_to_dest,
+                TruckPhase::HeadingToSource => !want_to_dest,
+                TruckPhase::WaitingToDispatch {
+                    next_phase_to_dest, ..
+                } => next_phase_to_dest == want_to_dest,
+                _ => false,
+            };
+            if !matches_dir {
+                continue;
+            }
+
+            if let Some(FacilityDrive::Exiting {
+                ref mut out_route,
+                intersection_cleared,
+                ..
+            }) = v.facility_drive
+            {
+                if !intersection_cleared && v.claimed_node.is_none() {
+                    *out_route = None;
+                }
+            } else if v.is_on_road() && !v.intersection_cleared && v.claimed_node.is_none() {
+                let end_r = graph.nodes[graph.edges[v.road_id].end_node].radius;
+                if v.distance_along_road <= (graph.edges[v.road_id].length() - end_r).max(0.0) {
+                    let target_fid = if want_to_dest { dest_id } else { source_id };
+                    if logistics.facilities[target_fid].host_node
+                        != graph.edges[v.road_id].end_node
+                    {
+                        v.next_route = None;
+                    }
+                }
+            }
+        }
     }
 
     /// Finds an unobstructed road spot near `host_node` (preferring incoming roads) for spawning a truck.
@@ -3892,40 +3980,55 @@ impl TrafficSimulation {
         true
     }
 
-    /// Picks a shortest-path outgoing `(road_id, lane_index)` leaving `curr_node` toward `target_fid`.
+    /// Picks the single deterministic outgoing `(road_id, lane_index)` leaving `curr_node`
+    /// along the route's configured path (or shortest distance fallback if off-path).
+    #[allow(clippy::too_many_arguments)]
     fn choose_truck_route_from_node(
         &mut self,
         graph: &RoadGraph,
         logistics: &LogisticsWorld,
         curr_node: NodeId,
+        source_id: FacilityId,
+        dest_id: FacilityId,
         target_fid: FacilityId,
+        prev_road: Option<RoadId>,
     ) -> Option<(RoadId, LaneIndex)> {
-        let target_host = logistics.facilities[target_fid].host_node;
+        let target_host = logistics.facilities.get(target_fid)?.host_node;
         if curr_node == target_host {
             return None;
         }
-
-        let dist_field = &logistics.facilities[target_fid].distances_to_host;
-        let curr_d = dist_field[curr_node];
         let end_node = &graph.nodes[curr_node];
         if end_node.outgoing_roads.is_empty() {
             return None;
         }
 
-        let mut best_roads = [0usize; 8];
-        let mut best_count = 0usize;
-        for &out_id in &end_node.outgoing_roads {
-            let next_node = graph.edges[out_id].end_node;
-            if dist_field[next_node] < curr_d && best_count < best_roads.len() {
-                best_roads[best_count] = out_id;
-                best_count += 1;
-            }
-        }
+        let path_road = logistics
+            .active_path_for_truck(source_id, dest_id, target_fid)
+            .and_then(|path| {
+                if let Some(pr) = prev_road {
+                    if let Some(pos) = path.iter().position(|&r| r == pr) {
+                        if let Some(&next_r) = path.get(pos + 1) {
+                            if graph.edges[next_r].start_node == curr_node {
+                                return Some(next_r);
+                            }
+                        }
+                    }
+                }
+                path.iter()
+                    .copied()
+                    .find(|&rid| graph.edges[rid].start_node == curr_node)
+            });
 
-        let next_road = if best_count > 0 {
-            best_roads[self.rng.next_usize(best_count)]
+        let next_road = if let Some(rid) = path_road {
+            rid
+        } else if let Some(shortest) = graph.shortest_path_by_distance(curr_node, target_host) {
+            if let Some(&first_road) = shortest.first() {
+                first_road
+            } else {
+                return None;
+            }
         } else {
-            end_node.outgoing_roads[self.rng.next_usize(end_node.outgoing_roads.len())]
+            end_node.outgoing_roads[0]
         };
 
         let lane_count = graph.edges[next_road].lanes.len().max(1);
@@ -3938,18 +4041,28 @@ impl TrafficSimulation {
         Some((next_road, next_lane))
     }
 
-    /// Picks a shortest-path outgoing `(road_id, lane_index)` toward `target_fid`.
+    /// Picks the single deterministic outgoing `(road_id, lane_index)` toward `target_fid`.
+    #[allow(clippy::too_many_arguments)]
     fn choose_truck_route(
         &mut self,
         graph: &RoadGraph,
         logistics: &LogisticsWorld,
         road_id: RoadId,
         current_lane: LaneIndex,
+        source_id: FacilityId,
+        dest_id: FacilityId,
         target_fid: FacilityId,
     ) -> Option<(RoadId, LaneIndex)> {
         let curr_node = graph.edges[road_id].end_node;
-        let (next_road, _) =
-            self.choose_truck_route_from_node(graph, logistics, curr_node, target_fid)?;
+        let (next_road, _) = self.choose_truck_route_from_node(
+            graph,
+            logistics,
+            curr_node,
+            source_id,
+            dest_id,
+            target_fid,
+            Some(road_id),
+        )?;
         let lane_count = graph.edges[next_road].lanes.len().max(1);
         let next_lane = if lane_count > 1 && self.rng.next_f32() < 0.35 {
             self.rng.next_usize(lane_count)
@@ -4408,8 +4521,8 @@ mod tests {
         sim_b.spawn_mixed_fleet(&graph_b, &mut logistics_b, 12, 88);
 
         let dt = 1.0 / 60.0;
-        // Simulate 40 seconds so trucks complete real Farm <-> Market deliveries across the 4x4 grid.
-        for _ in 0..2400 {
+        // Simulate 60 seconds so trucks complete real Farm <-> Market deliveries across the 4x4 grid.
+        for _ in 0..3600 {
             sim_a.update(&mut graph_a, &mut logistics_a, dt);
             sim_b.update(&mut graph_b, &mut logistics_b, dt);
         }
@@ -5752,6 +5865,162 @@ mod tests {
             first_claim_id,
             Some(1),
             "Vehicle 1 with longer stop_wait_time should claim StopSign before lower-ID vehicle 0"
+        );
+    }
+
+    #[test]
+    fn trucks_follow_exact_single_shortest_path_and_adopt_custom_edited_paths() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        for node in &mut graph.nodes {
+            node.rule = TrafficRule::Yield;
+        }
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        logistics.credits = 2000;
+        let src = logistics.source_id;
+        assert!(logistics.buy_upgrade(src, crate::logistics::NodeUpgradeKind::AddBay, &mut graph));
+        assert!(logistics.buy_upgrade(
+            logistics.dest_id,
+            crate::logistics::NodeUpgradeKind::AddBay,
+            &mut graph
+        ));
+
+        let mut sim = TrafficSimulation::new(777);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+        assert_eq!(sim.vehicles.len(), 2);
+
+        let expected_fwd = logistics.routes[0].to_dest_path.clone();
+        let expected_rev = logistics.routes[0].to_source_path.clone();
+        assert_eq!(
+            graph.reverse_path_edges(&expected_fwd).as_ref(),
+            Some(&expected_rev)
+        );
+
+        let mut recorded_fwd: [Vec<RoadId>; 2] = [Vec::new(), Vec::new()];
+        let mut recorded_rev: [Vec<RoadId>; 2] = [Vec::new(), Vec::new()];
+        let dt = 1.0 / 60.0;
+
+        for _ in 0..(140 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            for (ti, v) in sim.vehicles.iter().enumerate() {
+                if v.is_on_road() {
+                    let phase = v.as_truck().unwrap().phase;
+                    if phase == TruckPhase::HeadingToDestination {
+                        if recorded_fwd[ti].last() != Some(&v.road_id) {
+                            recorded_fwd[ti].push(v.road_id);
+                        }
+                    } else if phase == TruckPhase::HeadingToSource
+                        && recorded_rev[ti].last() != Some(&v.road_id)
+                    {
+                        recorded_rev[ti].push(v.road_id);
+                    }
+                }
+            }
+            if !recorded_rev[0].is_empty()
+                && !recorded_rev[1].is_empty()
+                && sim.vehicles.iter().all(|v| {
+                    let truck = v.as_truck().unwrap();
+                    truck.round_trips_completed >= 1
+                        && matches!(truck.phase, TruckPhase::LoadingAtSource { .. })
+                })
+            {
+                break;
+            }
+        }
+
+        assert_eq!(recorded_fwd[0], expected_fwd);
+        assert_eq!(recorded_fwd[1], expected_fwd);
+        assert_eq!(recorded_rev[0], expected_rev);
+        assert_eq!(recorded_rev[1], expected_rev);
+
+        // Configure a custom outbound path (down column 0, then across row 3) while keeping
+        // the return path on the original shortest corridor.
+        let find_road = |a: NodeId, b: NodeId| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+        let custom_fwd = vec![
+            find_road(0, 4),
+            find_road(4, 8),
+            find_road(8, 12),
+            find_road(12, 13),
+            find_road(13, 14),
+            find_road(14, 15),
+        ];
+        assert_ne!(custom_fwd, expected_fwd);
+        assert!(logistics.set_route_path(
+            &graph,
+            0,
+            RouteDirection::ToDestination,
+            custom_fwd.clone(),
+        ));
+        sim.refresh_pending_truck_routes(
+            &graph,
+            &logistics,
+            logistics.source_id,
+            logistics.dest_id,
+            RouteDirection::ToDestination,
+        );
+
+        // Wait until a fresh dispatch from Source completes a trip to Destination and back.
+        let mut saw_custom_fwd_trip = false;
+        let mut saw_orig_rev_trip = false;
+        let mut trip_fwd = Vec::new();
+        let mut trip_rev = Vec::new();
+        let mut tracking_fwd = matches!(
+            sim.vehicles[0].as_truck().unwrap().phase,
+            TruckPhase::LoadingAtSource { .. }
+        );
+        let mut tracking_rev = false;
+
+        for _ in 0..(200 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            let v = &sim.vehicles[0];
+            let truck = v.as_truck().unwrap();
+            if matches!(truck.phase, TruckPhase::LoadingAtSource { .. }) {
+                if tracking_rev && !trip_rev.is_empty() {
+                    if trip_rev == expected_rev {
+                        saw_orig_rev_trip = true;
+                    }
+                    trip_rev.clear();
+                    tracking_rev = false;
+                }
+                trip_fwd.clear();
+                tracking_fwd = true;
+            } else if matches!(truck.phase, TruckPhase::UnloadingAtDestination { .. }) {
+                if tracking_fwd && !trip_fwd.is_empty() {
+                    if trip_fwd == custom_fwd {
+                        saw_custom_fwd_trip = true;
+                    }
+                    trip_fwd.clear();
+                    tracking_fwd = false;
+                }
+                trip_rev.clear();
+                tracking_rev = true;
+            } else if v.is_on_road() {
+                if tracking_fwd && truck.phase == TruckPhase::HeadingToDestination {
+                    if trip_fwd.last() != Some(&v.road_id) {
+                        trip_fwd.push(v.road_id);
+                    }
+                } else if tracking_rev
+                    && truck.phase == TruckPhase::HeadingToSource
+                    && trip_rev.last() != Some(&v.road_id)
+                {
+                    trip_rev.push(v.road_id);
+                }
+            }
+            if saw_custom_fwd_trip && saw_orig_rev_trip {
+                break;
+            }
+        }
+
+        assert!(saw_custom_fwd_trip, "Truck did not follow custom outbound path");
+        assert!(
+            saw_orig_rev_trip,
+            "Truck did not preserve separate return path"
         );
     }
 }

@@ -1351,15 +1351,12 @@ impl NewGameUi {
             for route in &preview_logistics.routes {
                 let src = &preview_logistics.facilities[route.source_id];
                 let dst = &preview_logistics.facilities[route.dest_id];
-                let hops = dst
-                    .distances_to_host
-                    .get(src.host_node)
-                    .copied()
-                    .unwrap_or(0);
+                let road_count = route.to_dest_path.len();
+                let meters = preview_graph.path_distance(&route.to_dest_path).round() as u32;
                 rows.push((
                     format!(
-                        "{} (#{:02}) -> {} (#{:02})  ({} hops)",
-                        src.name, src.host_node, dst.name, dst.host_node, hops
+                        "{} (#{:02}) -> {} (#{:02})  ({} roads, {} m)",
+                        src.name, src.host_node, dst.name, dst.host_node, road_count, meters
                     ),
                     chain_col,
                 ));

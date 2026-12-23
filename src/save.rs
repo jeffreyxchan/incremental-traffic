@@ -15,7 +15,7 @@ use crate::logistics::{
     MAX_TRANSFER_SPEED, MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
 use crate::road_graph::{
-    hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, SignalAxis, TrafficLightState,
+    hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, RoadId, SignalAxis, TrafficLightState,
     TrafficRule,
 };
 use crate::settings::{key_from_label, key_label, GameSettings};
@@ -79,6 +79,14 @@ pub struct SavedFacilityState {
     pub bays: Vec<SavedBayState>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRoutePathState {
+    pub to_dest_path: Vec<RoadId>,
+    pub to_source_path: Vec<RoadId>,
+    pub to_dest_custom: bool,
+    pub to_source_custom: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SavedLogisticsState {
     pub credits: u64,
@@ -92,6 +100,7 @@ pub struct SavedLogisticsState {
     pub square_delivery_rate: DeliveryRateTracker,
     pub facilities: Vec<SavedFacilityState>,
     pub routes_trucks_purchased: Vec<u32>,
+    pub route_paths: Vec<SavedRoutePathState>,
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +181,16 @@ impl GameSave {
             .iter()
             .map(|r| r.trucks_purchased)
             .collect();
+        let route_paths = logistics
+            .routes
+            .iter()
+            .map(|r| SavedRoutePathState {
+                to_dest_path: r.to_dest_path.clone(),
+                to_source_path: r.to_source_path.clone(),
+                to_dest_custom: r.to_dest_custom,
+                to_source_custom: r.to_source_custom,
+            })
+            .collect();
 
         Self {
             version: SAVE_FORMAT_VERSION,
@@ -196,6 +215,7 @@ impl GameSave {
                 square_delivery_rate: logistics.square_delivery_rate,
                 facilities,
                 routes_trucks_purchased,
+                route_paths,
             },
             sim: SavedSimulationState {
                 tick_count: sim.tick_count,
@@ -394,6 +414,41 @@ impl GameSave {
             .zip(self.logistics.routes_trucks_purchased.iter())
         {
             route.trucks_purchased = purchased;
+        }
+        if !self.logistics.route_paths.is_empty() {
+            if self.logistics.route_paths.len() != logistics.routes.len() {
+                return None;
+            }
+            let facs = &logistics.facilities;
+            for (route, saved_path) in logistics
+                .routes
+                .iter_mut()
+                .zip(self.logistics.route_paths.iter())
+            {
+                let src_node = facs[route.source_id].host_node;
+                let dst_node = facs[route.dest_id].host_node;
+                if saved_path.to_dest_custom {
+                    if !graph.is_simple_path(src_node, dst_node, &saved_path.to_dest_path) {
+                        return None;
+                    }
+                    route.to_dest_path = saved_path.to_dest_path.clone();
+                    route.to_dest_custom = true;
+                } else if graph.is_simple_path(src_node, dst_node, &saved_path.to_dest_path) {
+                    route.to_dest_path = saved_path.to_dest_path.clone();
+                    route.to_dest_custom = false;
+                }
+
+                if saved_path.to_source_custom {
+                    if !graph.is_simple_path(dst_node, src_node, &saved_path.to_source_path) {
+                        return None;
+                    }
+                    route.to_source_path = saved_path.to_source_path.clone();
+                    route.to_source_custom = true;
+                } else if graph.is_simple_path(dst_node, src_node, &saved_path.to_source_path) {
+                    route.to_source_path = saved_path.to_source_path.clone();
+                    route.to_source_custom = false;
+                }
+            }
         }
         logistics.set_cached_graph_revision(graph.geometry_revision);
 
@@ -1067,6 +1122,28 @@ fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
     }
     w.end_array();
 
+    w.field_key("route_paths");
+    w.begin_array();
+    for rp in &log.route_paths {
+        w.begin_object();
+        w.field_key("to_dest_path");
+        w.begin_array();
+        for &rid in &rp.to_dest_path {
+            w.u64(rid as u64);
+        }
+        w.end_array();
+        w.field_key("to_source_path");
+        w.begin_array();
+        for &rid in &rp.to_source_path {
+            w.u64(rid as u64);
+        }
+        w.end_array();
+        w.field_bool("to_dest_custom", rp.to_dest_custom);
+        w.field_bool("to_source_custom", rp.to_source_custom);
+        w.end_object();
+    }
+    w.end_array();
+
     w.end_object();
 }
 
@@ -1152,6 +1229,33 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         routes_trucks_purchased.push(item.as_u32()?);
     }
 
+    let route_paths = if let Some(rp_val) = obj.get("route_paths") {
+        let rp_arr = rp_val.as_array()?;
+        let mut out = Vec::with_capacity(rp_arr.len());
+        for item in rp_arr {
+            let robj = item.as_object()?;
+            let mut to_dest_path = Vec::new();
+            for rv in robj.get("to_dest_path")?.as_array()? {
+                to_dest_path.push(rv.as_usize()?);
+            }
+            let mut to_source_path = Vec::new();
+            for rv in robj.get("to_source_path")?.as_array()? {
+                to_source_path.push(rv.as_usize()?);
+            }
+            let to_dest_custom = robj.get("to_dest_custom")?.as_bool()?;
+            let to_source_custom = robj.get("to_source_custom")?.as_bool()?;
+            out.push(SavedRoutePathState {
+                to_dest_path,
+                to_source_path,
+                to_dest_custom,
+                to_source_custom,
+            });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
     Some(SavedLogisticsState {
         credits,
         payout_per_circle,
@@ -1164,6 +1268,7 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         square_delivery_rate,
         facilities,
         routes_trucks_purchased,
+        route_paths,
     })
 }
 
@@ -2254,6 +2359,87 @@ mod tests {
 
         store.set(SETTINGS_SAVE_KEY, "{\"version\":2}");
         assert!(load_settings_from(&store).is_none());
+    }
+
+    #[test]
+    fn custom_route_paths_round_trip_and_invalid_path_rejected() {
+        let store = MemoryStorage::new();
+        let seed_text = "maple-route-save-7";
+        let graph = RoadGraph::new_organic(hash_seed(seed_text), 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        let mut sim = TrafficSimulation::new(321);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+
+        let route = &logistics.routes[0];
+        let src_node = logistics.facilities[route.source_id].host_node;
+        let dst_node = logistics.facilities[route.dest_id].host_node;
+        let orig_fwd = route.to_dest_path.clone();
+        let orig_rev = route.to_source_path.clone();
+
+        // Pick any valid alternative simple path for ToDestination if available.
+        let mut alt_fwd: Option<Vec<RoadId>> = None;
+        for &first_rid in &graph.nodes[src_node].outgoing_roads {
+            if Some(&first_rid) == orig_fwd.first() {
+                continue;
+            }
+            let next_node = graph.edges[first_rid].end_node;
+            if let Some(tail) = graph.shortest_path_by_distance(next_node, dst_node) {
+                let mut candidate = vec![first_rid];
+                for rid in tail {
+                    if !candidate.contains(&rid) {
+                        candidate.push(rid);
+                    }
+                }
+                if graph.is_simple_path(src_node, dst_node, &candidate) && candidate != orig_fwd {
+                    alt_fwd = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let alt_fwd = alt_fwd.expect("organic graph should offer alternative path from Source");
+        assert!(logistics.set_route_path(
+            &graph,
+            0,
+            crate::logistics::RouteDirection::ToDestination,
+            alt_fwd.clone(),
+        ));
+
+        let save = GameSave::capture(
+            seed_text,
+            5.0,
+            Vec2::ZERO,
+            1.2,
+            false,
+            1.0,
+            &[],
+            &graph,
+            &logistics,
+            &sim,
+        );
+        assert!(save_game_to(&store, &save));
+
+        let loaded = load_valid_save_from(&store, 1).expect("save with custom paths should parse");
+        let restored = loaded
+            .restore_world(1)
+            .expect("save with custom paths should restore");
+        assert_eq!(restored.logistics.routes[0].to_dest_path, alt_fwd);
+        assert!(restored.logistics.routes[0].to_dest_custom);
+        assert_eq!(restored.logistics.routes[0].to_source_path, orig_rev);
+        assert!(!restored.logistics.routes[0].to_source_custom);
+
+        // Corrupting a custom path with an out-of-bounds road ID rejects the save on restore.
+        let mut corrupt = loaded.clone();
+        corrupt.logistics.route_paths[0].to_dest_path = vec![graph.edges.len() + 5];
+        assert!(corrupt.restore_world(1).is_none());
+
+        // Legacy saves omitting route_paths still load cleanly with default shortest paths.
+        let mut legacy = loaded;
+        legacy.logistics.route_paths.clear();
+        let legacy_restored = legacy
+            .restore_world(1)
+            .expect("legacy save without route_paths should restore defaults");
+        assert_eq!(legacy_restored.logistics.routes[0].to_dest_path, orig_fwd);
+        assert!(!legacy_restored.logistics.routes[0].to_dest_custom);
     }
 }
 

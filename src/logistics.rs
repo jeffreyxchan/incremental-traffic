@@ -5,8 +5,8 @@
 use macroquad::math::Vec2;
 
 use crate::road_graph::{
-    point_segment_dist_sq, BlockedFacilityZone, CompositeSpline1D, NodeId, RoadGraph, Spline1D,
-    SplineSample,
+    point_segment_dist_sq, BlockedFacilityZone, CompositeSpline1D, NodeId, RoadGraph, RoadId,
+    Spline1D, SplineSample,
 };
 
 /// Deterministically selects which commodity chain leads Level 1 from `seed`.
@@ -285,6 +285,15 @@ pub struct FacilityUpgrades {
     pub payout_level: u32,
 }
 
+/// Directional leg of a Source <-> Destination logistics route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteDirection {
+    /// Outbound haul from `route.source_id` to `route.dest_id`.
+    ToDestination,
+    /// Return haul from `route.dest_id` back to `route.source_id`.
+    ToSource,
+}
+
 /// A logistics route linking a Source facility to a Destination facility.
 #[derive(Clone, Debug)]
 pub struct LogisticsRoute {
@@ -295,12 +304,44 @@ pub struct LogisticsRoute {
     pub commodity: CommodityKind,
     pub base_truck_cost: u64,
     pub trucks_purchased: u32,
+    /// Single ordered directed road path from `source_id` to `dest_id`.
+    pub to_dest_path: Vec<RoadId>,
+    /// Single ordered directed road path from `dest_id` back to `source_id`.
+    pub to_source_path: Vec<RoadId>,
+    /// True if `to_dest_path` was manually configured by the player.
+    pub to_dest_custom: bool,
+    /// True if `to_source_path` was manually configured by the player.
+    pub to_source_custom: bool,
 }
 
 impl LogisticsRoute {
     /// Cost to add the next delivery truck to this route (scales smoothly per purchase).
     pub fn next_truck_cost(&self) -> u64 {
         scaled_cost(self.base_truck_cost, self.trucks_purchased, 1.35)
+    }
+
+    #[inline]
+    pub fn path_for(&self, dir: RouteDirection) -> &[RoadId] {
+        match dir {
+            RouteDirection::ToDestination => &self.to_dest_path,
+            RouteDirection::ToSource => &self.to_source_path,
+        }
+    }
+
+    #[inline]
+    pub fn is_custom(&self, dir: RouteDirection) -> bool {
+        match dir {
+            RouteDirection::ToDestination => self.to_dest_custom,
+            RouteDirection::ToSource => self.to_source_custom,
+        }
+    }
+
+    #[inline]
+    pub fn endpoint_facilities(&self, dir: RouteDirection) -> (FacilityId, FacilityId) {
+        match dir {
+            RouteDirection::ToDestination => (self.source_id, self.dest_id),
+            RouteDirection::ToSource => (self.dest_id, self.source_id),
+        }
     }
 }
 
@@ -907,8 +948,9 @@ impl LogisticsWorld {
             CommodityKind::Square => 65,
         };
         let mut routes = Vec::with_capacity(src_hosts.len());
-        for (idx, _) in src_hosts.iter().enumerate() {
+        for (idx, &(src_host, _)) in src_hosts.iter().enumerate() {
             let route_name = format!("{} -> {}", facilities[idx].name, dest_name);
+            let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
             routes.push(LogisticsRoute {
                 id: idx,
                 name: route_name,
@@ -917,6 +959,10 @@ impl LogisticsWorld {
                 commodity: starting_commodity,
                 base_truck_cost,
                 trucks_purchased: 0,
+                to_dest_path: fwd,
+                to_source_path: rev,
+                to_dest_custom: false,
+                to_source_custom: false,
             });
         }
 
@@ -1149,6 +1195,7 @@ impl LogisticsWorld {
             CommodityKind::Circle => 50,
             CommodityKind::Square => 65,
         };
+        let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
         self.routes.push(LogisticsRoute {
             id: route_id,
             name: format!("{src_name} -> {dst_name}"),
@@ -1157,6 +1204,10 @@ impl LogisticsWorld {
             commodity: new_commodity,
             base_truck_cost,
             trucks_purchased: 0,
+            to_dest_path: fwd,
+            to_source_path: rev,
+            to_dest_custom: false,
+            to_source_custom: false,
         });
 
         if new_commodity == CommodityKind::Square {
@@ -1166,6 +1217,21 @@ impl LogisticsWorld {
 
         for fac in &mut self.facilities {
             fac.distances_to_host = graph.distances_to(fac.host_node);
+        }
+        for route in &mut self.routes {
+            let s_host = self.facilities[route.source_id].host_node;
+            let d_host = self.facilities[route.dest_id].host_node;
+            let (fwd, rev) = compute_canonical_route_paths(graph, s_host, d_host);
+            if !route.to_dest_custom || !graph.is_simple_path(s_host, d_host, &route.to_dest_path) {
+                route.to_dest_path = fwd;
+                route.to_dest_custom = false;
+            }
+            if !route.to_source_custom
+                || !graph.is_simple_path(d_host, s_host, &route.to_source_path)
+            {
+                route.to_source_path = rev;
+                route.to_source_custom = false;
+            }
         }
         self.expansion_count = self.expansion_count.saturating_add(1);
         self.cached_graph_revision = graph.geometry_revision;
@@ -1310,6 +1376,23 @@ impl LogisticsWorld {
             for facility in &mut self.facilities {
                 facility.distances_to_host = graph.distances_to(facility.host_node);
             }
+            for route in &mut self.routes {
+                let src_host = self.facilities[route.source_id].host_node;
+                let dst_host = self.facilities[route.dest_id].host_node;
+                let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
+                if !route.to_dest_custom
+                    || !graph.is_simple_path(src_host, dst_host, &route.to_dest_path)
+                {
+                    route.to_dest_path = fwd;
+                    route.to_dest_custom = false;
+                }
+                if !route.to_source_custom
+                    || !graph.is_simple_path(dst_host, src_host, &route.to_source_path)
+                {
+                    route.to_source_path = rev;
+                    route.to_source_custom = false;
+                }
+            }
             self.cached_graph_revision = graph.geometry_revision;
         }
 
@@ -1361,6 +1444,97 @@ impl LogisticsWorld {
             .iter()
             .filter(|r| r.source_id == facility_id || r.dest_id == facility_id)
             .collect()
+    }
+
+    /// Finds the [`LogisticsRoute`] serving `(source_id, dest_id)`.
+    pub fn route_for_endpoints(
+        &self,
+        source_id: FacilityId,
+        dest_id: FacilityId,
+    ) -> Option<&LogisticsRoute> {
+        self.routes
+            .iter()
+            .find(|r| r.source_id == source_id && r.dest_id == dest_id)
+    }
+
+    /// Returns the active single directed path for a truck belonging to `(source_id, dest_id)`
+    /// driving toward `target_fid`.
+    pub fn active_path_for_truck(
+        &self,
+        source_id: FacilityId,
+        dest_id: FacilityId,
+        target_fid: FacilityId,
+    ) -> Option<&[RoadId]> {
+        let route = self.route_for_endpoints(source_id, dest_id)?;
+        if target_fid == dest_id {
+            Some(&route.to_dest_path)
+        } else if target_fid == source_id {
+            Some(&route.to_source_path)
+        } else {
+            None
+        }
+    }
+
+    /// Replaces the directed path for `(route_id, dir)` with a player-configured simple path.
+    pub fn set_route_path(
+        &mut self,
+        graph: &RoadGraph,
+        route_id: RouteId,
+        dir: RouteDirection,
+        edges: Vec<RoadId>,
+    ) -> bool {
+        let Some(route) = self.routes.get(route_id) else {
+            return false;
+        };
+        let (origin_fid, target_fid) = route.endpoint_facilities(dir);
+        let Some(origin_node) = self.facilities.get(origin_fid).map(|f| f.host_node) else {
+            return false;
+        };
+        let Some(target_node) = self.facilities.get(target_fid).map(|f| f.host_node) else {
+            return false;
+        };
+        if !graph.is_simple_path(origin_node, target_node, &edges) {
+            return false;
+        }
+        let route = &mut self.routes[route_id];
+        match dir {
+            RouteDirection::ToDestination => {
+                route.to_dest_path = edges;
+                route.to_dest_custom = true;
+            }
+            RouteDirection::ToSource => {
+                route.to_source_path = edges;
+                route.to_source_custom = true;
+            }
+        }
+        true
+    }
+
+    /// Resets the directed path for `(route_id, dir)` back to the canonical shortest path by road length.
+    pub fn reset_route_path_to_shortest(
+        &mut self,
+        graph: &RoadGraph,
+        route_id: RouteId,
+        dir: RouteDirection,
+    ) -> bool {
+        let Some(route) = self.routes.get(route_id) else {
+            return false;
+        };
+        let src_host = self.facilities[route.source_id].host_node;
+        let dst_host = self.facilities[route.dest_id].host_node;
+        let (fwd, rev) = compute_canonical_route_paths(graph, src_host, dst_host);
+        let route = &mut self.routes[route_id];
+        match dir {
+            RouteDirection::ToDestination => {
+                route.to_dest_path = fwd;
+                route.to_dest_custom = false;
+            }
+            RouteDirection::ToSource => {
+                route.to_source_path = rev;
+                route.to_source_custom = false;
+            }
+        }
+        true
     }
 
     /// Returns the buyable upgrades for `facility_id` with current levels, effects, and costs.
@@ -1604,6 +1778,24 @@ fn scaled_cost(base: u64, purchases: u32, multiplier: f32) -> u64 {
     let raw = base as f32 * multiplier.powi(purchases as i32);
     // Round to clean $5 increments for readable incremental pricing.
     ((raw / 5.0).round() as u64 * 5).max(base)
+}
+
+/// Computes `(to_dest_path, to_source_path)` where `to_dest_path` is the shortest path by
+/// road length and `to_source_path` mirrors the exact same corridor in reverse (falling back
+/// to shortest path if any segment is one-way).
+pub fn compute_canonical_route_paths(
+    graph: &RoadGraph,
+    src_host: NodeId,
+    dst_host: NodeId,
+) -> (Vec<RoadId>, Vec<RoadId>) {
+    let fwd = graph
+        .shortest_path_by_distance(src_host, dst_host)
+        .unwrap_or_default();
+    let rev = graph
+        .reverse_path_edges(&fwd)
+        .or_else(|| graph.shortest_path_by_distance(dst_host, src_host))
+        .unwrap_or_default();
+    (fwd, rev)
 }
 
 /// Selects a well-separated `(source_node, dest_node)` pair across `graph`.
@@ -2233,5 +2425,62 @@ mod tests {
         );
         assert!((world.facilities[farm2].production_rate - 0.85).abs() < 1e-5);
         assert!((world.facilities[farm1].production_rate - 4.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn routes_initialize_with_mirrored_shortest_paths_and_support_independent_custom_edits() {
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_city(&graph);
+
+        for route in &world.routes {
+            assert!(!route.to_dest_custom);
+            assert!(!route.to_source_custom);
+            let src_host = world.facilities[route.source_id].host_node;
+            let dst_host = world.facilities[route.dest_id].host_node;
+            assert!(graph.is_simple_path(src_host, dst_host, &route.to_dest_path));
+            assert!(graph.is_simple_path(dst_host, src_host, &route.to_source_path));
+            assert_eq!(
+                graph.reverse_path_edges(&route.to_dest_path).as_ref(),
+                Some(&route.to_source_path),
+                "Initial outbound and return paths should mirror the exact same shortest corridor"
+            );
+        }
+
+        // Build an alternate valid path from node 0 -> node 15 on the 4x4 grid (down first, then right).
+        let find_road = |a: NodeId, b: NodeId| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+        let custom_fwd = vec![
+            find_road(0, 4),
+            find_road(4, 8),
+            find_road(8, 12),
+            find_road(12, 13),
+            find_road(13, 14),
+            find_road(14, 15),
+        ];
+        assert_ne!(custom_fwd, world.routes[0].to_dest_path);
+        let orig_rev = world.routes[0].to_source_path.clone();
+
+        // Reject invalid / disconnected path.
+        assert!(!world.set_route_path(&graph, 0, RouteDirection::ToDestination, vec![find_road(0, 4)]));
+        // Accept valid custom outbound path while preserving return path independently.
+        assert!(world.set_route_path(&graph, 0, RouteDirection::ToDestination, custom_fwd.clone()));
+        assert!(world.routes[0].to_dest_custom);
+        assert_eq!(world.routes[0].to_dest_path, custom_fwd);
+        assert!(!world.routes[0].to_source_custom);
+        assert_eq!(world.routes[0].to_source_path, orig_rev);
+
+        // Resetting restores the canonical shortest path.
+        assert!(world.reset_route_path_to_shortest(&graph, 0, RouteDirection::ToDestination));
+        assert!(!world.routes[0].to_dest_custom);
+        assert_eq!(
+            graph.reverse_path_edges(&world.routes[0].to_dest_path).as_ref(),
+            Some(&world.routes[0].to_source_path)
+        );
     }
 }

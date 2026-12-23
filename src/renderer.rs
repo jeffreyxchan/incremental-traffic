@@ -21,8 +21,9 @@ use macroquad::window::{screen_height, screen_width};
 
 use crate::logistics::{
     BayActivity, CommodityKind, FacilityId, FacilityKind, LogisticsFacility, LogisticsWorld,
-    DRIVEWAY_LANE_OFFSET,
+    RouteDirection, DRIVEWAY_LANE_OFFSET,
 };
+use crate::path_editor::PathEditorRenderView;
 use crate::road_graph::{
     point_segment_dist_sq, roundabout_outer_radius, DeterministicRng, IntersectionNode, LightPhase,
     NodeId, RoadGraph, RoadId, SignalAxis, Spline1D, TrafficRule, TrafficRuleKind,
@@ -311,6 +312,7 @@ impl InstancedWorldRenderer {
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
         selected_tool: Option<TrafficRuleKind>,
+        path_editor: Option<PathEditorRenderView<'_>>,
     ) {
         self.render_in_viewport(
             ctx,
@@ -321,6 +323,7 @@ impl InstancedWorldRenderer {
             hovered_node,
             highlighted_facility,
             selected_tool,
+            path_editor,
             None,
         );
     }
@@ -338,6 +341,7 @@ impl InstancedWorldRenderer {
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
         selected_tool: Option<TrafficRuleKind>,
+        path_editor: Option<PathEditorRenderView<'_>>,
         viewport_rect: Option<Rect>,
     ) {
         if self.cached_revision != graph.geometry_revision {
@@ -353,6 +357,7 @@ impl InstancedWorldRenderer {
             hovered_node,
             highlighted_facility,
             selected_tool,
+            path_editor,
         );
 
         let uniforms = shader::Uniforms {
@@ -1926,11 +1931,15 @@ impl InstancedWorldRenderer {
         hovered_node: Option<NodeId>,
         highlighted_facility: Option<FacilityId>,
         selected_tool: Option<TrafficRuleKind>,
+        path_editor: Option<PathEditorRenderView<'_>>,
     ) {
         self.dynamic_layer.cpu_staging.clear();
 
-        // 1. Optional hover/selection highlight for a Source/Destination facility or road intersection.
-        if let Some(fid) = highlighted_facility {
+        // 1. Optional path-editor overlays, facility route & tile highlight, or road intersection tool ring.
+        if let Some(pe) = path_editor {
+            push_path_editor_overlays(&mut self.dynamic_layer.cpu_staging, graph, pe);
+        } else if let Some(fid) = highlighted_facility {
+            push_facility_route_overlays(&mut self.dynamic_layer.cpu_staging, graph, logistics, fid);
             if let Some(fac) = logistics.facilities.get(fid) {
                 let hl_col = match (fac.kind, fac.commodity) {
                     (FacilityKind::Source, CommodityKind::Circle) => [0.30, 0.96, 0.58, 0.20],
@@ -2389,6 +2398,213 @@ fn driveway_marker_pos(
     node.position + fwd * stop_d - right * (driveway_half_w + 1.6)
 }
 
+fn push_facility_route_overlays(
+    staging: &mut Vec<QuadInstance>,
+    graph: &RoadGraph,
+    logistics: &LogisticsWorld,
+    facility_id: FacilityId,
+) {
+    for route in logistics.routes_for_facility(facility_id) {
+        let (out_dir, ret_dir) = if route.source_id == facility_id {
+            (RouteDirection::ToDestination, RouteDirection::ToSource)
+        } else {
+            (RouteDirection::ToSource, RouteDirection::ToDestination)
+        };
+        let (out_col, out_chev) = match route.commodity {
+            CommodityKind::Circle => ([0.26, 0.92, 0.62, 0.46], [0.76, 1.0, 0.88, 0.86]),
+            CommodityKind::Square => ([0.28, 0.78, 0.98, 0.46], [0.78, 0.95, 1.0, 0.86]),
+        };
+        let ret_col = [0.98, 0.74, 0.28, 0.34];
+        let ret_chev = [1.0, 0.88, 0.62, 0.72];
+
+        for &rid in route.path_for(ret_dir) {
+            push_lane_highlight_strip(staging, graph, rid, 1.9, ret_col, Some(ret_chev));
+        }
+        for &rid in route.path_for(out_dir) {
+            push_lane_highlight_strip(staging, graph, rid, 2.5, out_col, Some(out_chev));
+        }
+    }
+}
+
+fn push_path_editor_overlays(
+    staging: &mut Vec<QuadInstance>,
+    graph: &RoadGraph,
+    pe: PathEditorRenderView<'_>,
+) {
+    // Faint reference overlay of the previous active path.
+    for &rid in pe.previous_path {
+        if !pe.chosen_edges.contains(&rid) && !pe.valid_next_edges.contains(&rid) {
+            push_lane_highlight_strip(staging, graph, rid, 1.8, [0.48, 0.60, 0.78, 0.24], None);
+        }
+    }
+
+    // Valid outgoing candidate roads from current_node.
+    for &rid in pe.valid_next_edges {
+        if pe.hovered_candidate == Some(rid) {
+            continue;
+        }
+        push_lane_highlight_strip(
+            staging,
+            graph,
+            rid,
+            2.55,
+            [0.24, 0.72, 0.98, 0.50],
+            Some([0.74, 0.94, 1.0, 0.84]),
+        );
+    }
+
+    // Hovered candidate road and its downstream intersection target ring.
+    if let Some(hov_rid) = pe.hovered_candidate {
+        if let Some(edge) = graph.edges.get(hov_rid) {
+            let finishes = edge.end_node == pe.target_node;
+            let (strip_col, chev_col) = if finishes {
+                ([0.34, 0.96, 0.66, 0.82], [0.88, 1.0, 0.94, 0.98])
+            } else {
+                ([0.40, 0.86, 1.0, 0.82], [0.88, 0.98, 1.0, 0.98])
+            };
+            push_lane_highlight_strip(staging, graph, hov_rid, 3.3, strip_col, Some(chev_col));
+            if let Some(end_node) = graph.nodes.get(edge.end_node) {
+                staging.push(QuadInstance::disc(
+                    end_node.position,
+                    end_node.radius * 2.5,
+                    strip_col,
+                    1.0,
+                ));
+            }
+        }
+    }
+
+    // Chosen edges committed so far along the path.
+    for &rid in pe.chosen_edges {
+        let is_undo = pe.hovered_undo == Some(rid);
+        let (strip_col, chev_col) = if is_undo {
+            ([1.0, 0.48, 0.34, 0.82], [1.0, 0.84, 0.78, 0.95])
+        } else {
+            ([0.30, 0.94, 0.60, 0.74], [0.84, 1.0, 0.90, 0.94])
+        };
+        push_lane_highlight_strip(staging, graph, rid, 3.0, strip_col, Some(chev_col));
+    }
+
+    // Start, Target, and Current intersection marker rings.
+    if let Some(origin) = graph.nodes.get(pe.origin_node) {
+        staging.push(QuadInstance::disc(
+            origin.position,
+            origin.radius * 2.45,
+            [0.28, 0.92, 0.58, 0.84],
+            1.0,
+        ));
+    }
+    if let Some(target) = graph.nodes.get(pe.target_node) {
+        staging.push(QuadInstance::disc(
+            target.position,
+            target.radius * 2.75,
+            [1.0, 0.76, 0.24, 0.96],
+            1.0,
+        ));
+    }
+    if let Some(curr) = graph.nodes.get(pe.current_node) {
+        staging.push(QuadInstance::disc(
+            curr.position,
+            curr.radius * 2.65,
+            [0.34, 0.88, 1.0, 0.96],
+            1.0,
+        ));
+    }
+}
+
+fn push_lane_highlight_strip(
+    staging: &mut Vec<QuadInstance>,
+    graph: &RoadGraph,
+    edge_id: RoadId,
+    width: f32,
+    color: [f32; 4],
+    chevron_color: Option<[f32; 4]>,
+) {
+    let Some(edge) = graph.edges.get(edge_id) else {
+        return;
+    };
+    let len = edge.length();
+    if len <= 1.0 {
+        return;
+    }
+    let start_r = graph
+        .nodes
+        .get(edge.start_node)
+        .map_or(8.0, |n| n.radius);
+    let end_r = graph.nodes.get(edge.end_node).map_or(8.0, |n| n.radius);
+    let d0 = (start_r * 0.45).min(len * 0.25);
+    let d1 = (len - end_r * 0.45).max(d0 + 1.0).min(len);
+    let span = d1 - d0;
+    if span <= 0.5 {
+        return;
+    }
+
+    let lane_mid_offset = if edge.lanes.is_empty() {
+        2.0
+    } else {
+        0.5 * (edge.lanes[0].lateral_offset + edge.lanes[edge.lanes.len() - 1].lateral_offset)
+    };
+
+    let segs = ((span / 5.5).ceil() as usize).clamp(2, 36);
+    let step = span / segs as f32;
+    let sample_pos = |d: f32| {
+        let s = edge.spline.sample_at_distance(d);
+        (s.position + s.right * lane_mid_offset, s.tangent, s.right)
+    };
+
+    let (mut prev_p, _, _) = sample_pos(d0);
+    for i in 1..=segs {
+        let d = d0 + i as f32 * step;
+        let (cur_p, _, _) = sample_pos(d);
+        let delta = cur_p - prev_p;
+        let seg_len = delta.length();
+        if seg_len > 0.05 {
+            staging.push(QuadInstance::rect(
+                (prev_p + cur_p) * 0.5,
+                Vec2::new(seg_len + 0.45, width),
+                delta / seg_len,
+                color,
+            ));
+        }
+        prev_p = cur_p;
+    }
+
+    if let Some(chev_col) = chevron_color {
+        let chev_count = ((span / 30.0).floor() as usize).clamp(1, 5);
+        for c in 0..chev_count {
+            let frac = (c as f32 + 0.5) / chev_count as f32;
+            let d = d0 + span * frac;
+            let (tip_p, tangent, right) = sample_pos(d);
+            push_directional_chevron(staging, tip_p + tangent * 0.5, tangent, right, width * 0.72, chev_col);
+        }
+    }
+}
+
+fn push_directional_chevron(
+    staging: &mut Vec<QuadInstance>,
+    tip: Vec2,
+    tangent: Vec2,
+    right: Vec2,
+    arm_len: f32,
+    color: [f32; 4],
+) {
+    let thickness = (arm_len * 0.28).clamp(0.45, 0.9);
+    let d_a = (tangent * 0.76 + right * 0.65).normalize();
+    let d_b = (tangent * 0.76 - right * 0.65).normalize();
+    staging.push(QuadInstance::rect(
+        tip - d_a * (arm_len * 0.46),
+        Vec2::new(arm_len, thickness),
+        d_a,
+        color,
+    ));
+    staging.push(QuadInstance::rect(
+        tip - d_b * (arm_len * 0.46),
+        Vec2::new(arm_len, thickness),
+        d_b,
+        color,
+    ));
+}
+
 #[inline]
 fn phase_color(phase: LightPhase) -> [f32; 4] {
     match phase {
@@ -2776,6 +2992,44 @@ mod tests {
                     assert!(rm.x.is_finite() && rm.y.is_finite());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn route_and_path_editor_overlays_emit_valid_instances() {
+        use crate::path_editor::{PathEditRequest, PathEditor};
+        use crate::road_graph::hash_seed;
+
+        let graph = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
+        let logistics = LogisticsWorld::new_city(&graph);
+        let mut staging = Vec::new();
+        push_facility_route_overlays(&mut staging, &graph, &logistics, 0);
+        assert!(
+            !staging.is_empty(),
+            "Highlighted facility should emit route overlay quads"
+        );
+        for inst in &staging {
+            assert!(inst.pos_size.iter().all(|v| v.is_finite()));
+            assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
+        }
+
+        let mut editor = PathEditor::default();
+        assert!(editor.begin(
+            &graph,
+            &logistics,
+            PathEditRequest {
+                route_id: 0,
+                direction: RouteDirection::ToDestination,
+                opened_from_facility: logistics.routes[0].source_id,
+            }
+        ));
+        let pe_view = editor.render_view().expect("active editor view");
+        let mut pe_staging = Vec::new();
+        push_path_editor_overlays(&mut pe_staging, &graph, pe_view);
+        assert!(pe_staging.len() >= 3);
+        for inst in &pe_staging {
+            assert!(inst.pos_size.iter().all(|v| v.is_finite()));
+            assert!(inst.rot_shape.iter().all(|v| v.is_finite()));
         }
     }
 }

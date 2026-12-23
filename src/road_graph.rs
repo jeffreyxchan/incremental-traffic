@@ -3386,6 +3386,262 @@ impl RoadGraph {
 
         dist
     }
+
+    /// Computes the single deterministic shortest directed path from `start_node` to
+    /// `target_node` weighted by physical road arc length (`RoadEdge::length()`),
+    /// breaking exact distance ties by hop count and road ID.
+    pub fn shortest_path_by_distance(
+        &self,
+        start_node: NodeId,
+        target_node: NodeId,
+    ) -> Option<Vec<RoadId>> {
+        let n = self.nodes.len();
+        if start_node >= n || target_node >= n {
+            return None;
+        }
+        if start_node == target_node {
+            return Some(Vec::new());
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct State {
+            dist: f64,
+            hops: usize,
+            node: NodeId,
+        }
+        impl PartialEq for State {
+            fn eq(&self, other: &Self) -> bool {
+                self.dist.to_bits() == other.dist.to_bits()
+                    && self.hops == other.hops
+                    && self.node == other.node
+            }
+        }
+        impl Eq for State {}
+        impl PartialOrd for State {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for State {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other
+                    .dist
+                    .total_cmp(&self.dist)
+                    .then_with(|| other.hops.cmp(&self.hops))
+                    .then_with(|| other.node.cmp(&self.node))
+            }
+        }
+
+        let mut best_dist = vec![f64::INFINITY; n];
+        let mut best_hops = vec![usize::MAX; n];
+        let mut prev: Vec<Option<(NodeId, RoadId)>> = vec![None; n];
+        let mut heap = std::collections::BinaryHeap::new();
+
+        best_dist[start_node] = 0.0;
+        best_hops[start_node] = 0;
+        heap.push(State {
+            dist: 0.0,
+            hops: 0,
+            node: start_node,
+        });
+
+        while let Some(State { dist, hops, node }) = heap.pop() {
+            if dist > best_dist[node] || (dist == best_dist[node] && hops > best_hops[node]) {
+                continue;
+            }
+            if node == target_node {
+                break;
+            }
+
+            for &edge_id in &self.nodes[node].outgoing_roads {
+                let edge = &self.edges[edge_id];
+                let next = edge.end_node;
+                let cand_dist = dist + edge.length() as f64;
+                let cand_hops = hops + 1;
+                let prev_edge = prev[next].map_or(usize::MAX, |(_, rid)| rid);
+
+                let better = cand_dist < best_dist[next]
+                    || (cand_dist == best_dist[next]
+                        && (cand_hops < best_hops[next]
+                            || (cand_hops == best_hops[next] && edge_id < prev_edge)));
+
+                if better {
+                    best_dist[next] = cand_dist;
+                    best_hops[next] = cand_hops;
+                    prev[next] = Some((node, edge_id));
+                    heap.push(State {
+                        dist: cand_dist,
+                        hops: cand_hops,
+                        node: next,
+                    });
+                }
+            }
+        }
+
+        prev[target_node]?;
+        let mut path = Vec::new();
+        let mut curr = target_node;
+        while curr != start_node {
+            let (p_node, edge_id) = prev[curr]?;
+            path.push(edge_id);
+            curr = p_node;
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Total physical centerline arc length (meters) across `edges`.
+    pub fn path_distance(&self, edges: &[RoadId]) -> f32 {
+        edges
+            .iter()
+            .filter_map(|&eid| self.edges.get(eid))
+            .map(RoadEdge::length)
+            .sum()
+    }
+
+    /// Returns true if `edges` is a valid contiguous directed walk from `start_node` to `target_node`.
+    pub fn is_valid_path(&self, start_node: NodeId, target_node: NodeId, edges: &[RoadId]) -> bool {
+        let n = self.nodes.len();
+        if start_node >= n || target_node >= n {
+            return false;
+        }
+        if start_node == target_node {
+            return edges.is_empty();
+        }
+        if edges.is_empty() {
+            return false;
+        }
+
+        let mut curr = start_node;
+        for &eid in edges {
+            let Some(edge) = self.edges.get(eid) else {
+                return false;
+            };
+            if edge.start_node != curr {
+                return false;
+            }
+            curr = edge.end_node;
+        }
+        curr == target_node
+    }
+
+    /// Returns true if `edges` is a valid simple directed path (no repeated intersection nodes)
+    /// from `start_node` to `target_node`.
+    pub fn is_simple_path(&self, start_node: NodeId, target_node: NodeId, edges: &[RoadId]) -> bool {
+        if !self.is_valid_path(start_node, target_node, edges) {
+            return false;
+        }
+        if edges.is_empty() {
+            return true;
+        }
+        let mut seen = vec![false; self.nodes.len()];
+        seen[start_node] = true;
+        for &eid in edges {
+            let next = self.edges[eid].end_node;
+            if seen[next] {
+                return false;
+            }
+            seen[next] = true;
+        }
+        true
+    }
+
+    /// Builds the reverse directed edge sequence along the exact same physical corridor
+    /// as `forward_edges`, or returns `None` if any segment lacks an opposing edge.
+    pub fn reverse_path_edges(&self, forward_edges: &[RoadId]) -> Option<Vec<RoadId>> {
+        let mut rev = Vec::with_capacity(forward_edges.len());
+        for &eid in forward_edges.iter().rev() {
+            let edge = self.edges.get(eid)?;
+            let from = edge.end_node;
+            let to = edge.start_node;
+            let rev_eid = self.nodes[from]
+                .outgoing_roads
+                .iter()
+                .copied()
+                .filter(|&cand| self.edges[cand].end_node == to)
+                .min_by(|&a, &b| {
+                    self.edges[a]
+                        .length()
+                        .total_cmp(&self.edges[b].length())
+                        .then_with(|| a.cmp(&b))
+                })?;
+            rev.push(rev_eid);
+        }
+        Some(rev)
+    }
+
+    /// Returns true if `target_node` is reachable from `from_node` via directed edges
+    /// without entering any node in `blocked_nodes`.
+    pub fn can_reach_avoiding(
+        &self,
+        from_node: NodeId,
+        target_node: NodeId,
+        blocked_nodes: &[NodeId],
+    ) -> bool {
+        let n = self.nodes.len();
+        if from_node >= n || target_node >= n {
+            return false;
+        }
+        if from_node == target_node {
+            return true;
+        }
+        let mut blocked = vec![false; n];
+        for &b in blocked_nodes {
+            if b < n {
+                blocked[b] = true;
+            }
+        }
+        if blocked[target_node] {
+            return false;
+        }
+        let mut visited = vec![false; n];
+        let mut queue = Vec::new();
+        visited[from_node] = true;
+        queue.push(from_node);
+        let mut head = 0usize;
+
+        while head < queue.len() {
+            let curr = queue[head];
+            head += 1;
+            for &eid in &self.nodes[curr].outgoing_roads {
+                let next = self.edges[eid].end_node;
+                if next == target_node {
+                    return true;
+                }
+                if !blocked[next] && !visited[next] {
+                    visited[next] = true;
+                    queue.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns outgoing road IDs from `current_node` that extend a simple path toward
+    /// `target_node` without creating cycles or dead ends.
+    pub fn valid_next_path_edges(
+        &self,
+        current_node: NodeId,
+        target_node: NodeId,
+        visited_nodes: &[NodeId],
+    ) -> Vec<RoadId> {
+        let Some(node) = self.nodes.get(current_node) else {
+            return Vec::new();
+        };
+        if current_node == target_node {
+            return Vec::new();
+        }
+        node.outgoing_roads
+            .iter()
+            .copied()
+            .filter(|&eid| {
+                let next = self.edges[eid].end_node;
+                !visited_nodes.contains(&next)
+                    && (next == target_node
+                        || self.can_reach_avoiding(next, target_node, visited_nodes))
+            })
+            .collect()
+    }
 }
 
 /// Squared Euclidean distance from point `p` to closed line segment `ab`.
@@ -4011,6 +4267,84 @@ mod tests {
         assert_eq!(d2_total, 0, "expected zero 2-way intersections");
         assert!(t_total > 0 && t_aligned * 10 >= t_total * 8, "T-junctions aligned: {t_aligned}/{t_total}");
         assert!(x4_total > 0 && x4_aligned * 10 >= x4_total * 7, "4-way aligned: {x4_aligned}/{x4_total}");
+    }
+
+    #[test]
+    fn shortest_path_by_distance_prefers_shorter_road_length_over_fewer_hops() {
+        let mut graph = RoadGraph {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            expansion_stubs: Vec::new(),
+            grid_cols: 0,
+            grid_rows: 0,
+            block_spacing: 95.0,
+            lane_width: 3.8,
+            seed: 0,
+            is_procedural: false,
+            bounds_min: Vec2::ZERO,
+            bounds_max: Vec2::ZERO,
+            geometry_revision: 1,
+        };
+        let rule = TrafficRule::Yield;
+        graph.nodes.push(IntersectionNode::new(0, Vec2::new(0.0, 0.0), 6.0, rule));
+        graph.nodes.push(IntersectionNode::new(1, Vec2::new(50.0, 0.0), 6.0, rule));
+        graph.nodes.push(IntersectionNode::new(2, Vec2::new(100.0, 0.0), 6.0, rule));
+
+        // 1-hop long curved bypass (0 -> 2): > 200m
+        let long_direct = graph.add_directed_road_with_spline(
+            0,
+            2,
+            1,
+            3.8,
+            Spline1D::cubic(
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 120.0),
+                Vec2::new(90.0, 120.0),
+                Vec2::new(100.0, 0.0),
+            ),
+        );
+        // 2-hop straight corridor (0 -> 1 -> 2): 50m + 50m = 100m
+        graph.add_bidirectional_road(0, 1, 1, 3.8);
+        graph.add_bidirectional_road(1, 2, 1, 3.8);
+
+        let bfs_hops = graph.distances_to(2);
+        assert_eq!(bfs_hops[0], 1, "hop BFS sees 1-hop bypass");
+
+        let shortest = graph.shortest_path_by_distance(0, 2).expect("path exists");
+        assert_ne!(shortest, vec![long_direct]);
+        assert_eq!(shortest.len(), 2);
+        assert!((graph.path_distance(&shortest) - 100.0).abs() < 0.5);
+        assert!(graph.is_simple_path(0, 2, &shortest));
+
+        // Reverse path uses exact opposing edges (2 -> 1 -> 0) even though 0 -> 2 was one-way.
+        let reversed = graph.reverse_path_edges(&shortest).expect("bidirectional 2-hop corridor");
+        assert!(graph.is_simple_path(2, 0, &reversed));
+        assert_eq!(graph.edges[reversed[0]].start_node, 2);
+        assert_eq!(graph.edges[reversed[0]].end_node, 1);
+        assert_eq!(graph.edges[reversed[1]].start_node, 1);
+        assert_eq!(graph.edges[reversed[1]].end_node, 0);
+        assert!(graph.reverse_path_edges(&[long_direct]).is_none());
+    }
+
+    #[test]
+    fn valid_next_path_edges_prevents_cycles_and_dead_ends() {
+        let mut graph = RoadGraph::new_grid(2, 2, 95.0, 1);
+        // Add a dead-end spur node #4 attached only to node #1.
+        graph.nodes.push(IntersectionNode::new(
+            4,
+            Vec2::new(150.0, -95.0),
+            6.2,
+            TrafficRule::Yield,
+        ));
+        graph.add_bidirectional_road(1, 4, 1, 3.8);
+
+        // Starting at node 1 toward target node 3, visited=[0, 1]:
+        // - Going back to 0 is blocked (cycle)
+        // - Going into dead-end spur 4 is blocked (cannot reach 3 without revisiting 1)
+        // - Only road 1 -> 3 should remain valid!
+        let nexts = graph.valid_next_path_edges(1, 3, &[0, 1]);
+        assert_eq!(nexts.len(), 1);
+        assert_eq!(graph.edges[nexts[0]].end_node, 3);
     }
 }
 
