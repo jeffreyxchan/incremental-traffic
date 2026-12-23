@@ -26,7 +26,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 2;
+pub const SAVE_FORMAT_VERSION: u32 = 3;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
 
@@ -108,6 +108,7 @@ pub struct GameSave {
     pub version: u32,
     pub active_seed: String,
     pub saved_at_secs: f64,
+    pub expansion_count: u32,
     pub camera_target: [f32; 2],
     pub camera_ppm: f32,
     pub user_paused: bool,
@@ -176,6 +177,7 @@ impl GameSave {
             version: SAVE_FORMAT_VERSION,
             active_seed: active_seed.to_owned(),
             saved_at_secs,
+            expansion_count: logistics.expansion_count,
             camera_target: [camera_target.x, camera_target.y],
             camera_ppm,
             user_paused,
@@ -250,6 +252,11 @@ impl GameSave {
         let numeric_seed = hash_seed(&self.active_seed);
         let mut graph = RoadGraph::new_organic(numeric_seed, lanes_per_direction);
         let mut logistics = LogisticsWorld::new_city(&graph);
+        for _ in 0..self.expansion_count {
+            if !logistics.expand_for_region(&mut graph) {
+                return None;
+            }
+        }
         let mut sim = TrafficSimulation::new(self.sim.rng_state);
 
         if self.nodes.len() != graph.nodes.len() {
@@ -418,6 +425,7 @@ impl GameSave {
         w.field_u64("version", self.version as u64);
         w.field_str("active_seed", &self.active_seed);
         w.field_f64("saved_at_secs", self.saved_at_secs);
+        w.field_u64("expansion_count", self.expansion_count as u64);
         w.field_key("camera_target");
         w.begin_array();
         w.f32(self.camera_target[0]);
@@ -462,6 +470,7 @@ impl GameSave {
         }
         let active_seed = obj.get("active_seed")?.as_str()?.to_owned();
         let saved_at_secs = obj.get("saved_at_secs")?.as_f64()?;
+        let expansion_count = obj.get("expansion_count")?.as_u32()?;
         let cam_arr = obj.get("camera_target")?.as_array()?;
         if cam_arr.len() != 2 {
             return None;
@@ -493,6 +502,7 @@ impl GameSave {
             version,
             active_seed,
             saved_at_secs,
+            expansion_count,
             camera_target,
             camera_ppm,
             user_paused,
@@ -548,6 +558,7 @@ pub fn settings_to_json(settings: &GameSettings) -> String {
     w.end_array();
     w.field_f32("base_loading_speed", settings.base_loading_speed);
     w.field_f32("base_unloading_speed", settings.base_unloading_speed);
+    w.field_f32("truck_speed", settings.truck_speed);
     w.end_object();
     w.finish()
 }
@@ -600,6 +611,14 @@ pub fn settings_from_json(raw: &str) -> Option<GameSettings> {
     }
     settings.set_base_loading_speed(load_spd);
     settings.set_base_unloading_speed(unload_spd);
+
+    if let Some(truck_val) = obj.get("truck_speed") {
+        let truck_spd = truck_val.as_f32()?;
+        if !truck_spd.is_finite() {
+            return None;
+        }
+        settings.set_truck_speed(truck_spd);
+    }
 
     Some(settings)
 }
@@ -2057,6 +2076,66 @@ mod tests {
     }
 
     #[test]
+    fn expanded_city_with_roundabouts_round_trips_deterministically_through_save() {
+        let seed_text = "tokyo-99";
+        let num_seed = hash_seed(seed_text);
+        let mut graph = RoadGraph::new_organic(num_seed, 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        let mut sim = TrafficSimulation::new(num_seed ^ 0x5452_4146_4649_4331);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+
+        // Turn a starting node into a Roundabout before expanding, then expand and buy a truck on the new route.
+        for _ in 0..3 {
+            graph.cycle_intersection_rule(0);
+        }
+        assert!(logistics.expand_for_region(&mut graph));
+        assert_eq!(logistics.expansion_count, 1);
+        assert_eq!(logistics.facilities.len(), 5);
+        logistics.credits = 500;
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 2));
+
+        for _ in 0..180 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+        }
+
+        let save = GameSave::capture(
+            seed_text,
+            42.0,
+            Vec2::new(5.0, -5.0),
+            1.8,
+            false,
+            1.0,
+            &[],
+            &graph,
+            &logistics,
+            &sim,
+        );
+        let store = MemoryStorage::new();
+        assert!(save_game_to(&store, &save));
+        let loaded = load_valid_save_from(&store, 1).expect("expanded save valid");
+        assert_eq!(loaded.expansion_count, 1);
+
+        let mut restored = loaded.restore_world(1).expect("expanded world restores");
+        assert_eq!(restored.graph.nodes.len(), graph.nodes.len());
+        assert_eq!(restored.logistics.facilities.len(), 5);
+        assert_eq!(restored.logistics.routes.len(), 3);
+        assert_eq!(restored.sim.vehicles.len(), sim.vehicles.len());
+
+        for _ in 0..240 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+            restored
+                .sim
+                .update(&mut restored.graph, &mut restored.logistics, 1.0 / 60.0);
+        }
+        assert_eq!(restored.sim.rng_state(), sim.rng_state());
+        assert_eq!(restored.logistics.credits, logistics.credits);
+        for (a, b) in sim.vehicles.iter().zip(restored.sim.vehicles.iter()) {
+            assert_eq!(a.road_id, b.road_id);
+            assert_eq!(a.distance_along_road.to_bits(), b.distance_along_road.to_bits());
+        }
+    }
+
+    #[test]
     fn new_game_overwrites_old_or_invalid_save_cleanly() {
         let store = MemoryStorage::new();
         // Seed storage with corrupt / incompatible save data.
@@ -2149,6 +2228,7 @@ mod tests {
         settings.set_production_speed(3, 4.50);
         settings.set_base_loading_speed(2.40);
         settings.set_base_unloading_speed(3.15);
+        settings.set_truck_speed(22.5);
 
         assert!(save_settings_to(&store, &settings));
         let loaded = load_settings_from(&store).expect("settings loaded");
@@ -2161,14 +2241,16 @@ mod tests {
         assert!((loaded.production_speeds[3] - 4.50).abs() < 1e-5);
         assert!((loaded.base_loading_speed - 2.40).abs() < 1e-5);
         assert!((loaded.base_unloading_speed - 3.15).abs() < 1e-5);
+        assert!((loaded.truck_speed - 22.5).abs() < 1e-5);
 
-        // Older v1 settings without `production_speeds` fall back cleanly to defaults.
+        // Older v1 settings without `production_speeds` or `truck_speed` fall back cleanly to defaults.
         store.set(
             SETTINGS_SAVE_KEY,
             "{\"version\":1,\"scroll_sensitivity\":1.5,\"cheat_money_key\":\"M\",\"storage_capacities\":[4,8,12,16],\"base_loading_speed\":1.1,\"base_unloading_speed\":1.25}",
         );
         let legacy = load_settings_from(&store).expect("legacy v1 settings loaded");
         assert_eq!(legacy.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
+        assert!((legacy.truck_speed - crate::vehicle::DEFAULT_TRUCK_SPEED).abs() < 1e-5);
 
         store.set(SETTINGS_SAVE_KEY, "{\"version\":2}");
         assert!(load_settings_from(&store).is_none());

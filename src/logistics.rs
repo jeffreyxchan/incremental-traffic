@@ -5,8 +5,41 @@
 use macroquad::math::Vec2;
 
 use crate::road_graph::{
-    point_segment_dist_sq, CompositeSpline1D, NodeId, RoadGraph, Spline1D, SplineSample,
+    point_segment_dist_sq, BlockedFacilityZone, CompositeSpline1D, NodeId, RoadGraph, Spline1D,
+    SplineSample,
 };
+
+/// Deterministically selects which commodity chain leads Level 1 from `seed`.
+pub fn starting_commodity_for_seed(seed: u64) -> CommodityKind {
+    // Keep seed 0 (used by non-procedural grid test maps) starting with Circle.
+    if seed == 0 {
+        return CommodityKind::Circle;
+    }
+    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    if (x & 1) == 0 {
+        CommodityKind::Circle
+    } else {
+        CommodityKind::Square
+    }
+}
+
+/// Canonical numbered Source facility name (e.g. `"Circle Farm 1"`, `"Square Farm 2"`).
+pub fn source_facility_name(commodity: CommodityKind, index_one_based: usize) -> String {
+    match commodity {
+        CommodityKind::Circle => format!("Circle Farm {index_one_based}"),
+        CommodityKind::Square => format!("Square Farm {index_one_based}"),
+    }
+}
+
+/// Canonical Destination facility name for a commodity chain.
+pub fn destination_facility_name(commodity: CommodityKind) -> &'static str {
+    match commodity {
+        CommodityKind::Circle => "Circle Market",
+        CommodityKind::Square => "Train Station",
+    }
+}
 
 /// Unique index of a [`LogisticsFacility`] inside [`LogisticsWorld::facilities`].
 pub type FacilityId = usize;
@@ -256,7 +289,7 @@ pub struct FacilityUpgrades {
 #[derive(Clone, Debug)]
 pub struct LogisticsRoute {
     pub id: RouteId,
-    pub name: &'static str,
+    pub name: String,
     pub source_id: FacilityId,
     pub dest_id: FacilityId,
     pub commodity: CommodityKind,
@@ -280,7 +313,7 @@ pub const BAY_STALL_EXIT_CLEARANCE: f32 = 8.5;
 #[derive(Clone, Debug)]
 pub struct LogisticsFacility {
     pub id: FacilityId,
-    pub name: &'static str,
+    pub name: String,
     pub kind: FacilityKind,
     pub commodity: CommodityKind,
     /// Road graph intersection node where trucks enter/exit this facility's bays.
@@ -606,7 +639,13 @@ impl LogisticsFacility {
 pub struct LogisticsWorld {
     pub facilities: Vec<LogisticsFacility>,
     pub routes: Vec<LogisticsRoute>,
+    /// Starting Level 1 supply chain commodity chosen deterministically from map seed.
+    pub starting_commodity: CommodityKind,
+    /// Number of map expansions performed so far (deterministically replayed on save load).
+    pub expansion_count: u32,
+    #[allow(dead_code)]
     pub source_id: FacilityId,
+    #[allow(dead_code)]
     pub dest_id: FacilityId,
     pub square_source_id: Option<FacilityId>,
     pub square_dest_id: Option<FacilityId>,
@@ -631,8 +670,15 @@ pub struct LogisticsWorld {
     cached_graph_revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialWorldMode {
+    #[allow(dead_code)]
+    SingleCirclePair,
+    LevelOneDualSources(CommodityKind),
+}
+
 impl LogisticsWorld {
-    /// Creates the Circle Farm (Source) and Circle Market (Destination) on either a fixed grid
+    /// Creates a single Circle Farm (`Circle Farm 1`) and `Circle Market` on either a fixed grid
     /// or a procedural organic [`RoadGraph`], placing pads clear of roads and intersections.
     #[cfg(test)]
     pub fn new_farm_and_market(graph: &RoadGraph) -> Self {
@@ -645,7 +691,7 @@ impl LogisticsWorld {
         )
     }
 
-    /// Creates the Circle Farm and Circle Market initialized with explicit storage tier
+    /// Creates a single Circle Farm and Circle Market initialized with explicit storage tier
     /// capacities, production speed tiers, and base loading/unloading speeds.
     #[cfg(test)]
     pub fn new_farm_and_market_with_tuning(
@@ -661,13 +707,12 @@ impl LogisticsWorld {
             production_speeds,
             base_loading_speed,
             base_unloading_speed,
-            false,
+            InitialWorldMode::SingleCirclePair,
         )
     }
 
-    /// Creates both supply chains on the map:
-    /// - Circle Farm -> Circle Market
-    /// - Square Farm -> Train Station
+    /// Creates a Level 1 city whose starting supply chain varies deterministically by map seed:
+    /// either `Circle Farm 1 & 2 -> Circle Market` or `Square Farm 1 & 2 -> Train Station`.
     pub fn new_city(graph: &RoadGraph) -> Self {
         Self::new_city_with_tuning(
             graph,
@@ -678,7 +723,20 @@ impl LogisticsWorld {
         )
     }
 
-    /// Creates both Circle and Square supply chains initialized with explicit tuning values.
+    /// Creates a Level 1 city with an explicit starting commodity chain (for deterministic tests).
+    #[cfg(test)]
+    pub fn new_city_with_commodity(graph: &RoadGraph, commodity: CommodityKind) -> Self {
+        Self::build_world(
+            graph,
+            DEFAULT_STORAGE_CAPACITIES,
+            DEFAULT_PRODUCTION_SPEEDS,
+            DEFAULT_BASE_LOADING_SPEED,
+            DEFAULT_BASE_UNLOADING_SPEED,
+            InitialWorldMode::LevelOneDualSources(commodity),
+        )
+    }
+
+    /// Creates a Level 1 city initialized with explicit tuning values.
     #[allow(dead_code)]
     pub fn new_city_with_tuning(
         graph: &RoadGraph,
@@ -687,13 +745,14 @@ impl LogisticsWorld {
         base_loading_speed: f32,
         base_unloading_speed: f32,
     ) -> Self {
+        let starting_commodity = starting_commodity_for_seed(graph.seed);
         Self::build_world(
             graph,
             storage_capacities,
             production_speeds,
             base_loading_speed,
             base_unloading_speed,
-            true,
+            InitialWorldMode::LevelOneDualSources(starting_commodity),
         )
     }
 
@@ -703,7 +762,7 @@ impl LogisticsWorld {
         production_speeds: [f32; 4],
         base_loading_speed: f32,
         base_unloading_speed: f32,
-        include_squares: bool,
+        mode: InitialWorldMode,
     ) -> Self {
         let storage_capacities =
             storage_capacities.map(|c| c.clamp(MIN_STORAGE_CAPACITY, MAX_STORAGE_CAPACITY));
@@ -721,174 +780,80 @@ impl LogisticsWorld {
         let initial_inv = initial_cap.min(4);
         let initial_prod = production_speeds[0];
 
+        let starting_commodity = match mode {
+            InitialWorldMode::SingleCirclePair => CommodityKind::Circle,
+            InitialWorldMode::LevelOneDualSources(c) => c,
+        };
+        let dual_sources = matches!(mode, InitialWorldMode::LevelOneDualSources(_));
+
         let mut placed_pads: Vec<(Vec2, f32, NodeId)> = Vec::new();
-        let (
-            circle_farm_host,
-            circle_farm_center,
-            circle_market_host,
-            circle_market_center,
-            square_nodes,
-            block_size,
-        ) = if !graph.is_procedural {
+        let (src_hosts, dst_host, dst_center, block_size) = if !graph.is_procedural {
             let spacing = graph.block_spacing;
             let origin_x = -0.5 * (graph.grid_cols - 1) as f32 * spacing;
             let origin_y = -0.5 * (graph.grid_rows - 1) as f32 * spacing;
             let block_size = (spacing - 31.0).max(52.0);
-            let farm_host: NodeId = 0;
-            let farm_center = Vec2::new(origin_x + 0.5 * spacing, origin_y + 0.5 * spacing);
-            let market_host: NodeId = graph.nodes.len() - 1;
-            let market_c = (graph.grid_cols - 2) as f32;
-            let market_r = (graph.grid_rows - 2) as f32;
-            let market_center = Vec2::new(
-                origin_x + (market_c + 0.5) * spacing,
-                origin_y + (market_r + 0.5) * spacing,
+            let src1_host: NodeId = 0;
+            let src1_center = Vec2::new(origin_x + 0.5 * spacing, origin_y + 0.5 * spacing);
+            let dst_host: NodeId = graph.nodes.len() - 1;
+            let dst_c = (graph.grid_cols - 2) as f32;
+            let dst_r = (graph.grid_rows - 2) as f32;
+            let dst_center = Vec2::new(
+                origin_x + (dst_c + 0.5) * spacing,
+                origin_y + (dst_r + 0.5) * spacing,
             );
-            let sq = if include_squares && graph.grid_cols >= 3 && graph.grid_rows >= 3 {
-                let s_farm_host = graph.grid_cols - 1;
-                let s_farm_center = Vec2::new(
+            let mut src_hosts = vec![(src1_host, src1_center)];
+            if dual_sources && graph.grid_cols >= 3 && graph.grid_rows >= 3 {
+                let src2_host = graph.grid_cols - 1;
+                let src2_center = Vec2::new(
                     origin_x + (graph.grid_cols as f32 - 1.5) * spacing,
                     origin_y + 0.5 * spacing,
                 );
-                let s_dest_host = (graph.grid_rows - 1) * graph.grid_cols;
-                let s_dest_center = Vec2::new(
-                    origin_x + 0.5 * spacing,
-                    origin_y + (graph.grid_rows as f32 - 1.5) * spacing,
-                );
-                Some((s_farm_host, s_farm_center, s_dest_host, s_dest_center))
-            } else {
-                None
-            };
-            (
-                farm_host,
-                farm_center,
-                market_host,
-                market_center,
-                sq,
-                block_size,
-            )
+                src_hosts.push((src2_host, src2_center));
+            }
+            (src_hosts, dst_host, dst_center, block_size)
         } else {
             let block_size = 70.0f32;
-            if include_squares && graph.nodes.len() >= 4 {
-                let (c_src, c_dst, s_src, s_dst) = pick_four_facility_nodes(graph);
-                let c_src_center =
-                    find_clear_facility_center(graph, c_src, block_size, true, &placed_pads);
-                placed_pads.push((c_src_center, block_size, c_src));
+            if dual_sources && graph.nodes.len() >= 3 {
+                let (src1_host, src2_host, dst_host) = pick_three_facility_nodes(graph);
+                let src1_center =
+                    find_clear_facility_center(graph, src1_host, block_size, true, &placed_pads);
+                placed_pads.push((src1_center, block_size, src1_host));
 
-                let c_dst_center =
-                    find_clear_facility_center(graph, c_dst, block_size, false, &placed_pads);
-                placed_pads.push((c_dst_center, block_size, c_dst));
+                let src2_center =
+                    find_clear_facility_center(graph, src2_host, block_size, true, &placed_pads);
+                placed_pads.push((src2_center, block_size, src2_host));
 
-                let s_src_center =
-                    find_clear_facility_center(graph, s_src, block_size, true, &placed_pads);
-                placed_pads.push((s_src_center, block_size, s_src));
-
-                let s_dst_center =
-                    find_clear_facility_center(graph, s_dst, block_size, false, &placed_pads);
-                placed_pads.push((s_dst_center, block_size, s_dst));
+                let dst_center =
+                    find_clear_facility_center(graph, dst_host, block_size, false, &placed_pads);
+                placed_pads.push((dst_center, block_size, dst_host));
 
                 (
-                    c_src,
-                    c_src_center,
-                    c_dst,
-                    c_dst_center,
-                    Some((s_src, s_src_center, s_dst, s_dst_center)),
+                    vec![(src1_host, src1_center), (src2_host, src2_center)],
+                    dst_host,
+                    dst_center,
                     block_size,
                 )
             } else {
-                let (farm_host, market_host) = pick_far_node_pair(graph);
-                let farm_center =
-                    find_clear_facility_center(graph, farm_host, block_size, true, &placed_pads);
-                placed_pads.push((farm_center, block_size, farm_host));
-                let market_center =
-                    find_clear_facility_center(graph, market_host, block_size, false, &placed_pads);
-                (
-                    farm_host,
-                    farm_center,
-                    market_host,
-                    market_center,
-                    None,
-                    block_size,
-                )
+                let (src1_host, dst_host) = pick_far_node_pair(graph);
+                let src1_center =
+                    find_clear_facility_center(graph, src1_host, block_size, true, &placed_pads);
+                placed_pads.push((src1_center, block_size, src1_host));
+                let dst_center =
+                    find_clear_facility_center(graph, dst_host, block_size, false, &placed_pads);
+                (vec![(src1_host, src1_center)], dst_host, dst_center, block_size)
             }
         };
 
-        let mut circle_farm = LogisticsFacility {
-            id: 0,
-            name: "Circle Farm",
-            kind: FacilityKind::Source,
-            commodity: CommodityKind::Circle,
-            host_node: circle_farm_host,
-            host_position: graph.nodes[circle_farm_host].position,
-            block_center: circle_farm_center,
-            block_size,
-            inventory: initial_inv,
-            max_inventory: initial_cap,
-            production_rate: initial_prod,
-            production_accum: 0.0,
-            transfer_rate: base_loading_speed,
-            total_produced: initial_inv as u64,
-            total_delivered: 0,
-            activity_pulse: 0.0,
-            bays: (0..INITIAL_FACILITY_BAYS)
-                .map(|_| BaySlot::new(circle_farm_center, Vec2::Y))
-                .collect(),
-            distances_to_host: graph.distances_to(circle_farm_host),
-            upgrades: FacilityUpgrades::default(),
-        };
-        circle_farm.relayout_bays();
-
-        // Final destinations accept items immediately and hold no local storage inventory.
-        let mut circle_market = LogisticsFacility {
-            id: 1,
-            name: "Circle Market",
-            kind: FacilityKind::Destination,
-            commodity: CommodityKind::Circle,
-            host_node: circle_market_host,
-            host_position: graph.nodes[circle_market_host].position,
-            block_center: circle_market_center,
-            block_size,
-            inventory: 0,
-            max_inventory: 0,
-            production_rate: 0.0,
-            production_accum: 0.0,
-            transfer_rate: base_unloading_speed,
-            total_produced: 0,
-            total_delivered: 0,
-            activity_pulse: 0.0,
-            bays: (0..INITIAL_FACILITY_BAYS)
-                .map(|_| BaySlot::new(circle_market_center, Vec2::NEG_Y))
-                .collect(),
-            distances_to_host: graph.distances_to(circle_market_host),
-            upgrades: FacilityUpgrades::default(),
-        };
-        circle_market.relayout_bays();
-
-        let source_id = circle_farm.id;
-        let dest_id = circle_market.id;
-        let mut facilities = vec![circle_farm, circle_market];
-        let mut routes = vec![LogisticsRoute {
-            id: 0,
-            name: "Circle Farm -> Circle Market",
-            source_id,
-            dest_id,
-            commodity: CommodityKind::Circle,
-            base_truck_cost: 50,
-            trucks_purchased: 0,
-        }];
-
-        let mut square_source_id = None;
-        let mut square_dest_id = None;
-
-        if let Some((sq_farm_host, sq_farm_center, station_host, station_center)) = square_nodes {
-            let sq_src_id = facilities.len();
-            let mut square_farm = LogisticsFacility {
-                id: sq_src_id,
-                name: "Square Farm",
+        let mut facilities: Vec<LogisticsFacility> = Vec::with_capacity(src_hosts.len() + 1);
+        for (idx, &(host_node, block_center)) in src_hosts.iter().enumerate() {
+            let mut farm = LogisticsFacility {
+                id: idx,
+                name: source_facility_name(starting_commodity, idx + 1),
                 kind: FacilityKind::Source,
-                commodity: CommodityKind::Square,
-                host_node: sq_farm_host,
-                host_position: graph.nodes[sq_farm_host].position,
-                block_center: sq_farm_center,
+                commodity: starting_commodity,
+                host_node,
+                host_position: graph.nodes[host_node].position,
+                block_center,
                 block_size,
                 inventory: initial_inv,
                 max_inventory: initial_cap,
@@ -899,59 +864,74 @@ impl LogisticsWorld {
                 total_delivered: 0,
                 activity_pulse: 0.0,
                 bays: (0..INITIAL_FACILITY_BAYS)
-                    .map(|_| BaySlot::new(sq_farm_center, Vec2::Y))
+                    .map(|_| BaySlot::new(block_center, Vec2::Y))
                     .collect(),
-                distances_to_host: graph.distances_to(sq_farm_host),
+                distances_to_host: graph.distances_to(host_node),
                 upgrades: FacilityUpgrades::default(),
             };
-            square_farm.relayout_bays();
+            farm.relayout_bays();
+            facilities.push(farm);
+        }
 
-            let sq_dst_id = sq_src_id + 1;
-            let mut train_station = LogisticsFacility {
-                id: sq_dst_id,
-                name: "Train Station",
-                kind: FacilityKind::Destination,
-                commodity: CommodityKind::Square,
-                host_node: station_host,
-                host_position: graph.nodes[station_host].position,
-                block_center: station_center,
-                block_size,
-                inventory: 0,
-                max_inventory: 0,
-                production_rate: 0.0,
-                production_accum: 0.0,
-                transfer_rate: base_unloading_speed,
-                total_produced: 0,
-                total_delivered: 0,
-                activity_pulse: 0.0,
-                bays: (0..INITIAL_FACILITY_BAYS)
-                    .map(|_| BaySlot::new(station_center, Vec2::NEG_Y))
-                    .collect(),
-                distances_to_host: graph.distances_to(station_host),
-                upgrades: FacilityUpgrades::default(),
-            };
-            train_station.relayout_bays();
+        let dst_id = facilities.len();
+        let dest_name = destination_facility_name(starting_commodity).to_string();
+        // Final destinations accept items immediately and hold no local storage inventory.
+        let mut dest_fac = LogisticsFacility {
+            id: dst_id,
+            name: dest_name.clone(),
+            kind: FacilityKind::Destination,
+            commodity: starting_commodity,
+            host_node: dst_host,
+            host_position: graph.nodes[dst_host].position,
+            block_center: dst_center,
+            block_size,
+            inventory: 0,
+            max_inventory: 0,
+            production_rate: 0.0,
+            production_accum: 0.0,
+            transfer_rate: base_unloading_speed,
+            total_produced: 0,
+            total_delivered: 0,
+            activity_pulse: 0.0,
+            bays: (0..INITIAL_FACILITY_BAYS)
+                .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
+                .collect(),
+            distances_to_host: graph.distances_to(dst_host),
+            upgrades: FacilityUpgrades::default(),
+        };
+        dest_fac.relayout_bays();
+        facilities.push(dest_fac);
 
-            facilities.push(square_farm);
-            facilities.push(train_station);
-
-            let route_id = routes.len();
+        let base_truck_cost = match starting_commodity {
+            CommodityKind::Circle => 50,
+            CommodityKind::Square => 65,
+        };
+        let mut routes = Vec::with_capacity(src_hosts.len());
+        for (idx, _) in src_hosts.iter().enumerate() {
+            let route_name = format!("{} -> {}", facilities[idx].name, dest_name);
             routes.push(LogisticsRoute {
-                id: route_id,
-                name: "Square Farm -> Train Station",
-                source_id: sq_src_id,
-                dest_id: sq_dst_id,
-                commodity: CommodityKind::Square,
-                base_truck_cost: 65,
+                id: idx,
+                name: route_name,
+                source_id: idx,
+                dest_id: dst_id,
+                commodity: starting_commodity,
+                base_truck_cost,
                 trucks_purchased: 0,
             });
-            square_source_id = Some(sq_src_id);
-            square_dest_id = Some(sq_dst_id);
         }
+
+        let source_id = 0;
+        let dest_id = dst_id;
+        let (square_source_id, square_dest_id) = match starting_commodity {
+            CommodityKind::Square => (Some(source_id), Some(dest_id)),
+            CommodityKind::Circle => (None, None),
+        };
 
         Self {
             facilities,
             routes,
+            starting_commodity,
+            expansion_count: 0,
             source_id,
             dest_id,
             square_source_id,
@@ -967,6 +947,229 @@ impl LogisticsWorld {
             square_delivery_rate: DeliveryRateTracker::default(),
             cached_graph_revision: graph.geometry_revision,
         }
+    }
+
+    /// Returns the next commodity chain unlocked by expanding the map, or `None` once
+    /// all currently supported supply chains have been unlocked.
+    pub fn next_expansion_commodity(&self) -> Option<CommodityKind> {
+        if !self.has_commodity(CommodityKind::Square) {
+            Some(CommodityKind::Square)
+        } else if !self.has_commodity(CommodityKind::Circle) {
+            Some(CommodityKind::Circle)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when clicking the Expand control can still unlock a new region & chain.
+    #[inline]
+    pub fn can_expand(&self) -> bool {
+        self.next_expansion_commodity().is_some()
+    }
+
+    /// Unlocks a connected map region off the clearest perimeter expansion stub and places
+    /// 1 new Source (`<Commodity> Farm 1`) and 1 new Destination (`Circle Market` / `Train Station`)
+    /// connected by a new route starting at 0 trucks. Returns `false` if already expanded or no
+    /// clear region fits.
+    pub fn expand_for_region(&mut self, graph: &mut RoadGraph) -> bool {
+        let Some(new_commodity) = self.next_expansion_commodity() else {
+            return false;
+        };
+
+        let blocked_zones: Vec<BlockedFacilityZone> = self
+            .facilities
+            .iter()
+            .map(|f| BlockedFacilityZone {
+                center: f.block_center,
+                host_pos: f.host_position,
+                gate_pos: f.gate_center(),
+                half_size: f.block_size * 0.5,
+            })
+            .collect();
+
+        let expansion_salt = (self.expansion_count as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ graph.seed;
+
+        let mut best_plan = None;
+        for stub_idx in 0..graph.expansion_stubs.len() {
+            if let Some(plan) =
+                graph.try_plan_expansion_from_stub(stub_idx, &blocked_zones, expansion_salt)
+            {
+                let replace = best_plan
+                    .as_ref()
+                    .is_none_or(|b: &crate::road_graph::PlannedExpansion| {
+                        plan.clearance_score > b.clearance_score
+                    });
+                if replace {
+                    best_plan = Some(plan);
+                }
+            }
+        }
+
+        let Some(plan) = best_plan else {
+            return false;
+        };
+
+        let expanded = graph.apply_expansion(plan);
+        let block_size = self.facilities.first().map_or(70.0, |f| f.block_size);
+
+        let mut base_placed_pads: Vec<(Vec2, f32, NodeId)> = self
+            .facilities
+            .iter()
+            .map(|f| (f.block_center, f.block_size, f.host_node))
+            .collect();
+
+        // Pick two well-separated nodes inside the newly unlocked region (preferring the outer
+        // frontier nodes so pads never crowd the gateway junction or existing city).
+        let candidates: Vec<NodeId> = if expanded.new_nodes.len() >= 3 {
+            expanded.new_nodes[1..].to_vec()
+        } else {
+            expanded.new_nodes.clone()
+        };
+
+        let mut best_pair: Option<(NodeId, Vec2, NodeId, Vec2, f32)> = None;
+        for &u in &candidates {
+            let src_center =
+                find_clear_facility_center(graph, u, block_size, true, &base_placed_pads);
+            let mut with_src = base_placed_pads.clone();
+            with_src.push((src_center, block_size, u));
+
+            for &v in &candidates {
+                if u == v {
+                    continue;
+                }
+                let dst_center =
+                    find_clear_facility_center(graph, v, block_size, false, &with_src);
+                let pad_dist = src_center.distance(dst_center);
+                let min_pair_sep = block_size * 1.42 + 12.0;
+                if pad_dist < min_pair_sep {
+                    continue;
+                }
+                let frontier_bonus = if expanded
+                    .new_nodes
+                    .len()
+                    >= 5
+                    && (u == expanded.new_nodes[3] || u == expanded.new_nodes[4])
+                    && (v == expanded.new_nodes[3] || v == expanded.new_nodes[4])
+                {
+                    40.0
+                } else {
+                    0.0
+                };
+                let score = pad_dist + frontier_bonus;
+                if best_pair
+                    .as_ref()
+                    .is_none_or(|(_, _, _, _, best_s)| score > *best_s)
+                {
+                    best_pair = Some((u, src_center, v, dst_center, score));
+                }
+            }
+        }
+
+        let (src_host, src_center, dst_host, dst_center) =
+            if let Some((u, sc, v, dc, _)) = best_pair {
+                (u, sc, v, dc)
+            } else {
+                let u = *candidates.last().unwrap_or(&0);
+                let v = *candidates.first().unwrap_or(&0);
+                let sc =
+                    find_clear_facility_center(graph, u, block_size, true, &base_placed_pads);
+                base_placed_pads.push((sc, block_size, u));
+                let dc =
+                    find_clear_facility_center(graph, v, block_size, false, &base_placed_pads);
+                (u, sc, v, dc)
+            };
+
+        let existing_same_commodity_sources = self.sources_for(new_commodity).len();
+        let src_name = source_facility_name(new_commodity, existing_same_commodity_sources + 1);
+        let dst_name = destination_facility_name(new_commodity).to_string();
+        let initial_cap = self.storage_capacities[0];
+        let initial_inv = initial_cap.min(4);
+        let initial_prod = self.production_speeds[0];
+
+        let new_src_id = self.facilities.len();
+        let mut new_src = LogisticsFacility {
+            id: new_src_id,
+            name: src_name.clone(),
+            kind: FacilityKind::Source,
+            commodity: new_commodity,
+            host_node: src_host,
+            host_position: graph.nodes[src_host].position,
+            block_center: src_center,
+            block_size,
+            inventory: initial_inv,
+            max_inventory: initial_cap,
+            production_rate: initial_prod,
+            production_accum: 0.0,
+            transfer_rate: self.base_loading_speed,
+            total_produced: initial_inv as u64,
+            total_delivered: 0,
+            activity_pulse: 0.0,
+            bays: (0..INITIAL_FACILITY_BAYS)
+                .map(|_| BaySlot::new(src_center, Vec2::Y))
+                .collect(),
+            distances_to_host: Vec::new(),
+            upgrades: FacilityUpgrades::default(),
+        };
+        new_src.relayout_bays();
+
+        let new_dst_id = new_src_id + 1;
+        let mut new_dst = LogisticsFacility {
+            id: new_dst_id,
+            name: dst_name.clone(),
+            kind: FacilityKind::Destination,
+            commodity: new_commodity,
+            host_node: dst_host,
+            host_position: graph.nodes[dst_host].position,
+            block_center: dst_center,
+            block_size,
+            inventory: 0,
+            max_inventory: 0,
+            production_rate: 0.0,
+            production_accum: 0.0,
+            transfer_rate: self.base_unloading_speed,
+            total_produced: 0,
+            total_delivered: 0,
+            activity_pulse: 0.0,
+            bays: (0..INITIAL_FACILITY_BAYS)
+                .map(|_| BaySlot::new(dst_center, Vec2::NEG_Y))
+                .collect(),
+            distances_to_host: Vec::new(),
+            upgrades: FacilityUpgrades::default(),
+        };
+        new_dst.relayout_bays();
+
+        self.facilities.push(new_src);
+        self.facilities.push(new_dst);
+
+        let route_id = self.routes.len();
+        let base_truck_cost = match new_commodity {
+            CommodityKind::Circle => 50,
+            CommodityKind::Square => 65,
+        };
+        self.routes.push(LogisticsRoute {
+            id: route_id,
+            name: format!("{src_name} -> {dst_name}"),
+            source_id: new_src_id,
+            dest_id: new_dst_id,
+            commodity: new_commodity,
+            base_truck_cost,
+            trucks_purchased: 0,
+        });
+
+        if new_commodity == CommodityKind::Square {
+            self.square_source_id.get_or_insert(new_src_id);
+            self.square_dest_id.get_or_insert(new_dst_id);
+        }
+
+        for fac in &mut self.facilities {
+            fac.distances_to_host = graph.distances_to(fac.host_node);
+        }
+        self.expansion_count = self.expansion_count.saturating_add(1);
+        self.cached_graph_revision = graph.geometry_revision;
+        true
     }
 
     /// Applies updated Cheats settings live to active facilities while preserving
@@ -1016,11 +1219,13 @@ impl LogisticsWorld {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn source(&self) -> &LogisticsFacility {
         &self.facilities[self.source_id]
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn destination(&self) -> &LogisticsFacility {
         &self.facilities[self.dest_id]
     }
@@ -1030,12 +1235,35 @@ impl LogisticsWorld {
         self.cached_graph_revision = revision;
     }
 
+    /// Returns all active Source facilities producing `commodity`, in facility order.
+    pub fn sources_for(&self, commodity: CommodityKind) -> Vec<&LogisticsFacility> {
+        self.facilities
+            .iter()
+            .filter(|f| f.kind == FacilityKind::Source && f.commodity == commodity)
+            .collect()
+    }
+
+    /// Returns the Destination facility receiving `commodity`, if unlocked.
+    pub fn destination_for(&self, commodity: CommodityKind) -> Option<&LogisticsFacility> {
+        self.facilities
+            .iter()
+            .find(|f| f.kind == FacilityKind::Destination && f.commodity == commodity)
+    }
+
+    /// Returns whether `commodity`'s supply chain is present on the map.
     #[inline]
+    pub fn has_commodity(&self, commodity: CommodityKind) -> bool {
+        self.destination_for(commodity).is_some()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
     pub fn square_source(&self) -> Option<&LogisticsFacility> {
         self.square_source_id.and_then(|id| self.facilities.get(id))
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn square_destination(&self) -> Option<&LogisticsFacility> {
         self.square_dest_id.and_then(|id| self.facilities.get(id))
     }
@@ -1098,21 +1326,17 @@ impl LogisticsWorld {
         if graph.is_procedural {
             return false;
         }
-        if c == 0 && r == 0 {
-            return true;
-        }
-        if c == (graph.grid_cols as isize - 2) && r == (graph.grid_rows as isize - 2) {
-            return true;
-        }
-        if self.square_source_id.is_some() {
-            if c == (graph.grid_cols as isize - 2) && r == 0 {
-                return true;
-            }
-            if c == 0 && r == (graph.grid_rows as isize - 2) {
-                return true;
-            }
-        }
-        false
+        let spacing = graph.block_spacing;
+        let origin_x = -0.5 * (graph.grid_cols - 1) as f32 * spacing;
+        let origin_y = -0.5 * (graph.grid_rows - 1) as f32 * spacing;
+        let block_center = Vec2::new(
+            origin_x + (c as f32 + 0.5) * spacing,
+            origin_y + (r as f32 + 0.5) * spacing,
+        );
+        let threshold_sq = (spacing * 0.35).powi(2);
+        self.facilities
+            .iter()
+            .any(|f| f.block_center.distance_squared(block_center) < threshold_sq)
     }
 
     /// Hit-tests `world_pos` against every Source/Destination building footprint
@@ -1419,65 +1643,48 @@ fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
     }
 }
 
-/// Selects four distinct, well-separated nodes `(circle_src, circle_dst, square_src, square_dst)`
-/// across `graph`, giving both supply chains cross-city routes and keeping all pads separated.
-fn pick_four_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId, NodeId) {
-    let (c_src, c_dst) = pick_far_node_pair(graph);
+/// Selects three distinct, well-separated nodes `(src1_node, src2_node, dest_node)`
+/// across `graph`, giving both identical Level 1 sources independent cross-city routes to the destination.
+fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
+    let (src1, dst) = pick_far_node_pair(graph);
     let n = graph.nodes.len();
-    if n < 4 {
-        return (c_src, c_dst, c_src, c_dst);
+    if n < 3 {
+        return (src1, src1, dst);
     }
 
-    let all_dists: Vec<Vec<u32>> = (0..n).map(|t| graph.distances_to(t)).collect();
-    let c_src_pos = graph.nodes[c_src].position;
-    let c_dst_pos = graph.nodes[c_dst].position;
+    let dists_to_dst = graph.distances_to(dst);
+    let src1_pos = graph.nodes[src1].position;
+    let dst_pos = graph.nodes[dst].position;
 
-    let mut best_sq = (0usize, 1usize);
+    let mut best_src2 = (0..n).find(|&i| i != src1 && i != dst).unwrap_or(src1);
     let mut best_score = f32::NEG_INFINITY;
 
     for u in 0..n {
-        if u == c_src || u == c_dst {
+        if u == src1 || u == dst {
+            continue;
+        }
+        let hops = dists_to_dst[u];
+        if hops == u32::MAX {
             continue;
         }
         let pu = graph.nodes[u].position;
-        let du_c = pu.distance(c_src_pos).min(pu.distance(c_dst_pos));
+        let dist_dst = pu.distance(dst_pos);
+        let dist_src1 = pu.distance(src1_pos);
+        let min_sep = dist_dst.min(dist_src1);
+        let crowd_penalty = if min_sep < 82.0 {
+            (82.0 - min_sep) * 30.0
+        } else {
+            0.0
+        };
 
-        for v in 0..n {
-            if v == u || v == c_src || v == c_dst {
-                continue;
-            }
-            let hops = all_dists[v][u];
-            if hops == u32::MAX {
-                continue;
-            }
-            let pv = graph.nodes[v].position;
-            let dv_c = pv.distance(c_src_pos).min(pv.distance(c_dst_pos));
-            let min_c_sep = du_c.min(dv_c);
-            let euclid = pu.distance(pv);
-
-            // Strongly prefer nodes at least 85m away from Circle endpoints so 70x70 pads
-            // never crowd around the same junction, and lightly favor perimeter Train Stations.
-            let crowd_penalty = if min_c_sep < 85.0 {
-                (85.0 - min_c_sep) * 28.0
-            } else {
-                0.0
-            };
-            let station_perimeter_bonus = if !graph.nodes[v].expansion_stubs.is_empty() {
-                45.0
-            } else {
-                0.0
-            };
-
-            let score = hops as f32 * 1000.0 + euclid + 0.45 * min_c_sep + station_perimeter_bonus
-                - crowd_penalty;
-            if score > best_score {
-                best_score = score;
-                best_sq = (u, v);
-            }
+        let score = hops as f32 * 500.0 + dist_dst * 0.75 + dist_src1 * 0.65 - crowd_penalty;
+        if score > best_score {
+            best_score = score;
+            best_src2 = u;
         }
     }
 
-    (c_src, c_dst, best_sq.0, best_sq.1)
+    (src1, best_src2, dst)
 }
 
 /// Searches around `host_node` for an oriented facility pad center and driveway clear of all
@@ -1590,6 +1797,12 @@ fn find_clear_facility_center(
         let gate_pos = center - dir * half;
         let dw_start = host_pos + dir * (host_r + 12.0);
         if dw_start.distance_squared(gate_pos) > 1.0 {
+            for &(oc, osize, _) in placed_pads {
+                let min_pad_r = osize * 0.5 * 1.42 + 8.0;
+                if point_segment_dist_sq(oc, dw_start, gate_pos) < min_pad_r * min_pad_r {
+                    return false;
+                }
+            }
             for (nid, node) in graph.nodes.iter().enumerate() {
                 if nid == host_node {
                     continue;
@@ -1840,24 +2053,43 @@ mod tests {
     }
 
     #[test]
-    fn city_world_places_circle_and_square_facilities_without_overlap_and_tracks_squares() {
+    fn city_world_places_level1_dual_sources_and_expands_into_second_chain() {
         for seed_name in ["harbor-7", "tokyo-99", "river-42", "delta-1", "cedar-42"] {
             let mut graph = RoadGraph::new_organic(hash_seed(seed_name), 1);
             let mut world = LogisticsWorld::new_city(&graph);
-            assert_eq!(world.facilities.len(), 4);
+            assert_eq!(world.facilities.len(), 3);
             assert_eq!(world.routes.len(), 2);
+            assert!(world.can_expand());
+
+            let start_kind = world.starting_commodity;
+            let srcs = world.sources_for(start_kind);
+            assert_eq!(srcs.len(), 2);
+            assert_eq!(srcs[0].name, source_facility_name(start_kind, 1));
+            assert_eq!(srcs[1].name, source_facility_name(start_kind, 2));
+            let dst = world.destination_for(start_kind).unwrap();
+            assert_eq!(dst.name, destination_facility_name(start_kind));
+            assert_eq!(world.routes_for_facility(dst.id).len(), 2);
+
+            assert!(
+                world.expand_for_region(&mut graph),
+                "Seed {seed_name} failed to expand"
+            );
+            assert_eq!(world.facilities.len(), 5);
+            assert_eq!(world.routes.len(), 3);
+            assert!(!world.can_expand());
+            assert!(!world.expand_for_region(&mut graph));
 
             let sq_farm_id = world.square_source_id.unwrap();
             let station_id = world.square_dest_id.unwrap();
             let sq_farm = &world.facilities[sq_farm_id];
             let station = &world.facilities[station_id];
-            assert_eq!(sq_farm.name, "Square Farm");
+            assert_eq!(sq_farm.name, "Square Farm 1");
             assert_eq!(sq_farm.commodity, CommodityKind::Square);
             assert_eq!(station.name, "Train Station");
             assert_eq!(station.commodity, CommodityKind::Square);
             assert_eq!(station.kind, FacilityKind::Destination);
 
-            // All 4 host nodes are distinct and mutually reachable; no two pads overlap.
+            // All 5 host nodes are distinct and mutually reachable; no two pads overlap.
             let mut hosts = Vec::new();
             for (i, fi) in world.facilities.iter().enumerate() {
                 assert!(!hosts.contains(&fi.host_node));
@@ -1891,6 +2123,34 @@ mod tests {
             assert!(world.buy_upgrade(station_id, NodeUpgradeKind::SalePayout, &mut graph));
             assert_eq!(world.payout_per_square, BASE_SQUARE_PAYOUT + 5);
         }
+    }
+
+    #[test]
+    fn level1_starting_chain_varies_across_seeds_and_expands_cleanly_on_many_maps() {
+        let mut saw_circle_start = false;
+        let mut saw_square_start = false;
+
+        for i in 0..80u64 {
+            let seed = hash_seed(&format!("level-var-{i}"));
+            let mut graph = RoadGraph::new_organic(seed, 1);
+            let mut world = LogisticsWorld::new_city(&graph);
+            match world.starting_commodity {
+                CommodityKind::Circle => saw_circle_start = true,
+                CommodityKind::Square => saw_square_start = true,
+            }
+
+            assert!(
+                world.expand_for_region(&mut graph),
+                "Map seed index {i} failed to expand"
+            );
+            assert!(world.has_commodity(CommodityKind::Circle));
+            assert!(world.has_commodity(CommodityKind::Square));
+            assert_eq!(world.routes.len(), 3);
+            assert_eq!(world.routes[2].trucks_purchased, 0);
+        }
+
+        assert!(saw_circle_start, "Expected some seeds to start with Circle");
+        assert!(saw_square_start, "Expected some seeds to start with Square");
     }
 
     #[test]
@@ -1939,24 +2199,24 @@ mod tests {
         let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         let mut world = LogisticsWorld::new_city(&graph);
         world.credits = 5000;
-        let circle_src = world.source_id;
-        let square_src = world.square_source_id.unwrap();
+        let farm1 = world.source_id;
+        let farm2 = world.sources_for(world.starting_commodity)[1].id;
 
-        // Both Circle Farm and Square Farm start at Level 1 (1.15/s).
-        assert!((world.facilities[circle_src].production_rate - 1.15).abs() < 1e-5);
-        assert!((world.facilities[square_src].production_rate - 1.15).abs() < 1e-5);
+        // Both Circle Farms start at Level 1 (1.15/s).
+        assert!((world.facilities[farm1].production_rate - 1.15).abs() < 1e-5);
+        assert!((world.facilities[farm2].production_rate - 1.15).abs() < 1e-5);
 
-        // Upgrade Circle Farm through Levels 2, 3, and 4 -> [1.65, 2.15, 2.65], capped at Level 4.
-        assert!(world.buy_upgrade(circle_src, NodeUpgradeKind::ProductionSpeed, &mut graph));
-        assert!((world.facilities[circle_src].production_rate - 1.65).abs() < 1e-5);
-        assert!(world.buy_upgrade(circle_src, NodeUpgradeKind::ProductionSpeed, &mut graph));
-        assert!((world.facilities[circle_src].production_rate - 2.15).abs() < 1e-5);
-        assert!(world.buy_upgrade(circle_src, NodeUpgradeKind::ProductionSpeed, &mut graph));
-        assert!((world.facilities[circle_src].production_rate - 2.65).abs() < 1e-5);
-        assert!(!world.buy_upgrade(circle_src, NodeUpgradeKind::ProductionSpeed, &mut graph));
+        // Upgrade Farm 1 through Levels 2, 3, and 4 -> [1.65, 2.15, 2.65], capped at Level 4.
+        assert!(world.buy_upgrade(farm1, NodeUpgradeKind::ProductionSpeed, &mut graph));
+        assert!((world.facilities[farm1].production_rate - 1.65).abs() < 1e-5);
+        assert!(world.buy_upgrade(farm1, NodeUpgradeKind::ProductionSpeed, &mut graph));
+        assert!((world.facilities[farm1].production_rate - 2.15).abs() < 1e-5);
+        assert!(world.buy_upgrade(farm1, NodeUpgradeKind::ProductionSpeed, &mut graph));
+        assert!((world.facilities[farm1].production_rate - 2.65).abs() < 1e-5);
+        assert!(!world.buy_upgrade(farm1, NodeUpgradeKind::ProductionSpeed, &mut graph));
 
         let offer = world
-            .upgrade_offers(circle_src)
+            .upgrade_offers(farm1)
             .into_iter()
             .find(|o| o.kind == NodeUpgradeKind::ProductionSpeed)
             .unwrap();
@@ -1964,14 +2224,14 @@ mod tests {
         assert_eq!(offer.max_level, Some(4));
         assert!(offer.is_maxed());
 
-        // Apply custom per-level speeds live: Square Farm (Level 1) gets index 0, Circle Farm (Level 4) gets index 3.
+        // Apply custom per-level speeds live: Farm 2 (Level 1) gets index 0, Farm 1 (Level 4) gets index 3.
         world.apply_cheats_tuning(
             DEFAULT_STORAGE_CAPACITIES,
             [0.85, 1.50, 2.40, 4.25],
             DEFAULT_BASE_LOADING_SPEED,
             DEFAULT_BASE_UNLOADING_SPEED,
         );
-        assert!((world.facilities[square_src].production_rate - 0.85).abs() < 1e-5);
-        assert!((world.facilities[circle_src].production_rate - 4.25).abs() < 1e-5);
+        assert!((world.facilities[farm2].production_rate - 0.85).abs() < 1e-5);
+        assert!((world.facilities[farm1].production_rate - 4.25).abs() < 1e-5);
     }
 }

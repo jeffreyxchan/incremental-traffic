@@ -8,6 +8,7 @@ use crate::logistics::{
     DEFAULT_STORAGE_CAPACITIES, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED,
     MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
+use crate::vehicle::{clamp_truck_speed, DEFAULT_TRUCK_SPEED, MAX_TRUCK_SPEED, MIN_TRUCK_SPEED};
 
 /// Minimum configurable mouse scroll zoom sensitivity multiplier.
 pub const MIN_SCROLL_SENSITIVITY: f32 = 0.10;
@@ -19,6 +20,8 @@ pub const DEFAULT_SCROLL_SENSITIVITY: f32 = 1.00;
 const SENSITIVITY_STEP: f32 = 0.10;
 /// Step delta applied by the `-` / `+` buttons on loading/unloading speed sliders.
 const TRANSFER_SPEED_STEP: f32 = 0.10;
+/// Step delta applied by `-` / `+` on the Truck Speed slider (m/s).
+const TRUCK_SPEED_STEP: f32 = 0.50;
 /// Fine step delta applied by `-` / `+` on Farm item generation speed cells (items/sec).
 const PRODUCTION_SPEED_FINE_STEP: f32 = 0.05;
 /// Coarse step delta applied by `-0.5` / `+0.5` on Farm item generation speed cells (items/sec).
@@ -46,6 +49,8 @@ pub struct GameSettings {
     pub base_loading_speed: f32,
     /// Configurable base Market bay unloading speed (circles/sec).
     pub base_unloading_speed: f32,
+    /// Configurable travel speed for delivery trucks (meters/second).
+    pub truck_speed: f32,
 }
 
 impl Default for GameSettings {
@@ -57,6 +62,7 @@ impl Default for GameSettings {
             production_speeds: DEFAULT_PRODUCTION_SPEEDS,
             base_loading_speed: DEFAULT_BASE_LOADING_SPEED,
             base_unloading_speed: DEFAULT_BASE_UNLOADING_SPEED,
+            truck_speed: DEFAULT_TRUCK_SPEED,
         }
     }
 }
@@ -140,12 +146,23 @@ impl GameSettings {
         self.set_base_unloading_speed(snapped);
     }
 
+    pub fn set_truck_speed(&mut self, value: f32) {
+        self.truck_speed = clamp_truck_speed(value);
+    }
+
+    pub fn adjust_truck_speed(&mut self, delta: f32) {
+        let raw = self.truck_speed + delta;
+        let snapped = (raw * 10.0).round() / 10.0;
+        self.set_truck_speed(snapped);
+    }
+
     pub fn reset_cheats(&mut self) {
         self.cheat_money_key = DEFAULT_CHEAT_MONEY_KEY;
         self.storage_capacities = DEFAULT_STORAGE_CAPACITIES;
         self.production_speeds = DEFAULT_PRODUCTION_SPEEDS;
         self.base_loading_speed = DEFAULT_BASE_LOADING_SPEED;
         self.base_unloading_speed = DEFAULT_BASE_UNLOADING_SPEED;
+        self.truck_speed = DEFAULT_TRUCK_SPEED;
     }
 
     #[inline]
@@ -159,6 +176,7 @@ impl GameSettings {
                 .all(|(a, b)| (a - b).abs() < 0.005)
             && (self.base_loading_speed - DEFAULT_BASE_LOADING_SPEED).abs() < 0.005
             && (self.base_unloading_speed - DEFAULT_BASE_UNLOADING_SPEED).abs() < 0.005
+            && (self.truck_speed - DEFAULT_TRUCK_SPEED).abs() < 0.05
     }
 }
 
@@ -259,6 +277,12 @@ struct PopupLayout {
     unloading_plus_button: Rect,
     unloading_slider_track: Rect,
     unloading_slider_hit: Rect,
+    // Cheats tab: Truck Travel Speed
+    truck_speed_card: Rect,
+    truck_minus_button: Rect,
+    truck_plus_button: Rect,
+    truck_slider_track: Rect,
+    truck_slider_hit: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +290,7 @@ enum ActiveSlider {
     ScrollSensitivity,
     LoadingSpeed,
     UnloadingSpeed,
+    TruckSpeed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +300,7 @@ enum HeldStepper {
     Production { level_idx: usize, step_hundredths: i32 },
     LoadingSpeed(i8),
     UnloadingSpeed(i8),
+    TruckSpeed(i8),
 }
 
 /// Interactive tabbed settings popup controller.
@@ -498,6 +524,15 @@ impl SettingsMenu {
                         );
                         settings.set_base_unloading_speed(value);
                     }
+                    ActiveSlider::TruckSpeed => {
+                        let value = slider_x_to_range(
+                            mouse.x,
+                            layout.truck_slider_track,
+                            MIN_TRUCK_SPEED,
+                            MAX_TRUCK_SPEED,
+                        );
+                        settings.set_truck_speed(value);
+                    }
                 }
             }
         }
@@ -647,6 +682,23 @@ impl SettingsMenu {
                                 MAX_TRANSFER_SPEED,
                             );
                             settings.set_base_unloading_speed(value);
+                        } else if layout.truck_minus_button.contains(mouse) {
+                            let stepper = HeldStepper::TruckSpeed(-1);
+                            apply_stepper(settings, stepper);
+                            self.held_stepper = Some((stepper, 0.0, 0.0));
+                        } else if layout.truck_plus_button.contains(mouse) {
+                            let stepper = HeldStepper::TruckSpeed(1);
+                            apply_stepper(settings, stepper);
+                            self.held_stepper = Some((stepper, 0.0, 0.0));
+                        } else if layout.truck_slider_hit.contains(mouse) {
+                            self.active_slider = Some(ActiveSlider::TruckSpeed);
+                            let value = slider_x_to_range(
+                                mouse.x,
+                                layout.truck_slider_track,
+                                MIN_TRUCK_SPEED,
+                                MAX_TRUCK_SPEED,
+                            );
+                            settings.set_truck_speed(value);
                         } else {
                             let mut handled = false;
                             for (level_idx, row) in layout.storage_levels.iter().enumerate() {
@@ -1818,6 +1870,73 @@ impl SettingsMenu {
             amber,
         );
 
+        // --- Card 5: Truck Travel Speed ---
+        let truck_card = layout.truck_speed_card;
+        let truck_accent = Color::new(0.42, 0.80, 1.0, 1.0);
+        draw_card_box(truck_card);
+        draw_text(
+            "Truck Travel Speed",
+            truck_card.x + 16.0,
+            truck_card.y + 23.0,
+            18.0,
+            title_color,
+        );
+        draw_text(
+            format!(
+                "Single speed for all trucks ({:.1} - {:.1} m/s; tick mark = default).",
+                MIN_TRUCK_SPEED, MAX_TRUCK_SPEED
+            ),
+            truck_card.x + 16.0,
+            truck_card.y + 41.0,
+            13.5,
+            muted_color,
+        );
+        draw_text(
+            format!("(Def: {:.1} m/s)", DEFAULT_TRUCK_SPEED),
+            truck_card.x + 16.0,
+            truck_card.y + 65.0,
+            13.0,
+            Color::new(0.56, 0.64, 0.74, 1.0),
+        );
+        let truck_badge = Rect::new(
+            truck_card.x + truck_card.w - 16.0 - 94.0,
+            truck_card.y + 50.0,
+            94.0,
+            21.0,
+        );
+        draw_value_badge(
+            truck_badge,
+            &format!("{:.1} m/s", settings.truck_speed),
+            truck_accent,
+            14.5,
+        );
+
+        draw_step_button(
+            layout.truck_minus_button,
+            false,
+            settings.truck_speed > MIN_TRUCK_SPEED + 0.05,
+            content_mouse,
+            truck_accent,
+            muted_color,
+        );
+        draw_step_button(
+            layout.truck_plus_button,
+            true,
+            settings.truck_speed < MAX_TRUCK_SPEED - 0.05,
+            content_mouse,
+            truck_accent,
+            muted_color,
+        );
+        draw_slider_widget(
+            layout.truck_slider_track,
+            layout.truck_slider_hit,
+            range_to_slider_t(settings.truck_speed, MIN_TRUCK_SPEED, MAX_TRUCK_SPEED),
+            range_to_slider_t(DEFAULT_TRUCK_SPEED, MIN_TRUCK_SPEED, MAX_TRUCK_SPEED),
+            self.active_slider == Some(ActiveSlider::TruckSpeed),
+            content_mouse,
+            truck_accent,
+        );
+
         {
             let gl = unsafe { get_internal_gl() };
             gl.quad_gl.scissor(None);
@@ -1902,6 +2021,9 @@ fn apply_stepper(settings: &mut GameSettings, stepper: HeldStepper) {
         HeldStepper::UnloadingSpeed(dir) => {
             settings.adjust_base_unloading_speed(dir as f32 * TRANSFER_SPEED_STEP);
         }
+        HeldStepper::TruckSpeed(dir) => {
+            settings.adjust_truck_speed(dir as f32 * TRUCK_SPEED_STEP);
+        }
     }
 }
 
@@ -1947,6 +2069,13 @@ fn stepper_rect(layout: &PopupLayout, stepper: HeldStepper) -> Rect {
                 layout.unloading_minus_button
             } else {
                 layout.unloading_plus_button
+            }
+        }
+        HeldStepper::TruckSpeed(dir) => {
+            if dir < 0 {
+                layout.truck_minus_button
+            } else {
+                layout.truck_plus_button
             }
         }
     }
@@ -2375,8 +2504,16 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
     let storage_h = 130.0;
     let production_h = 130.0;
     let speed_h = 172.0;
-    let cheats_total_h =
-        money_h + card_gap + storage_h + card_gap + production_h + card_gap + speed_h;
+    let truck_h = 108.0;
+    let cheats_total_h = money_h
+        + card_gap
+        + storage_h
+        + card_gap
+        + production_h
+        + card_gap
+        + speed_h
+        + card_gap
+        + truck_h;
     let cheats_max_scroll = (cheats_total_h - cheats_viewport.h).max(0.0);
     let clamped_scroll = cheats_scroll.clamp(0.0, cheats_max_scroll);
 
@@ -2576,6 +2713,41 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
         speed_btn_size + 8.0,
     );
 
+    // Cheats tab Card 5: Truck Travel Speed
+    let truck_speed_card = Rect::new(
+        card_x,
+        speed_card.y + speed_card.h + card_gap,
+        card_w,
+        truck_h,
+    );
+    let truck_row_y = truck_speed_card.y + 74.0;
+    let truck_minus_button = Rect::new(
+        truck_speed_card.x + 16.0,
+        truck_row_y,
+        speed_btn_size,
+        speed_btn_size,
+    );
+    let truck_plus_button = Rect::new(
+        truck_speed_card.x + truck_speed_card.w - 16.0 - speed_btn_size,
+        truck_row_y,
+        speed_btn_size,
+        speed_btn_size,
+    );
+    let truck_track_x = truck_minus_button.x + truck_minus_button.w + 12.0;
+    let truck_track_w = (truck_plus_button.x - 12.0 - truck_track_x).max(40.0);
+    let truck_slider_track = Rect::new(
+        truck_track_x,
+        truck_row_y + (speed_btn_size - speed_track_h) * 0.5,
+        truck_track_w,
+        speed_track_h,
+    );
+    let truck_slider_hit = Rect::new(
+        truck_track_x - 8.0,
+        truck_row_y - 4.0,
+        truck_track_w + 16.0,
+        speed_btn_size + 8.0,
+    );
+
     PopupLayout {
         hud_button,
         popup,
@@ -2611,6 +2783,11 @@ fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
         unloading_plus_button,
         unloading_slider_track,
         unloading_slider_hit,
+        truck_speed_card,
+        truck_minus_button,
+        truck_plus_button,
+        truck_slider_track,
+        truck_slider_hit,
     }
 }
 
@@ -2716,12 +2893,23 @@ mod tests {
         settings.set_base_unloading_speed(20.0);
         assert!((settings.base_unloading_speed - MAX_TRANSFER_SPEED).abs() < 1e-6);
 
+        assert!((settings.truck_speed - DEFAULT_TRUCK_SPEED).abs() < 1e-6);
+        settings.set_truck_speed(0.2);
+        assert!((settings.truck_speed - MIN_TRUCK_SPEED).abs() < 1e-6);
+        settings.set_truck_speed(99.0);
+        assert!((settings.truck_speed - MAX_TRUCK_SPEED).abs() < 1e-6);
+        settings.set_truck_speed(15.0);
+        settings.adjust_truck_speed(-0.5);
+        assert!((settings.truck_speed - 14.5).abs() < 1e-5);
+        assert!(!settings.is_cheats_default());
+
         settings.reset_cheats();
         assert_eq!(settings.cheat_money_key, KeyCode::M);
         assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
         assert_eq!(settings.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
         assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
         assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
+        assert!((settings.truck_speed - DEFAULT_TRUCK_SPEED).abs() < 1e-6);
         assert!(settings.is_cheats_default());
     }
 
@@ -2832,11 +3020,11 @@ mod tests {
             assert!(row.add_step_button.x + row.add_step_button.w < row.add_half_button.x);
         }
 
-        // Scrolling to max reveals Bay Loading & Unloading Speed cleanly inside the viewport.
+        // Scrolling to max reveals Bay Loading/Unloading Speed and Truck Speed cleanly inside the viewport.
         let scrolled = compute_layout(1280.0, 800.0, layout.cheats_max_scroll);
         assert!(scrolled.speed_card.y >= scrolled.cheats_viewport.y - 0.5);
         assert!(
-            scrolled.speed_card.y + scrolled.speed_card.h
+            scrolled.truck_speed_card.y + scrolled.truck_speed_card.h
                 <= scrolled.cheats_viewport.y + scrolled.cheats_viewport.h + 0.5
         );
         assert!(scrolled
@@ -2851,6 +3039,12 @@ mod tests {
         assert!(scrolled
             .speed_card
             .contains(scrolled.unloading_plus_button.point()));
+        assert!(scrolled
+            .truck_speed_card
+            .contains(scrolled.truck_minus_button.point()));
+        assert!(scrolled
+            .truck_speed_card
+            .contains(scrolled.truck_plus_button.point()));
         assert!(
             scrolled.scrollbar_thumb.y + scrolled.scrollbar_thumb.h
                 <= scrolled.scrollbar_track.y + scrolled.scrollbar_track.h + 0.5

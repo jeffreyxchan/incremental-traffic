@@ -128,8 +128,20 @@ const AMBIENT_PRESETS: [FleetPreset; 5] = [
 const TRUCK_COLOR: [f32; 4] = [0.95, 0.96, 0.98, 1.0];
 const TRUCK_LENGTH: f32 = 7.4;
 const TRUCK_WIDTH: f32 = 2.45;
-const TRUCK_TARGET_SPEED: f32 = 13.8;
+pub const DEFAULT_TRUCK_SPEED: f32 = 13.8;
+pub const MIN_TRUCK_SPEED: f32 = 2.0;
+pub const MAX_TRUCK_SPEED: f32 = 30.0;
 pub const TRUCK_MAX_LOAD: u32 = 5;
+
+/// Clamps a configured truck speed into valid finite `[MIN_TRUCK_SPEED, MAX_TRUCK_SPEED]` bounds.
+#[inline]
+pub fn clamp_truck_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(MIN_TRUCK_SPEED, MAX_TRUCK_SPEED)
+    } else {
+        DEFAULT_TRUCK_SPEED
+    }
+}
 
 /// Round-trip state machine for a delivery truck hauling shapes between Source and Destination.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -371,6 +383,7 @@ pub struct TrafficSimulation {
     pub idm: IdmParams,
     pub tick_count: u64,
     pub total_trips_completed: u64,
+    pub truck_speed: f32,
     rng: DeterministicRng,
     /// Flattened `(road_id, lane_index) -> sorted list of (distance, vehicle_idx)` rebuilt each tick.
     lane_offsets: Vec<usize>,
@@ -392,6 +405,7 @@ impl TrafficSimulation {
             idm: IdmParams::default(),
             tick_count: 0,
             total_trips_completed: 0,
+            truck_speed: DEFAULT_TRUCK_SPEED,
             rng: DeterministicRng::new(seed),
             lane_offsets: Vec::new(),
             lane_buckets: Vec::new(),
@@ -410,7 +424,18 @@ impl TrafficSimulation {
         self.rng.state()
     }
 
-    /// Spawns a mixed fleet of `truck_count` Circle delivery trucks (doing Farm <-> Market
+    /// Updates the configured delivery truck target speed live for both existing and future trucks.
+    pub fn set_truck_speed(&mut self, speed: f32) {
+        let clamped = clamp_truck_speed(speed);
+        self.truck_speed = clamped;
+        for v in &mut self.vehicles {
+            if matches!(v.role, VehicleRole::DeliveryTruck(_)) {
+                v.target_speed = clamped;
+            }
+        }
+    }
+
+    /// Spawns a mixed fleet of `truck_count` delivery trucks (doing Source <-> Destination
     /// round trips) and `ambient_count` city commuters distributed safely across all lanes.
     pub fn spawn_mixed_fleet(
         &mut self,
@@ -451,7 +476,7 @@ impl TrafficSimulation {
                         current_speed: 0.0,
                         length: TRUCK_LENGTH,
                         width: TRUCK_WIDTH,
-                        target_speed: TRUCK_TARGET_SPEED,
+                        target_speed: self.truck_speed,
                         color: TRUCK_COLOR,
                         brake_intensity: 0.0,
                         next_route: None,
@@ -574,9 +599,9 @@ impl TrafficSimulation {
                         0
                     };
                     let target_fid = if heading_to_dest { dest_id } else { source_id };
-                    let target_speed = TRUCK_TARGET_SPEED * self.rng.range_f32(0.95, 1.05);
+                    let target_speed = self.truck_speed;
                     let initial_speed =
-                        target_speed.min(lane_limit) * self.rng.range_f32(0.45, 0.8);
+                        (target_speed * self.rng.range_f32(0.45, 0.8)).min(target_speed);
                     let next_route =
                         self.choose_truck_route(graph, logistics, road_id, lane_index, target_fid);
 
@@ -725,7 +750,12 @@ impl TrafficSimulation {
             let start_node_radius = graph.nodes[start_node_id].radius;
             let end_node_radius = graph.nodes[end_node_id].radius;
             let lane_speed_limit = edge.lanes[lane_index].speed_limit;
-            let base_desired_speed = target_speed.min(lane_speed_limit);
+            let is_truck = matches!(self.vehicles[idx].role, VehicleRole::DeliveryTruck(_));
+            let base_desired_speed = if is_truck {
+                target_speed
+            } else {
+                target_speed.min(lane_speed_limit)
+            };
             let mut desired_speed = base_desired_speed;
 
             let start_is_rb = matches!(graph.nodes[start_node_id].rule, TrafficRule::Roundabout { .. });
@@ -750,8 +780,9 @@ impl TrafficSimulation {
             if let Some(params) = start_rb_params {
                 let path_len = roundabout_turn_length(params);
                 let span_1d = 2.0 * start_node_radius;
+                let rb_min = 3.2f32.min(base_desired_speed);
                 let v_1d =
-                    (ROUNDABOUT_SPEED_2D * span_1d / path_len).clamp(3.2, base_desired_speed);
+                    (ROUNDABOUT_SPEED_2D * span_1d / path_len).clamp(rb_min, base_desired_speed);
                 desired_speed = desired_speed.min(v_1d);
             }
 
@@ -776,8 +807,9 @@ impl TrafficSimulation {
                 if let Some(params) = end_rb_params {
                     let path_len = roundabout_turn_length(params);
                     let span_1d = 2.0 * end_node_radius;
+                    let rb_min = 3.2f32.min(base_desired_speed);
                     let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
-                        .clamp(3.2, base_desired_speed);
+                        .clamp(rb_min, base_desired_speed);
                     let blend_span = (ROUNDABOUT_APPROACH_DECEL_DIST - 1.2).max(1.0);
                     let blend =
                         ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST)) / blend_span)
@@ -1032,7 +1064,8 @@ impl TrafficSimulation {
                 } else {
                     -0.75
                 };
-                if dist_to_stop > min_stop_check && dist_to_stop < 48.0 {
+                let lookahead = 48.0f32.max(speed * 2.5);
+                if dist_to_stop > min_stop_check && dist_to_stop < lookahead {
                     let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
                         self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
                     } else if let Some((next_road, next_lane)) = next_route {
@@ -1135,7 +1168,12 @@ impl TrafficSimulation {
             let road_id = self.vehicles[idx].road_id;
             let lane_index = self.vehicles[idx].lane_index;
             let lane_limit = graph.edges[road_id].lanes[lane_index].speed_limit;
-            let max_speed = self.vehicles[idx].target_speed.min(lane_limit) * 1.1;
+            let is_truck = matches!(self.vehicles[idx].role, VehicleRole::DeliveryTruck(_));
+            let max_speed = if is_truck {
+                self.vehicles[idx].target_speed * 1.1
+            } else {
+                self.vehicles[idx].target_speed.min(lane_limit) * 1.1
+            };
 
             let mut next_speed = (prev_speed + accel * dt).clamp(0.0, max_speed);
             let mut advance = 0.5 * (prev_speed + next_speed) * dt;
@@ -1622,7 +1660,7 @@ impl TrafficSimulation {
                 }
             }
 
-            let mut desired_speed = target_speed.min(13.0);
+            let mut desired_speed = target_speed;
             let mut rb_scale = 1.0f32;
             let mut rb_ctx = None;
             if host_is_rb && dist < host_r {
@@ -1632,7 +1670,8 @@ impl TrafficSimulation {
                     let curve = RoundaboutCurve::new(params);
                     let path_len = curve.total_length();
                     let span_1d = (2.0 * host_r).max(0.1);
-                    let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len).clamp(3.2, desired_speed);
+                    let rb_min = 3.2f32.min(desired_speed);
+                    let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len).clamp(rb_min, desired_speed);
                     desired_speed = desired_speed.min(v_1d);
                     rb_scale = path_len / span_1d;
                     let u = (0.5 + 0.5 * (dist / host_r.max(0.1))).clamp(0.5, 1.0);
@@ -1641,7 +1680,9 @@ impl TrafficSimulation {
             }
             if dist >= dw_len - 10.0 {
                 let blend = ((dist - (dw_len - 10.0)) / 10.0).clamp(0.0, 1.0);
-                let yard_speed = if bay_index.is_some() { 9.5 } else { 10.5 };
+                let yard_base = if bay_index.is_some() { 9.5 } else { 10.5 };
+                let yard_speed =
+                    (yard_base * (target_speed / DEFAULT_TRUCK_SPEED).clamp(0.15, 1.5)).min(target_speed);
                 desired_speed =
                     desired_speed.min(desired_speed + (yard_speed - desired_speed) * blend);
             }
@@ -1891,7 +1932,8 @@ impl TrafficSimulation {
                     let speed = self.vehicles[idx].current_speed;
                     let dist_to_stop = stop_line_d - (dist + length * 0.5);
 
-                    if dist_to_stop > -0.75 && dist_to_stop < 42.0 {
+                    let exit_lookahead = 42.0f32.max(speed * 2.2);
+                    if dist_to_stop > -0.75 && dist_to_stop < exit_lookahead {
                         if dist_to_stop <= 3.0 && speed <= 0.45 {
                             stop_wait_time += dt;
                         } else if dist_to_stop > 4.0 {
@@ -2021,7 +2063,8 @@ impl TrafficSimulation {
             } else {
                 -0.75
             };
-            if dist_to_stop > min_stop_check && dist_to_stop < 48.0 {
+            let road_lookahead = 48.0f32.max(speed * 2.5);
+            if dist_to_stop > min_stop_check && dist_to_stop < road_lookahead {
                 if dist_to_stop <= 3.0 && speed <= 0.45 {
                     self.vehicles[idx].stop_wait_time += dt;
                 } else if dist_to_stop > 4.0 {
@@ -2276,10 +2319,12 @@ impl TrafficSimulation {
             let stop_line_d = (total_len - host_r - 1.2).max(exit_path_len + 1.0);
             let dist_to_stop = stop_line_d - (dist + length * 0.5);
 
+            let yard_exit_speed =
+                (9.8 * (target_speed / DEFAULT_TRUCK_SPEED).clamp(0.15, 1.5)).min(target_speed);
             let mut desired_speed = if dist < exit_path_len {
-                9.8
+                yard_exit_speed
             } else {
-                target_speed.min(13.5)
+                target_speed
             };
             let entry_d = (total_len - host_r).max(0.0);
             let rb_params = if host_is_rb {
@@ -2298,8 +2343,9 @@ impl TrafficSimulation {
             if dist > entry_d - ROUNDABOUT_APPROACH_DECEL_DIST {
                 if let Some(params) = rb_params {
                     let path_len = roundabout_turn_length(params);
+                    let rb_min = 3.2f32.min(desired_speed);
                     let v_1d =
-                        (ROUNDABOUT_SPEED_2D * 2.0 * host_r / path_len).clamp(3.2, desired_speed);
+                        (ROUNDABOUT_SPEED_2D * 2.0 * host_r / path_len).clamp(rb_min, desired_speed);
                     let blend_span = (ROUNDABOUT_APPROACH_DECEL_DIST - 1.2).max(1.0);
                     let blend = ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST)) / blend_span)
                         .clamp(0.0, 1.0);
@@ -2437,7 +2483,8 @@ impl TrafficSimulation {
             };
 
             let mut must_hold_at_stop = false;
-            if !intersection_cleared && dist_to_stop > -0.75 && dist_to_stop < 42.0 {
+            let exit_clearance_lookahead = 42.0f32.max(speed * 2.2);
+            if !intersection_cleared && dist_to_stop > -0.75 && dist_to_stop < exit_clearance_lookahead {
                 let downstream_has_room = if let Some((out_road, out_lane)) = out_route {
                     self.downstream_road_has_room(
                         graph,
@@ -3707,7 +3754,7 @@ impl TrafficSimulation {
         };
 
         let new_id = self.vehicles.iter().map(|v| v.id).max().map_or(0, |m| m + 1);
-        let target_speed = TRUCK_TARGET_SPEED * self.rng.range_f32(0.95, 1.05);
+        let target_speed = self.truck_speed;
 
         if let Some(bay_idx) =
             logistics.facilities[src].claim_free_bay(new_id, BayActivity::Loading)
@@ -4779,7 +4826,7 @@ mod tests {
         );
         truck.length = TRUCK_LENGTH;
         truck.width = TRUCK_WIDTH;
-        truck.target_speed = TRUCK_TARGET_SPEED;
+        truck.target_speed = DEFAULT_TRUCK_SPEED;
         sim.vehicles.push(truck);
 
         let dt = 1.0 / 60.0;
@@ -4893,7 +4940,7 @@ mod tests {
             );
             truck.length = TRUCK_LENGTH;
             truck.width = TRUCK_WIDTH;
-            truck.target_speed = TRUCK_TARGET_SPEED;
+            truck.target_speed = DEFAULT_TRUCK_SPEED;
             sim.vehicles.push(truck);
         }
 
@@ -4960,17 +5007,25 @@ mod tests {
         let mut sim = TrafficSimulation::new(seed ^ 0x5452_4146_4649_4331);
         sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
 
+        let start_kind = logistics.starting_commodity;
         assert_eq!(sim.vehicles.len(), 2);
+        assert_eq!(sim.truck_summary_for_commodity(start_kind).total_trucks, 2);
+
+        // Expand into the second chain; expanded route starts with 0 trucks until purchased.
+        assert!(logistics.expand_for_region(&mut graph));
+        assert_eq!(logistics.routes.len(), 3);
+        let exp_route = &logistics.routes[2];
+        let exp_kind = exp_route.commodity;
+        assert_ne!(exp_kind, start_kind);
         assert_eq!(
-            sim.truck_summary_for_commodity(CommodityKind::Circle)
-                .total_trucks,
-            1
+            sim.trucks_on_route(exp_route.source_id, exp_route.dest_id),
+            0
         );
-        assert_eq!(
-            sim.truck_summary_for_commodity(CommodityKind::Square)
-                .total_trucks,
-            1
-        );
+
+        logistics.credits = 500;
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 2));
+        assert_eq!(sim.vehicles.len(), 3);
+        assert_eq!(sim.truck_summary_for_commodity(exp_kind).total_trucks, 1);
 
         let dt = 1.0 / 60.0;
         for _ in 0..(240 * 60) {
@@ -4978,14 +5033,14 @@ mod tests {
         }
 
         assert!(
-            logistics.destination().total_delivered >= 4,
+            logistics.destination_for(CommodityKind::Circle).unwrap().total_delivered >= 4,
             "Expected Circle Market deliveries, got {}",
-            logistics.destination().total_delivered
+            logistics.destination_for(CommodityKind::Circle).unwrap().total_delivered
         );
         assert!(
-            logistics.square_destination().unwrap().total_delivered >= 4,
+            logistics.destination_for(CommodityKind::Square).unwrap().total_delivered >= 4,
             "Expected Train Station Square deliveries, got {}",
-            logistics.square_destination().unwrap().total_delivered
+            logistics.destination_for(CommodityKind::Square).unwrap().total_delivered
         );
         assert!(
             sim.truck_summary_for_commodity(CommodityKind::Circle)
@@ -4996,6 +5051,51 @@ mod tests {
             sim.truck_summary_for_commodity(CommodityKind::Square)
                 .total_round_trips
                 >= 1
+        );
+    }
+
+    #[test]
+    fn configurable_truck_speed_applies_live_across_min_and_max_bounds_including_roundabouts() {
+        let seed = crate::road_graph::hash_seed("speed-test-1");
+        let mut graph = RoadGraph::new_organic(seed, 1);
+        for nid in 0..graph.nodes.len() {
+            while !matches!(
+                graph.nodes[nid].rule,
+                crate::road_graph::TrafficRule::Roundabout { .. }
+            ) {
+                graph.cycle_intersection_rule(nid);
+            }
+        }
+        let mut logistics = LogisticsWorld::new_city_with_commodity(&graph, CommodityKind::Circle);
+        let mut sim = TrafficSimulation::new(seed ^ 0x1234);
+        sim.set_truck_speed(MIN_TRUCK_SPEED);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+
+        for v in &sim.vehicles {
+            assert!((v.target_speed - MIN_TRUCK_SPEED).abs() < 1e-5);
+        }
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..(20 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+        }
+
+        sim.set_truck_speed(MAX_TRUCK_SPEED);
+        assert!((sim.truck_speed - MAX_TRUCK_SPEED).abs() < 1e-5);
+        for v in &sim.vehicles {
+            assert!((v.target_speed - MAX_TRUCK_SPEED).abs() < 1e-5);
+        }
+
+        let mut peak_speed = 0.0f32;
+        for _ in 0..(30 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            for v in &sim.vehicles {
+                peak_speed = peak_speed.max(v.current_speed);
+            }
+        }
+        assert!(
+            peak_speed > 20.0,
+            "Expected high-speed trucks to exceed lane limits (> 20.0 m/s), peaked at {peak_speed:.2}"
         );
     }
 

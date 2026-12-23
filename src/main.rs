@@ -380,9 +380,35 @@ fn top_left_hud_rect(has_hover_hint: bool) -> Rect {
     Rect::new(14.0, 14.0, 344.0, panel_h)
 }
 
-fn top_right_hud_rect_for_width(sw: f32, top_left: Rect) -> Option<Rect> {
+fn ordered_active_commodities(logistics: &LogisticsWorld) -> Vec<CommodityKind> {
+    let mut kinds = Vec::with_capacity(2);
+    if logistics.has_commodity(logistics.starting_commodity) {
+        kinds.push(logistics.starting_commodity);
+    }
+    for candidate in [CommodityKind::Circle, CommodityKind::Square] {
+        if candidate != logistics.starting_commodity && logistics.has_commodity(candidate) {
+            kinds.push(candidate);
+        }
+    }
+    kinds
+}
+
+fn supply_chains_hud_height(logistics: &LogisticsWorld) -> f32 {
+    let mut h = 34.0 + 62.0 + 12.0;
+    for kind in ordered_active_commodities(logistics) {
+        let src_count = logistics.sources_for(kind).len();
+        h += 20.0 + src_count as f32 * 18.0 + 18.0 + 12.0;
+    }
+    h + 88.0
+}
+
+fn top_right_hud_rect_for_width(
+    sw: f32,
+    top_left: Rect,
+    logistics: &LogisticsWorld,
+) -> Option<Rect> {
     let log_w = 376.0;
-    let log_h = 336.0;
+    let log_h = supply_chains_hud_height(logistics);
     let log_x = (sw - log_w - 14.0).max(top_left.x + top_left.w + 10.0);
     if log_x + log_w <= sw + 2.0 {
         Some(Rect::new(log_x, 14.0, log_w, log_h))
@@ -391,8 +417,8 @@ fn top_right_hud_rect_for_width(sw: f32, top_left: Rect) -> Option<Rect> {
     }
 }
 
-fn top_right_hud_rect(top_left: Rect) -> Option<Rect> {
-    top_right_hud_rect_for_width(screen_width(), top_left)
+fn top_right_hud_rect(top_left: Rect, logistics: &LogisticsWorld) -> Option<Rect> {
+    top_right_hud_rect_for_width(screen_width(), top_left, logistics)
 }
 
 fn bottom_controls_bar_rect() -> (Rect, &'static str) {
@@ -415,7 +441,23 @@ fn settings_button_rect() -> Rect {
     )
 }
 
-/// Draws crisp screen-space facility badges anchored cleanly beside the Farm & Market pads.
+const EXPAND_BUTTON_WIDTH: f32 = 224.0;
+const EXPAND_BUTTON_HEIGHT: f32 = 42.0;
+
+fn expand_button_rect_for_size(sw: f32, sh: f32) -> Rect {
+    Rect::new(
+        (sw - EXPAND_BUTTON_WIDTH - 14.0).max(14.0),
+        (sh - 38.0 - EXPAND_BUTTON_HEIGHT - 10.0).max(14.0),
+        EXPAND_BUTTON_WIDTH,
+        EXPAND_BUTTON_HEIGHT,
+    )
+}
+
+fn expand_button_rect() -> Rect {
+    expand_button_rect_for_size(screen_width(), screen_height())
+}
+
+/// Draws crisp screen-space facility badges anchored cleanly beside the Source & Destination pads.
 fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
     for facility in &logistics.facilities {
         let anchor_world = facility.to_world(Vec2::new(facility.block_size * 0.5 - 2.5, 0.0));
@@ -430,41 +472,22 @@ fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
             continue;
         }
 
-        let (tag, accent) = match (facility.kind, facility.commodity) {
-            (FacilityKind::Source, CommodityKind::Circle) => (
-                format!(
-                    "FARM [{}] {}/{}",
-                    facility.commodity.label(),
-                    facility.inventory,
-                    facility.max_inventory
-                ),
-                Color::new(0.30, 0.96, 0.58, 1.0),
+        let accent = match (facility.kind, facility.commodity) {
+            (FacilityKind::Source, CommodityKind::Circle) => Color::new(0.30, 0.96, 0.58, 1.0),
+            (FacilityKind::Source, CommodityKind::Square) => Color::new(0.36, 0.78, 1.0, 1.0),
+            (FacilityKind::Destination, CommodityKind::Circle) => Color::new(0.98, 0.76, 0.24, 1.0),
+            (FacilityKind::Destination, CommodityKind::Square) => Color::new(0.78, 0.56, 1.0, 1.0),
+        };
+        let tag = match facility.kind {
+            FacilityKind::Source => format!(
+                "{} {}/{}",
+                facility.name.to_uppercase(),
+                facility.inventory,
+                facility.max_inventory
             ),
-            (FacilityKind::Source, CommodityKind::Square) => (
-                format!(
-                    "FARM [{}] {}/{}",
-                    facility.commodity.label(),
-                    facility.inventory,
-                    facility.max_inventory
-                ),
-                Color::new(0.36, 0.78, 1.0, 1.0),
-            ),
-            (FacilityKind::Destination, CommodityKind::Circle) => (
-                format!(
-                    "MARKET [{}] {}",
-                    facility.commodity.label(),
-                    facility.total_delivered
-                ),
-                Color::new(0.98, 0.76, 0.24, 1.0),
-            ),
-            (FacilityKind::Destination, CommodityKind::Square) => (
-                format!(
-                    "STATION [{}] {}",
-                    facility.commodity.label(),
-                    facility.total_delivered
-                ),
-                Color::new(0.78, 0.56, 1.0, 1.0),
-            ),
+            FacilityKind::Destination => {
+                format!("{} {}", facility.name.to_uppercase(), facility.total_delivered)
+            }
         };
 
         let dims = measure_text(&tag, None, 14, 1.0);
@@ -493,6 +516,7 @@ fn draw_hud(
     hovered_node: Option<NodeId>,
     hovered_facility: Option<FacilityId>,
     selected_tool: Option<TrafficRuleKind>,
+    any_modal_open: bool,
 ) {
     let stats = renderer.last_stats;
     let avg_kmh = sim.average_speed() * 3.6;
@@ -653,16 +677,13 @@ fn draw_hud(
         draw_text(&hint, panel_x + 12.0, panel_y + 160.0, 16.0, hint_col);
     }
 
-    // --- Top-Right Delivery Rate & Dual Supply Chains Card ---
-    let farm = logistics.source();
-    let market = logistics.destination();
+    // --- Top-Right Delivery Rate & Dynamic Supply Chains Card ---
     let trucks = sim.truck_summary();
-    let circle_trucks = sim.truck_summary_for_commodity(CommodityKind::Circle);
-    let square_trucks = sim.truck_summary_for_commodity(CommodityKind::Square);
     let circle_rate = logistics.delivery_rate_for(CommodityKind::Circle);
     let square_rate = logistics.delivery_rate_for(CommodityKind::Square);
+    let active_kinds = ordered_active_commodities(logistics);
 
-    let top_right = top_right_hud_rect(top_left);
+    let top_right = top_right_hud_rect(top_left, logistics);
     if let Some(log_rect) = top_right {
         let log_x = log_rect.x;
         let log_y = log_rect.y;
@@ -702,7 +723,13 @@ fn draw_hud(
             farm_color,
         );
 
-        // Highlighted 10-second Delivery Rate box (Circles & Squares / min)
+        // Highlighted 10-second Delivery Rate box (dynamic for active commodity/commodities)
+        let primary_kind = active_kinds.first().copied().unwrap_or(CommodityKind::Circle);
+        let primary_rate = logistics.delivery_rate_for(primary_kind);
+        let rate_border = match primary_kind {
+            CommodityKind::Circle => Color::new(0.98, 0.76, 0.24, 0.55),
+            CommodityKind::Square => Color::new(0.78, 0.56, 1.0, 0.55),
+        };
         let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 62.0);
         draw_rectangle(
             rate_box.x,
@@ -717,35 +744,65 @@ fn draw_hud(
             rate_box.w,
             rate_box.h,
             1.0,
-            Color::new(0.98, 0.76, 0.24, 0.55),
+            rate_border,
         );
-        draw_text(
-            &format!("Circles: {:.1}/min", circle_rate.circles_per_minute),
-            rate_box.x + 10.0,
-            rate_box.y + 21.0,
-            16.0,
-            market_color,
-        );
-        draw_text(
-            &format!("Squares: {:.1}/min", square_rate.circles_per_minute),
-            rate_box.x + 178.0,
-            rate_box.y + 21.0,
-            16.0,
-            station_color,
-        );
-        draw_text(
-            &format!(
-                "{:.0}s in {:.1}s  |  Win: {} C / {} S",
-                DELIVERY_RATE_WINDOW_SECONDS,
-                circle_rate.seconds_until_next_calc(),
-                circle_rate.current_window_count,
-                square_rate.current_window_count
-            ),
-            rate_box.x + 10.0,
-            rate_box.y + 40.0,
-            13.5,
-            muted_color,
-        );
+        if active_kinds.len() <= 1 {
+            let rate_col = match primary_kind {
+                CommodityKind::Circle => market_color,
+                CommodityKind::Square => station_color,
+            };
+            draw_text(
+                &format!(
+                    "{}s: {:.1}/min",
+                    primary_kind.label(),
+                    primary_rate.circles_per_minute
+                ),
+                rate_box.x + 10.0,
+                rate_box.y + 21.0,
+                16.0,
+                rate_col,
+            );
+            draw_text(
+                &format!(
+                    "{:.0}s window in {:.1}s  |  Win: {}",
+                    DELIVERY_RATE_WINDOW_SECONDS,
+                    primary_rate.seconds_until_next_calc(),
+                    primary_rate.current_window_count
+                ),
+                rate_box.x + 10.0,
+                rate_box.y + 40.0,
+                13.5,
+                muted_color,
+            );
+        } else {
+            draw_text(
+                &format!("Circles: {:.1}/min", circle_rate.circles_per_minute),
+                rate_box.x + 10.0,
+                rate_box.y + 21.0,
+                16.0,
+                market_color,
+            );
+            draw_text(
+                &format!("Squares: {:.1}/min", square_rate.circles_per_minute),
+                rate_box.x + 178.0,
+                rate_box.y + 21.0,
+                16.0,
+                station_color,
+            );
+            draw_text(
+                &format!(
+                    "{:.0}s in {:.1}s  |  Win: {} C / {} S",
+                    DELIVERY_RATE_WINDOW_SECONDS,
+                    circle_rate.seconds_until_next_calc(),
+                    circle_rate.current_window_count,
+                    square_rate.current_window_count
+                ),
+                rate_box.x + 10.0,
+                rate_box.y + 40.0,
+                13.5,
+                muted_color,
+            );
+        }
         // 10s sampling window progress track
         let prog_x = rate_box.x + 10.0;
         let prog_y = rate_box.y + 49.0;
@@ -754,9 +811,12 @@ fn draw_hud(
         draw_rectangle(
             prog_x,
             prog_y,
-            (prog_w * circle_rate.window_progress()).max(2.0),
+            (prog_w * primary_rate.window_progress()).max(2.0),
             4.0,
-            market_color,
+            match primary_kind {
+                CommodityKind::Circle => market_color,
+                CommodityKind::Square => station_color,
+            },
         );
 
         let describe_single_truck = |commodity: CommodityKind,
@@ -837,142 +897,104 @@ fn draw_hud(
             Some((label, col))
         };
 
-        // Chain 1: Circle Farm -> Circle Market
-        draw_text(
-            &format!(
-                "Circle Farm (#{:02}) -> Market (#{:02})  ${}",
-                farm.host_node,
-                market.host_node,
-                logistics.payout_for(CommodityKind::Circle)
-            ),
-            log_x + 12.0,
-            log_y + 115.0,
-            15.0,
-            farm_color,
-        );
-        draw_text(
-            &format!(
-                "Stock: {:>2}/{} ({:.2}/s)  Deliv: {:>3}  Trucks: {}",
-                farm.inventory,
-                farm.max_inventory,
-                farm.production_rate,
-                market.total_delivered,
-                circle_trucks.total_trucks
-            ),
-            log_x + 12.0,
-            log_y + 134.0,
-            14.0,
-            muted_color,
-        );
-        if circle_trucks.total_trucks == 1 {
-            if let Some((status, col)) = describe_single_truck(
-                CommodityKind::Circle,
-                "Market",
-                farm_color,
-                market_color,
-            ) {
-                draw_text(&status, log_x + 12.0, log_y + 153.0, 14.0, col);
-            }
-        } else {
+        let mut cursor_y = log_y + 115.0;
+        for kind in &active_kinds {
+            let Some(dest_fac) = logistics.destination_for(*kind) else {
+                continue;
+            };
+            let (src_col, dst_col, dest_short, dest_letter) = match kind {
+                CommodityKind::Circle => (farm_color, market_color, "Market", "M"),
+                CommodityKind::Square => (square_farm_color, station_color, "Station", "S"),
+            };
+
             draw_text(
                 &format!(
-                    "Active ->F:{} L:{} ->M:{} U:{}  Cargo: {}",
-                    circle_trucks.to_source,
-                    circle_trucks.loading,
-                    circle_trucks.to_dest,
-                    circle_trucks.unloading,
-                    circle_trucks.cargo_in_transit
+                    "{} (#{:02})   Deliv: {:>3}   ${}",
+                    dest_fac.name,
+                    dest_fac.host_node,
+                    dest_fac.total_delivered,
+                    logistics.payout_for(*kind)
                 ),
                 log_x + 12.0,
-                log_y + 153.0,
-                14.0,
-                muted_color,
-            );
-        }
-
-        draw_line(
-            log_x + 12.0,
-            log_y + 164.0,
-            log_x + log_w - 12.0,
-            log_y + 164.0,
-            1.0,
-            Color::new(0.20, 0.28, 0.38, 0.70),
-        );
-
-        // Chain 2: Square Farm -> Train Station
-        if let (Some(sq_farm), Some(sq_dest)) =
-            (logistics.square_source(), logistics.square_destination())
-        {
-            draw_text(
-                &format!(
-                    "Square Farm (#{:02}) -> Station (#{:02})  ${}",
-                    sq_farm.host_node,
-                    sq_dest.host_node,
-                    logistics.payout_for(CommodityKind::Square)
-                ),
-                log_x + 12.0,
-                log_y + 181.0,
+                cursor_y,
                 15.0,
-                square_farm_color,
+                dst_col,
             );
-            draw_text(
-                &format!(
-                    "Stock: {:>2}/{} ({:.2}/s)  Deliv: {:>3}  Trucks: {}",
-                    sq_farm.inventory,
-                    sq_farm.max_inventory,
-                    sq_farm.production_rate,
-                    sq_dest.total_delivered,
-                    square_trucks.total_trucks
-                ),
-                log_x + 12.0,
-                log_y + 200.0,
-                14.0,
-                muted_color,
-            );
-            if square_trucks.total_trucks == 1 {
-                if let Some((status, col)) = describe_single_truck(
-                    CommodityKind::Square,
-                    "Station",
-                    square_farm_color,
-                    station_color,
-                ) {
-                    draw_text(&status, log_x + 12.0, log_y + 219.0, 14.0, col);
+            cursor_y += 18.0;
+
+            for src_fac in logistics.sources_for(*kind) {
+                let route_trucks = sim.trucks_on_route(src_fac.id, dest_fac.id);
+                draw_text(
+                    &format!(
+                        "{} (#{:02})  {:>2}/{} ({:.2}/s)  Trucks: {}",
+                        src_fac.name,
+                        src_fac.host_node,
+                        src_fac.inventory,
+                        src_fac.max_inventory,
+                        src_fac.production_rate,
+                        route_trucks
+                    ),
+                    log_x + 12.0,
+                    cursor_y,
+                    14.0,
+                    src_col,
+                );
+                cursor_y += 18.0;
+            }
+
+            let chain_trucks = sim.truck_summary_for_commodity(*kind);
+            if chain_trucks.total_trucks == 0 {
+                draw_text(
+                    "Trucks: None assigned (Click hub to add)",
+                    log_x + 12.0,
+                    cursor_y,
+                    13.5,
+                    muted_color,
+                );
+            } else if chain_trucks.total_trucks == 1 {
+                if let Some((status, col)) =
+                    describe_single_truck(*kind, dest_short, src_col, dst_col)
+                {
+                    draw_text(&status, log_x + 12.0, cursor_y, 14.0, col);
                 }
             } else {
                 draw_text(
                     &format!(
-                        "Active ->F:{} L:{} ->S:{} U:{}  Cargo: {}",
-                        square_trucks.to_source,
-                        square_trucks.loading,
-                        square_trucks.to_dest,
-                        square_trucks.unloading,
-                        square_trucks.cargo_in_transit
+                        "Active ->F:{} L:{} ->{}:{} U:{}  Cargo: {}",
+                        chain_trucks.to_source,
+                        chain_trucks.loading,
+                        dest_letter,
+                        chain_trucks.to_dest,
+                        chain_trucks.unloading,
+                        chain_trucks.cargo_in_transit
                     ),
                     log_x + 12.0,
-                    log_y + 219.0,
+                    cursor_y,
                     14.0,
                     muted_color,
                 );
             }
-        }
 
-        draw_line(
-            log_x + 12.0,
-            log_y + 230.0,
-            log_x + log_w - 12.0,
-            log_y + 230.0,
-            1.0,
-            Color::new(0.20, 0.28, 0.38, 0.70),
-        );
+            let div_y = cursor_y + 11.0;
+            draw_line(
+                log_x + 12.0,
+                div_y,
+                log_x + log_w - 12.0,
+                div_y,
+                1.0,
+                Color::new(0.20, 0.28, 0.38, 0.70),
+            );
+            cursor_y += 30.0;
+        }
 
         // Combined Fleet Telemetry
         draw_text(
             &format!(
-                "FLEET: {} Trucks  (Max {} | {:.0}s Timeout)",
-                trucks.total_trucks, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
+                "FLEET: {} Trucks  ({:.1} m/s | Max {} | {:.0}s)",
+                trucks.total_trucks, sim.truck_speed, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
             ),
             log_x + 12.0,
-            log_y + 249.0,
+            cursor_y,
             15.0,
             accent_color,
         );
@@ -982,7 +1004,7 @@ fn draw_hud(
                 trucks.to_source, trucks.loading, trucks.to_dest
             ),
             log_x + 12.0,
-            log_y + 270.0,
+            cursor_y + 21.0,
             14.5,
             muted_color,
         );
@@ -992,7 +1014,7 @@ fn draw_hud(
                 trucks.unloading, trucks.waiting_empty, trucks.cargo_in_transit
             ),
             log_x + 12.0,
-            log_y + 290.0,
+            cursor_y + 41.0,
             14.5,
             if trucks.waiting_empty > 0 {
                 wait_color
@@ -1006,9 +1028,98 @@ fn draw_hud(
                 trucks.total_round_trips
             ),
             log_x + 12.0,
-            log_y + 310.0,
+            cursor_y + 61.0,
             14.5,
             muted_color,
+        );
+    }
+
+    // --- Bottom-Right Expand Map Button ---
+    let expand_btn = expand_button_rect();
+    let mouse = if any_modal_open {
+        Vec2::new(-1000.0, -1000.0)
+    } else {
+        Vec2::from(mouse_position())
+    };
+    if let Some(next_kind) = logistics.next_expansion_commodity() {
+        let hovered = expand_btn.contains(mouse);
+        let accent = match next_kind {
+            CommodityKind::Circle => farm_color,
+            CommodityKind::Square => square_farm_color,
+        };
+        let subtitle = match next_kind {
+            CommodityKind::Circle => "+ Circle Farm & Circle Market",
+            CommodityKind::Square => "+ Square Farm & Train Station",
+        };
+        draw_rectangle(
+            expand_btn.x,
+            expand_btn.y,
+            expand_btn.w,
+            expand_btn.h,
+            if hovered {
+                Color::new(0.11, 0.19, 0.28, 0.96)
+            } else {
+                Color::new(0.06, 0.10, 0.15, 0.92)
+            },
+        );
+        draw_rectangle_lines(
+            expand_btn.x,
+            expand_btn.y,
+            expand_btn.w,
+            expand_btn.h,
+            if hovered { 1.8 } else { 1.3 },
+            accent,
+        );
+        let title_str = "EXPAND MAP";
+        let td = measure_text(title_str, None, 15, 1.0);
+        draw_text(
+            title_str,
+            expand_btn.x + (expand_btn.w - td.width) * 0.5,
+            expand_btn.y + 17.0,
+            15.0,
+            title_color,
+        );
+        let sd = measure_text(subtitle, None, 13, 1.0);
+        draw_text(
+            subtitle,
+            expand_btn.x + (expand_btn.w - sd.width) * 0.5,
+            expand_btn.y + 34.0,
+            13.0,
+            accent,
+        );
+    } else {
+        draw_rectangle(
+            expand_btn.x,
+            expand_btn.y,
+            expand_btn.w,
+            expand_btn.h,
+            Color::new(0.05, 0.07, 0.10, 0.78),
+        );
+        draw_rectangle_lines(
+            expand_btn.x,
+            expand_btn.y,
+            expand_btn.w,
+            expand_btn.h,
+            1.0,
+            Color::new(0.24, 0.34, 0.46, 0.55),
+        );
+        let title_str = "MAP EXPANDED";
+        let sub_str = "All regions unlocked";
+        let td = measure_text(title_str, None, 14, 1.0);
+        draw_text(
+            title_str,
+            expand_btn.x + (expand_btn.w - td.width) * 0.5,
+            expand_btn.y + 17.0,
+            14.0,
+            muted_color,
+        );
+        let sd = measure_text(sub_str, None, 12, 1.0);
+        draw_text(
+            sub_str,
+            expand_btn.x + (expand_btn.w - sd.width) * 0.5,
+            expand_btn.y + 33.0,
+            12.0,
+            Color::new(0.55, 0.62, 0.72, 0.9),
         );
     }
 
@@ -1037,6 +1148,26 @@ struct StartupSession {
     user_paused: bool,
     time_scale: f32,
     save_summary: Option<SaveSummary>,
+}
+
+fn perform_region_expansion(
+    graph: &mut RoadGraph,
+    logistics: &mut LogisticsWorld,
+    paused_farm_rates: &mut Vec<(FacilityId, f32)>,
+) -> bool {
+    let before_count = logistics.facilities.len();
+    if !logistics.expand_for_region(graph) {
+        return false;
+    }
+    if !paused_farm_rates.is_empty() {
+        for idx in before_count..logistics.facilities.len() {
+            if logistics.facilities[idx].kind == FacilityKind::Source {
+                paused_farm_rates.push((idx, logistics.facilities[idx].production_rate));
+                logistics.facilities[idx].production_rate = 0.0;
+            }
+        }
+    }
+    true
 }
 
 fn apply_settings_to_logistics(
@@ -1071,8 +1202,10 @@ fn restore_saved_session(
     let restored = save.restore_world(LANES_PER_DIRECTION)?;
 
     let mut logistics = restored.logistics;
+    let mut sim = restored.sim;
     let mut paused_farm_rates = restored.paused_farm_rates;
     apply_settings_to_logistics(&mut logistics, settings, &mut paused_farm_rates);
+    sim.set_truck_speed(settings.truck_speed);
 
     let mut camera_rig = CameraRig::fit_graph_for_viewport(&restored.graph, &logistics, sw, sh);
     camera_rig.target = restored.camera_target;
@@ -1083,7 +1216,7 @@ fn restore_saved_session(
         active_seed: restored.active_seed,
         graph: restored.graph,
         logistics,
-        sim: restored.sim,
+        sim,
         camera_rig,
         paused_farm_rates,
         user_paused: restored.user_paused,
@@ -1156,6 +1289,7 @@ async fn main() {
     let mut settings = load_settings_from(&store).unwrap_or_default();
 
     let (mut preview_graph, mut preview_logistics, mut preview_sim) = generate_world(DEFAULT_SEED);
+    preview_sim.set_truck_speed(settings.truck_speed);
     let startup = resolve_startup_session(
         &store,
         &settings,
@@ -1207,12 +1341,14 @@ async fn main() {
                     settings_menu.update_with_options(&mut settings, false, false, false, false);
                 if settings != prev_settings {
                     save_settings_to(&store, &settings);
+                    preview_sim.set_truck_speed(settings.truck_speed);
                 }
                 let action = front_page.update(settings_outcome.is_open);
 
                 match action {
                     FrontPageAction::NewGame => {
-                        let (pg, pl, ps) = generate_world(&new_game_ui.preview_seed);
+                        let (pg, pl, mut ps) = generate_world(&new_game_ui.preview_seed);
+                        ps.set_truck_speed(settings.truck_speed);
                         preview_graph = pg;
                         preview_logistics = pl;
                         preview_sim = ps;
@@ -1304,6 +1440,7 @@ async fn main() {
                 };
                 if settings != prev_settings {
                     save_settings_to(&store, &settings);
+                    preview_sim.set_truck_speed(settings.truck_speed);
                 }
 
                 match ng_action {
@@ -1315,7 +1452,8 @@ async fn main() {
                         settings_menu.open();
                     }
                     NewGameAction::RegeneratePreview(seed) => {
-                        let (pg, pl, ps) = generate_world(&seed);
+                        let (pg, pl, mut ps) = generate_world(&seed);
+                        ps.set_truck_speed(settings.truck_speed);
                         preview_graph = pg;
                         preview_logistics = pl;
                         preview_sim = ps;
@@ -1324,13 +1462,15 @@ async fn main() {
                     }
                     NewGameAction::StartGame(seed) => {
                         active_seed = seed;
-                        let (new_graph, mut new_logistics, new_sim) = generate_world(&active_seed);
+                        let (new_graph, mut new_logistics, mut new_sim) =
+                            generate_world(&active_seed);
                         new_logistics.apply_cheats_tuning(
                             settings.storage_capacities,
                             settings.production_speeds,
                             settings.base_loading_speed,
                             settings.base_unloading_speed,
                         );
+                        new_sim.set_truck_speed(settings.truck_speed);
                         graph = new_graph;
                         logistics = new_logistics;
                         sim = new_sim;
@@ -1411,17 +1551,19 @@ async fn main() {
                 while get_char_pressed().is_some() {}
 
                 let top_left_rect = top_left_hud_rect(prev_has_hover_hint);
-                let top_right_rect = top_right_hud_rect(top_left_rect);
+                let top_right_rect = top_right_hud_rect(top_left_rect, &logistics);
                 let intersection_rect = intersection_menu.panel_rect();
                 let (bottom_bar_rect, _) = bottom_controls_bar_rect();
                 let settings_btn_rect = settings_button_rect();
+                let expand_btn_rect = expand_button_rect();
 
                 let mouse_screen = Vec2::from(mouse_position());
                 let over_hud = top_left_rect.contains(mouse_screen)
                     || top_right_rect.map_or(false, |r| r.contains(mouse_screen))
                     || intersection_rect.contains(mouse_screen)
                     || bottom_bar_rect.contains(mouse_screen)
-                    || settings_btn_rect.contains(mouse_screen);
+                    || settings_btn_rect.contains(mouse_screen)
+                    || expand_btn_rect.contains(mouse_screen);
 
                 let any_mouse_pressed = is_mouse_button_pressed(MouseButton::Left)
                     || is_mouse_button_pressed(MouseButton::Right)
@@ -1530,6 +1672,9 @@ async fn main() {
                         &mut paused_farm_rates,
                     );
                 }
+                if (settings.truck_speed - prev_settings.truck_speed).abs() > 1e-4 {
+                    sim.set_truck_speed(settings.truck_speed);
+                }
 
                 if settings_outcome.cheat_money_grant > 0 {
                     logistics.credits = logistics
@@ -1558,7 +1703,8 @@ async fn main() {
                     hud_mouse_captured = false;
                     front_page.clear_transient_state();
                     front_page.set_save_summary(Some(summary));
-                    let (pg, pl, ps) = generate_world(&new_game_ui.preview_seed);
+                    let (pg, pl, mut ps) = generate_world(&new_game_ui.preview_seed);
+                    ps.set_truck_speed(settings.truck_speed);
                     preview_graph = pg;
                     preview_logistics = pl;
                     preview_sim = ps;
@@ -1579,6 +1725,35 @@ async fn main() {
                 let ui_consumes_world = settings_outcome.consumes_world_input
                     || escape_outcome.consumes_world_input
                     || node_outcome.consumes_world_input;
+
+                if !ui_consumes_world
+                    && !intersection_outcome.consumes_mouse
+                    && !settings_menu.is_open
+                    && !escape_menu.is_open
+                    && !node_menu.is_open()
+                    && is_mouse_button_pressed(MouseButton::Left)
+                    && expand_btn_rect.contains(mouse_screen)
+                    && logistics.can_expand()
+                {
+                    if perform_region_expansion(&mut graph, &mut logistics, &mut paused_farm_rates) {
+                        renderer.invalidate_static_cache();
+                        camera_rig.reset(&graph, &logistics);
+                        autosave_timer = 0.0;
+                        let summary = save_current_game(
+                            &store,
+                            &active_seed,
+                            &camera_rig,
+                            user_paused,
+                            time_scale,
+                            &paused_farm_rates,
+                            &graph,
+                            &logistics,
+                            &sim,
+                        );
+                        front_page.set_save_summary(Some(summary));
+                    }
+                }
+
                 let effective_block_camera_mouse =
                     block_camera_mouse || intersection_outcome.consumes_mouse;
 
@@ -1746,6 +1921,7 @@ async fn main() {
                     hovered_node,
                     hovered_facility,
                     intersection_menu.selected_tool,
+                    any_modal_open,
                 );
                 intersection_menu.draw(any_modal_open);
                 intersection_menu.draw_cursor_badge(
@@ -1829,16 +2005,24 @@ mod tests {
             assert_eq!(a.rule.label(), b.rule.label());
             assert_eq!(a.rule.kind(), TrafficRuleKind::StopSign);
         }
-        assert_eq!(l1.facilities.len(), 4);
+        assert_eq!(l1.facilities.len(), 3);
+        assert_eq!(l1.routes.len(), 2);
         assert_eq!(l1.source().host_node, l2.source().host_node);
         assert_eq!(l1.destination().host_node, l2.destination().host_node);
+        let mut g1_exp = g1.clone();
+        let mut g2_exp = g2.clone();
+        let mut l1_exp = l1.clone();
+        let mut l2_exp = l2.clone();
+        assert!(l1_exp.expand_for_region(&mut g1_exp));
+        assert!(l2_exp.expand_for_region(&mut g2_exp));
+        assert_eq!(l1_exp.facilities.len(), 5);
         assert_eq!(
-            l1.square_source().unwrap().host_node,
-            l2.square_source().unwrap().host_node
+            l1_exp.facilities[3].host_node,
+            l2_exp.facilities[3].host_node
         );
         assert_eq!(
-            l1.square_destination().unwrap().host_node,
-            l2.square_destination().unwrap().host_node
+            l1_exp.facilities[4].host_node,
+            l2_exp.facilities[4].host_node
         );
         assert_eq!(l1.world_bounds(), l2.world_bounds());
         assert_eq!(s1.vehicles.len(), 2);
@@ -1857,21 +2041,33 @@ mod tests {
     #[test]
     fn hud_panels_do_not_overlap_at_desktop_or_narrow_widths() {
         let top_left = top_left_hud_rect(true);
+        let (mut graph, mut logistics, _) = generate_world(DEFAULT_SEED);
 
-        let top_right_desktop = top_right_hud_rect_for_width(1280.0, top_left).unwrap();
-        assert!(!rects_overlap(top_left, top_right_desktop));
-
-        let top_right_narrow = top_right_hud_rect_for_width(900.0, top_left).unwrap();
-        assert!(!rects_overlap(top_left, top_right_narrow));
-
-        for (sw, sh) in [(1280.0, 800.0), (900.0, 600.0), (800.0, 600.0)] {
-            let side_menu = IntersectionMenuLayout::compute(sw, sh).panel;
-            assert!(!rects_overlap(top_left, side_menu));
-            if let Some(top_right) = top_right_hud_rect_for_width(sw, top_left) {
-                assert!(!rects_overlap(top_right, side_menu));
+        for expanded in [false, true] {
+            if expanded {
+                assert!(logistics.expand_for_region(&mut graph));
             }
-            let bottom_bar_y = sh - 28.0 - 10.0;
-            assert!(side_menu.y + side_menu.h <= bottom_bar_y - 4.0);
+            let top_right_desktop =
+                top_right_hud_rect_for_width(1280.0, top_left, &logistics).unwrap();
+            assert!(!rects_overlap(top_left, top_right_desktop));
+
+            let top_right_narrow =
+                top_right_hud_rect_for_width(900.0, top_left, &logistics).unwrap();
+            assert!(!rects_overlap(top_left, top_right_narrow));
+
+            for (sw, sh) in [(1280.0, 800.0), (900.0, 600.0), (800.0, 600.0)] {
+                let side_menu = IntersectionMenuLayout::compute(sw, sh).panel;
+                let expand_btn = expand_button_rect_for_size(sw, sh);
+                let bottom_bar_y = sh - 28.0 - 10.0;
+                assert!(!rects_overlap(top_left, side_menu));
+                assert!(!rects_overlap(side_menu, expand_btn));
+                assert!(expand_btn.y + expand_btn.h <= bottom_bar_y - 4.0);
+                if let Some(top_right) = top_right_hud_rect_for_width(sw, top_left, &logistics) {
+                    assert!(!rects_overlap(top_right, side_menu));
+                    assert!(!rects_overlap(top_right, expand_btn));
+                }
+                assert!(side_menu.y + side_menu.h <= bottom_bar_y - 4.0);
+            }
         }
     }
 
@@ -2075,33 +2271,45 @@ mod tests {
         let (mut graph, mut logistics, sim) = generate_world(DEFAULT_SEED);
         let cam = CameraRig::fit_graph_for_viewport(&graph, &logistics, 1280.0, 800.0);
         logistics.credits = 500;
-        let circle_id = logistics.source_id;
-        let square_id = logistics.square_source_id.unwrap();
+        let farm1_id = logistics.source_id;
+        let farm2_id = logistics.sources_for(logistics.starting_commodity)[1].id;
 
         assert!(logistics.buy_upgrade(
-            circle_id,
+            farm1_id,
             logistics::NodeUpgradeKind::ProductionSpeed,
             &mut graph
         ));
-        assert!((logistics.facilities[circle_id].production_rate - 1.65).abs() < 1e-5);
-        assert!((logistics.facilities[square_id].production_rate - 1.15).abs() < 1e-5);
+        assert!((logistics.facilities[farm1_id].production_rate - 1.65).abs() < 1e-5);
+        assert!((logistics.facilities[farm2_id].production_rate - 1.15).abs() < 1e-5);
 
         let mut paused = vec![
-            (circle_id, logistics.facilities[circle_id].production_rate),
-            (square_id, logistics.facilities[square_id].production_rate),
+            (farm1_id, logistics.facilities[farm1_id].production_rate),
+            (farm2_id, logistics.facilities[farm2_id].production_rate),
         ];
-        logistics.facilities[circle_id].production_rate = 0.0;
-        logistics.facilities[square_id].production_rate = 0.0;
+        logistics.facilities[farm1_id].production_rate = 0.0;
+        logistics.facilities[farm2_id].production_rate = 0.0;
+
+        assert!(perform_region_expansion(
+            &mut graph,
+            &mut logistics,
+            &mut paused
+        ));
+        assert_eq!(paused.len(), 3);
+        let expanded_src_id = paused[2].0;
+        assert_eq!(logistics.facilities[expanded_src_id].production_rate, 0.0);
 
         let mut settings = GameSettings::default();
         settings.set_production_speed(0, 0.90);
         settings.set_production_speed(1, 2.80);
+        settings.set_truck_speed(21.0);
 
         apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
-        assert_eq!(logistics.facilities[circle_id].production_rate, 0.0);
-        assert_eq!(logistics.facilities[square_id].production_rate, 0.0);
+        assert_eq!(logistics.facilities[farm1_id].production_rate, 0.0);
+        assert_eq!(logistics.facilities[farm2_id].production_rate, 0.0);
+        assert_eq!(logistics.facilities[expanded_src_id].production_rate, 0.0);
         assert!((paused[0].1 - 2.80).abs() < 1e-5);
         assert!((paused[1].1 - 0.90).abs() < 1e-5);
+        assert!((paused[2].1 - 0.90).abs() < 1e-5);
 
         save_current_game(
             &store,
@@ -2116,9 +2324,10 @@ mod tests {
         );
         let (restored, _) =
             restore_saved_session(&store, &settings, 1280.0, 800.0).expect("restored");
-        assert_eq!(restored.logistics.facilities[circle_id].production_rate, 0.0);
-        assert_eq!(restored.logistics.facilities[square_id].production_rate, 0.0);
+        assert_eq!(restored.logistics.facilities[farm1_id].production_rate, 0.0);
+        assert_eq!(restored.logistics.facilities[farm2_id].production_rate, 0.0);
         assert!((restored.paused_farm_rates[0].1 - 2.80).abs() < 1e-5);
         assert!((restored.paused_farm_rates[1].1 - 0.90).abs() < 1e-5);
+        assert!((restored.sim.truck_speed - 21.0).abs() < 1e-5);
     }
 }

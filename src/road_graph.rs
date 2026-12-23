@@ -1057,6 +1057,37 @@ impl ExpansionStub {
     }
 }
 
+/// Facility footprint and driveway clearance zone avoided during region expansion.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockedFacilityZone {
+    pub center: Vec2,
+    pub host_pos: Vec2,
+    pub gate_pos: Vec2,
+    pub half_size: f32,
+}
+
+/// Validated candidate region branching off an existing [`ExpansionStub`].
+#[derive(Clone, Debug)]
+pub struct PlannedExpansion {
+    pub stub_idx: usize,
+    pub anchor_node: NodeId,
+    pub bridge_spline: Spline1D,
+    pub new_positions: Vec<Vec2>,
+    pub new_radii: Vec<f32>,
+    pub new_bases: Vec<Vec2>,
+    pub new_edges: Vec<(usize, usize, Vec2, Vec2)>,
+    pub new_stubs: Vec<(usize, Vec2, Spline1D)>,
+    pub clearance_score: f32,
+}
+
+/// Result returned when applying a [`PlannedExpansion`] to a [`RoadGraph`].
+#[derive(Clone, Debug)]
+pub struct ExpandedRegionResult {
+    pub new_nodes: Vec<NodeId>,
+    #[allow(dead_code)]
+    pub anchor_node: NodeId,
+}
+
 /// Complete directional road network graph plus layout metadata for rendering.
 #[derive(Clone, Debug)]
 pub struct RoadGraph {
@@ -1160,10 +1191,11 @@ impl RoadGraph {
         let half_corridor_width = lane_width * lanes_per_direction as f32;
         let base_radius = half_corridor_width + 2.4;
 
-        // 1. Place 20..26 intersections inside an irregular, tilted organic footprint.
-        let target_nodes = 20 + rng.next_usize(7);
-        let half_w = rng.range_f32(250.0, 295.0);
-        let half_h = rng.range_f32(180.0, 220.0);
+        // 1. Place 7..=9 intersections inside an irregular, tilted organic footprint
+        //    so early routes have fewer intersections between sources and destinations.
+        let target_nodes = 7 + rng.next_usize(3);
+        let half_w = rng.range_f32(165.0, 195.0);
+        let half_h = rng.range_f32(120.0, 150.0);
         let tilt = rng.range_f32(-0.52, 0.52);
         let cos_t = tilt.cos();
         let sin_t = tilt.sin();
@@ -1175,19 +1207,19 @@ impl RoadGraph {
         let mut positions: Vec<Vec2> = Vec::with_capacity(target_nodes);
         // Seed one slightly off-center hub node so interior loops form naturally.
         positions.push(Vec2::new(
-            rng.range_f32(-30.0, 30.0),
-            rng.range_f32(-24.0, 24.0),
+            rng.range_f32(-22.0, 22.0),
+            rng.range_f32(-18.0, 18.0),
         ));
 
-        let mut min_node_dist = 84.0f32;
+        let mut min_node_dist = 92.0f32;
         let mut attempts = 0usize;
         while positions.len() < target_nodes && attempts < 1400 {
             attempts += 1;
-            if attempts == 550 && positions.len() < 18 {
-                min_node_dist = 74.0;
+            if attempts == 550 && positions.len() < target_nodes {
+                min_node_dist = 80.0;
             }
-            if attempts == 1000 && positions.len() < 16 {
-                min_node_dist = 66.0;
+            if attempts == 1000 && positions.len() < target_nodes {
+                min_node_dist = 70.0;
             }
             let angle = rng.range_f32(0.0, std::f32::consts::TAU);
             let radial_mod =
@@ -1752,8 +1784,8 @@ impl RoadGraph {
         }
 
         // 2f. Add extra off-map expansion stubs on eligible 3-way perimeter nodes (bringing them to 4)
-        //     so there are always 4..7 roads leading off the map in varied directions.
-        let target_stubs = 5 + rng.next_usize(3);
+        //     so there are always 3..=6 roads leading off the map in varied directions.
+        let target_stubs = 4 + rng.next_usize(3);
         let mut stub_candidates: Vec<(usize, Vec2)> = Vec::new();
         for &u in &node_order {
             if total_deg(u, &adj, &planned_stubs) >= 4
@@ -2295,11 +2327,13 @@ impl RoadGraph {
                     let shares_s = s.node == u || s.node == v;
                     for seg in pts.windows(2) {
                         let mid = (seg[0] + seg[1]) * 0.5;
-                        if shares_s && mid.distance(sa) < 22.0 {
+                        let near_shared = shares_s && mid.distance(sa) < 35.0;
+                        if shares_s && mid.distance(sa) < 12.0 {
                             continue;
                         }
                         if segments_intersect(seg[0], seg[1], sa, sb)
-                            || segment_segment_dist_sq(seg[0], seg[1], sa, sb) < 25.0 * 25.0
+                            || (!near_shared
+                                && segment_segment_dist_sq(seg[0], seg[1], sa, sb) < 25.0 * 25.0)
                         {
                             clear_ok = false;
                             break;
@@ -2324,21 +2358,26 @@ impl RoadGraph {
 
                     for s1 in pts.windows(2) {
                         let m1 = (s1[0] + s1[1]) * 0.5;
-                        if (shares_u && m1.distance(pa) < 22.0)
-                            || (shares_v && m1.distance(pb) < 22.0)
+                        if (shares_u && m1.distance(pa) < 12.0)
+                            || (shares_v && m1.distance(pb) < 12.0)
                         {
                             continue;
                         }
                         for s2 in other_pts.windows(2) {
                             let m2 = (s2[0] + s2[1]) * 0.5;
-                            if (shares_u && m2.distance(pa) < 22.0)
-                                || (shares_v && m2.distance(pb) < 22.0)
+                            if (shares_u && m2.distance(pa) < 12.0)
+                                || (shares_v && m2.distance(pb) < 12.0)
                             {
                                 continue;
                             }
+                            let near_shared = (shares_u
+                                && m1.distance(pa) < 35.0
+                                && m2.distance(pa) < 35.0)
+                                || (shares_v && m1.distance(pb) < 35.0 && m2.distance(pb) < 35.0);
                             if segments_intersect(s1[0], s1[1], s2[0], s2[1])
-                                || segment_segment_dist_sq(s1[0], s1[1], s2[0], s2[1])
-                                    < 25.0 * 25.0
+                                || (!near_shared
+                                    && segment_segment_dist_sq(s1[0], s1[1], s2[0], s2[1])
+                                        < 25.0 * 25.0)
                             {
                                 clear_ok = false;
                                 break;
@@ -2585,30 +2624,584 @@ impl RoadGraph {
         }
 
         // 7. Compute exact world bounds from nodes, curved edges, and expansion stubs.
+        graph.recompute_bounds();
+        graph
+    }
+
+    /// Recomputes world-space bounding box from all nodes, curved edges, and expansion stubs.
+    pub fn recompute_bounds(&mut self) {
         let mut bmin = Vec2::splat(f32::INFINITY);
         let mut bmax = Vec2::splat(f32::NEG_INFINITY);
-        for node in &graph.nodes {
+        for node in &self.nodes {
             let pad = Vec2::splat(node.radius + 8.0);
             bmin = bmin.min(node.position - pad);
             bmax = bmax.max(node.position + pad);
         }
-        for edge in &graph.edges {
+        for edge in &self.edges {
             for s in 1..8 {
                 let pt = edge.spline.sample_at_t(s as f32 / 8.0).position;
                 bmin = bmin.min(pt);
                 bmax = bmax.max(pt);
             }
         }
-        for stub in &graph.expansion_stubs {
+        for stub in &self.expansion_stubs {
             let mid_pt = stub.spline.sample_at_t(0.65).position;
             bmin = bmin.min(mid_pt);
             bmax = bmax.max(mid_pt);
         }
         let margin = Vec2::splat(48.0);
-        graph.bounds_min = bmin - margin;
-        graph.bounds_max = bmax + margin;
+        self.bounds_min = bmin - margin;
+        self.bounds_max = bmax + margin;
+    }
 
-        graph
+    /// Evaluates expanding off `stub_idx` into open space clear of existing roads,
+    /// intersections, remaining stubs, and `blocked_zones`.
+    pub fn try_plan_expansion_from_stub(
+        &self,
+        stub_idx: usize,
+        blocked_zones: &[BlockedFacilityZone],
+        expansion_salt: u64,
+    ) -> Option<PlannedExpansion> {
+        let stub = self.expansion_stubs.get(stub_idx)?;
+        let anchor_node = stub.node_id;
+        let anchor_pos = self.nodes[anchor_node].position;
+        let n0_pos = stub.spline.p3;
+        let stub_len = stub.length();
+        let end_dir = stub
+            .spline
+            .sample_at_distance(stub_len)
+            .tangent
+            .normalize_or_zero();
+        if end_dir.length_squared() < 0.5 {
+            return None;
+        }
+
+        // Pre-sample existing internal edges and non-consumed stubs for fast clearance checks.
+        let mut existing_edge_polylines: Vec<(NodeId, NodeId, Vec<Vec2>)> = Vec::new();
+        for edge in &self.edges {
+            if edge.start_node < edge.end_node {
+                let pts: Vec<Vec2> = (0..=10)
+                    .map(|i| edge.spline.sample_at_t(i as f32 / 10.0).position)
+                    .collect();
+                existing_edge_polylines.push((edge.start_node, edge.end_node, pts));
+            }
+        }
+        let mut other_stub_polylines: Vec<(usize, Vec<Vec2>)> = Vec::new();
+        for (sid, s) in self.expansion_stubs.iter().enumerate() {
+            if sid == stub_idx {
+                continue;
+            }
+            let pts: Vec<Vec2> = (0..=8)
+                .map(|i| s.spline.sample_at_t(i as f32 / 8.0).position)
+                .collect();
+            other_stub_polylines.push((sid, pts));
+        }
+
+        let is_point_clear = |pt: Vec2, is_n0: bool| -> Option<f32> {
+            let mut min_clear = f32::INFINITY;
+            for node in &self.nodes {
+                if is_n0 && node.id == anchor_node {
+                    continue;
+                }
+                let potential_r = node
+                    .radius
+                    .max(roundabout_outer_radius(node.base_radius));
+                let req = 74.0 + potential_r;
+                let d = pt.distance(node.position);
+                if d < req {
+                    return None;
+                }
+                min_clear = min_clear.min(d - potential_r);
+            }
+            for z in blocked_zones {
+                let pad_req = z.half_size * 1.42 + if is_n0 { 16.0 } else { 22.0 };
+                let d_pad = pt.distance(z.center);
+                if d_pad < pad_req {
+                    return None;
+                }
+                min_clear = min_clear.min(d_pad - z.half_size * 1.42);
+                let d_dw = point_segment_dist_sq(pt, z.host_pos, z.gate_pos).sqrt();
+                if d_dw < 30.0 {
+                    return None;
+                }
+                min_clear = min_clear.min(d_dw);
+            }
+            let edge_req = if is_n0 { 28.0 } else { 44.0 };
+            for (ea, eb, pts) in &existing_edge_polylines {
+                if is_n0 && (*ea == anchor_node || *eb == anchor_node) {
+                    continue;
+                }
+                for seg in pts.windows(2) {
+                    let d = point_segment_dist_sq(pt, seg[0], seg[1]).sqrt();
+                    if d < edge_req {
+                        return None;
+                    }
+                    min_clear = min_clear.min(d);
+                }
+            }
+            for (_, pts) in &other_stub_polylines {
+                for seg in pts.windows(2) {
+                    let d = point_segment_dist_sq(pt, seg[0], seg[1]).sqrt();
+                    if d < edge_req {
+                        return None;
+                    }
+                    min_clear = min_clear.min(d);
+                }
+            }
+            Some(min_clear)
+        };
+
+        let Some(n0_clear) = is_point_clear(n0_pos, true) else {
+            return None;
+        };
+
+        let lanes_per_dir = self.edges.first().map_or(1, |e| e.lanes.len());
+        let base_radius = self.lane_width * lanes_per_dir as f32 + 2.4;
+        let half_corridor_width = self.lane_width * lanes_per_dir as f32;
+        let bridge_in_dir = (stub.spline.p2 - n0_pos).normalize_or_zero();
+        let edge_pairs: [(usize, usize); 6] = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 4), (3, 4)];
+
+        let rotate_vec = |v: Vec2, angle: f32| -> Vec2 {
+            let (s, c) = angle.sin_cos();
+            Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c).normalize_or_zero()
+        };
+
+        let mut best_plan: Option<PlannedExpansion> = None;
+
+        for &angle_deg in &[0.0f32, 16.0, -16.0, 32.0, -32.0, 48.0, -48.0] {
+            for &scale in &[1.0f32, 1.16, 0.88] {
+                let mut rng = DeterministicRng::new(
+                    self.seed
+                        ^ expansion_salt
+                        ^ ((stub_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                );
+                let fwd = rotate_vec(end_dir, angle_deg.to_radians());
+                let perp = Vec2::new(-fwd.y, fwd.x);
+
+                let n1 = n0_pos
+                    + fwd * (88.0 * scale + rng.range_f32(-8.0, 10.0))
+                    - perp * (66.0 * scale + rng.range_f32(-6.0, 10.0));
+                let n2 = n0_pos
+                    + fwd * (88.0 * scale + rng.range_f32(-8.0, 10.0))
+                    + perp * (66.0 * scale + rng.range_f32(-6.0, 10.0));
+                let n3 = n0_pos
+                    + fwd * (174.0 * scale + rng.range_f32(-8.0, 12.0))
+                    - perp * (52.0 * scale + rng.range_f32(-6.0, 10.0));
+                let n4 = n0_pos
+                    + fwd * (174.0 * scale + rng.range_f32(-8.0, 12.0))
+                    + perp * (52.0 * scale + rng.range_f32(-6.0, 10.0));
+                let new_positions = vec![n0_pos, n1, n2, n3, n4];
+
+                // Check node clearances against existing geometry and pairwise separation.
+                let mut min_clear = n0_clear;
+                let mut nodes_ok = true;
+                for &pt in &new_positions[1..] {
+                    if let Some(c) = is_point_clear(pt, false) {
+                        min_clear = min_clear.min(c);
+                    } else {
+                        nodes_ok = false;
+                        break;
+                    }
+                }
+                if !nodes_ok {
+                    continue;
+                }
+                for i in 0..new_positions.len() {
+                    for j in (i + 1)..new_positions.len() {
+                        if new_positions[i].distance(new_positions[j]) < 74.0 {
+                            nodes_ok = false;
+                            break;
+                        }
+                    }
+                    if !nodes_ok {
+                        break;
+                    }
+                }
+                if !nodes_ok {
+                    continue;
+                }
+
+                // Check segment clearances against existing edges, stubs, nodes, and facilities.
+                let mut segs_ok = true;
+                for &(lu, lv) in &edge_pairs {
+                    let pa = new_positions[lu];
+                    let pb = new_positions[lv];
+                    for node in &self.nodes {
+                        let potential_r = node
+                            .radius
+                            .max(roundabout_outer_radius(node.base_radius));
+                        if point_segment_dist_sq(node.position, pa, pb)
+                            < (potential_r + 28.0).powi(2)
+                        {
+                            segs_ok = false;
+                            break;
+                        }
+                    }
+                    if !segs_ok {
+                        break;
+                    }
+                    for z in blocked_zones {
+                        if point_segment_dist_sq(z.center, pa, pb)
+                            < (z.half_size * 1.42 + 16.0).powi(2)
+                            || segment_segment_dist_sq(pa, pb, z.host_pos, z.gate_pos)
+                                < 26.0 * 26.0
+                        {
+                            segs_ok = false;
+                            break;
+                        }
+                    }
+                    if !segs_ok {
+                        break;
+                    }
+                    for (_, _, pts) in &existing_edge_polylines {
+                        if pts.windows(2).any(|s| {
+                            segments_intersect(pa, pb, s[0], s[1])
+                                || segment_segment_dist_sq(pa, pb, s[0], s[1]) < 30.0 * 30.0
+                        }) {
+                            segs_ok = false;
+                            break;
+                        }
+                    }
+                    if !segs_ok {
+                        break;
+                    }
+                    for (_, pts) in &other_stub_polylines {
+                        if pts.windows(2).any(|s| {
+                            segments_intersect(pa, pb, s[0], s[1])
+                                || segment_segment_dist_sq(pa, pb, s[0], s[1]) < 30.0 * 30.0
+                        }) {
+                            segs_ok = false;
+                            break;
+                        }
+                    }
+                    if !segs_ok {
+                        break;
+                    }
+                }
+                if !segs_ok {
+                    continue;
+                }
+
+                // Compute smooth aligned arm tangents for the 5 new nodes + 2 outward frontier stubs.
+                let mut desired_dirs: Vec<(Vec2, Vec2)> = edge_pairs
+                    .iter()
+                    .map(|&(lu, lv)| {
+                        let d = (new_positions[lv] - new_positions[lu]).normalize_or_zero();
+                        (d, -d)
+                    })
+                    .collect();
+
+                // At n0 (degree 3: bridge_in_dir, n0->n1, n0->n2), snap n0->n1 / n0->n2 gently
+                // away from bridge_in_dir so n0 forms a crisp symmetric Y/T gateway.
+                let d01 = (new_positions[1] - new_positions[0]).normalize_or_zero();
+                let d02 = (new_positions[2] - new_positions[0]).normalize_or_zero();
+                desired_dirs[0].0 = d01;
+                desired_dirs[1].0 = d02;
+
+                // At n1 and n2 (degree 3 internal), softly align through-paths n0->n1->n3 and n0->n2->n4.
+                let n1_axis = (new_positions[3] - new_positions[0]).normalize_or_zero();
+                if n1_axis.length_squared() > 0.5
+                    && (-n1_axis).dot((new_positions[0] - new_positions[1]).normalize_or_zero())
+                        > 0.72
+                    && n1_axis.dot((new_positions[3] - new_positions[1]).normalize_or_zero()) > 0.72
+                {
+                    desired_dirs[0].1 = -n1_axis;
+                    desired_dirs[3].0 = n1_axis;
+                }
+                let n2_axis = (new_positions[4] - new_positions[0]).normalize_or_zero();
+                if n2_axis.length_squared() > 0.5
+                    && (-n2_axis).dot((new_positions[0] - new_positions[2]).normalize_or_zero())
+                        > 0.72
+                    && n2_axis.dot((new_positions[4] - new_positions[2]).normalize_or_zero()) > 0.72
+                {
+                    desired_dirs[1].1 = -n2_axis;
+                    desired_dirs[4].0 = n2_axis;
+                }
+
+                let mut new_edges: Vec<(usize, usize, Vec2, Vec2)> =
+                    Vec::with_capacity(edge_pairs.len());
+                let mut new_edge_samples: Vec<Vec<Vec2>> = Vec::with_capacity(edge_pairs.len());
+                for (ei, &(lu, lv)) in edge_pairs.iter().enumerate() {
+                    let pa = new_positions[lu];
+                    let pb = new_positions[lv];
+                    let len = pa.distance(pb).max(1.0);
+                    let (du, dv) = desired_dirs[ei];
+                    let p1 = pa + du * (0.36 * len);
+                    let p2 = pb + dv * (0.36 * len);
+                    let pts: Vec<Vec2> = (0..=10)
+                        .map(|s| eval_cubic_position(pa, p1, p2, pb, s as f32 / 10.0))
+                        .collect();
+                    new_edges.push((lu, lv, p1, p2));
+                    new_edge_samples.push(pts);
+                }
+
+                // Place 2 outward expansion stubs on n3 and n4 so every new node has degree 3..=4.
+                let mut new_stubs: Vec<(usize, Vec2, Spline1D)> = Vec::new();
+                for (local_n, default_bias) in [(3usize, -0.35f32), (4usize, 0.35f32)] {
+                    let pa = new_positions[local_n];
+                    let stub_len = rng.range_f32(98.0, 122.0);
+                    let base_dir = (fwd + perp * default_bias).normalize_or_zero();
+                    let mut chosen_stub: Option<(Vec2, Spline1D)> = None;
+                    for &deg in &[0.0f32, 18.0, -18.0, 36.0, -36.0, 56.0, -56.0] {
+                        let dir = rotate_vec(base_dir, deg.to_radians());
+                        let pb = pa + dir * stub_len;
+                        // Check angular separation against n3/n4's 2 internal arms.
+                        let mut angle_ok = true;
+                        for (ei, &(lu, lv)) in edge_pairs.iter().enumerate() {
+                            if lu == local_n || lv == local_n {
+                                let arm_d = if lu == local_n {
+                                    desired_dirs[ei].0
+                                } else {
+                                    desired_dirs[ei].1
+                                };
+                                if arm_d.dot(dir) > 48.0f32.to_radians().cos() {
+                                    angle_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !angle_ok {
+                            continue;
+                        }
+                        // Check clearance of stub ray against nodes, edges, and facilities.
+                        let mut clear_ok = true;
+                        for (li, &lp) in new_positions.iter().enumerate() {
+                            if li != local_n && point_segment_dist_sq(lp, pa, pb) < 42.0 * 42.0 {
+                                clear_ok = false;
+                                break;
+                            }
+                        }
+                        if !clear_ok {
+                            continue;
+                        }
+                        for node in &self.nodes {
+                            let potential_r = node
+                                .radius
+                                .max(roundabout_outer_radius(node.base_radius));
+                            if point_segment_dist_sq(node.position, pa, pb)
+                                < (potential_r + 36.0).powi(2)
+                            {
+                                clear_ok = false;
+                                break;
+                            }
+                        }
+                        if !clear_ok {
+                            continue;
+                        }
+                        for z in blocked_zones {
+                            if point_segment_dist_sq(z.center, pa, pb)
+                                < (z.half_size * 1.42 + 18.0).powi(2)
+                            {
+                                clear_ok = false;
+                                break;
+                            }
+                        }
+                        if !clear_ok {
+                            continue;
+                        }
+                        for (_, _, pts) in &existing_edge_polylines {
+                            if pts.windows(2).any(|s| {
+                                segments_intersect(pa, pb, s[0], s[1])
+                                    || segment_segment_dist_sq(pa, pb, s[0], s[1]) < 32.0 * 32.0
+                            }) {
+                                clear_ok = false;
+                                break;
+                            }
+                        }
+                        if !clear_ok {
+                            continue;
+                        }
+                        for (other_ln, _, other_sp) in &new_stubs {
+                            let oa = new_positions[*other_ln];
+                            let ob = other_sp.p3;
+                            if segments_intersect(pa, pb, oa, ob)
+                                || segment_segment_dist_sq(pa, pb, oa, ob) < 40.0 * 40.0
+                            {
+                                clear_ok = false;
+                                break;
+                            }
+                        }
+                        if clear_ok {
+                            let bend = perp * (default_bias * 0.14 * stub_len);
+                            let spline = Spline1D::cubic(
+                                pa,
+                                pa + dir * (0.34 * stub_len) + bend * 0.4,
+                                pb - dir * (0.34 * stub_len) + bend,
+                                pb,
+                            );
+                            chosen_stub = Some((dir, spline));
+                            break;
+                        }
+                    }
+                    if let Some((dir, spline)) = chosen_stub {
+                        new_stubs.push((local_n, dir, spline));
+                    }
+                }
+                if new_stubs.len() < 2 {
+                    continue;
+                }
+
+                // Compute radii and signal bases for the 5 new intersections.
+                let mut new_radii = vec![base_radius; new_positions.len()];
+                let mut new_bases = vec![Vec2::X; new_positions.len()];
+                for lu in 0..new_positions.len() {
+                    let mut exit_dirs: Vec<Vec2> = Vec::new();
+                    let mut min_len = f32::INFINITY;
+                    if lu == 0 && bridge_in_dir.length_squared() > 0.5 {
+                        exit_dirs.push(bridge_in_dir);
+                        min_len = min_len.min(anchor_pos.distance(n0_pos));
+                    }
+                    for (ei, &(ea, eb)) in edge_pairs.iter().enumerate() {
+                        if ea == lu {
+                            exit_dirs.push(desired_dirs[ei].0);
+                            min_len = min_len.min(new_positions[ea].distance(new_positions[eb]));
+                        } else if eb == lu {
+                            exit_dirs.push(desired_dirs[ei].1);
+                            min_len = min_len.min(new_positions[ea].distance(new_positions[eb]));
+                        }
+                    }
+                    for (sn, sdir, sp) in &new_stubs {
+                        if *sn == lu {
+                            exit_dirs.push(*sdir);
+                            min_len = min_len.min(sp.length());
+                        }
+                    }
+                    if exit_dirs.len() >= 2 {
+                        let mut angles: Vec<f32> =
+                            exit_dirs.iter().map(|d| d.y.atan2(d.x)).collect();
+                        angles.sort_by(|a, b| a.total_cmp(b));
+                        let mut min_sep = std::f32::consts::TAU;
+                        for i in 0..angles.len() {
+                            let next = if i + 1 < angles.len() {
+                                angles[i + 1]
+                            } else {
+                                angles[0] + std::f32::consts::TAU
+                            };
+                            min_sep = min_sep.min(next - angles[i]);
+                        }
+                        let half_tan = (0.5 * min_sep.clamp(0.45, std::f32::consts::PI)).tan();
+                        let needed = (half_corridor_width / half_tan.max(0.25)) + 1.2;
+                        let max_allowed = (min_len * 0.24).max(base_radius);
+                        new_radii[lu] = base_radius
+                            .max(needed)
+                            .clamp(base_radius, max_allowed.min(base_radius + 4.0));
+
+                        let mut best_dot = 1.0f32;
+                        let mut best_pair = (0usize, 1usize);
+                        for i in 0..exit_dirs.len() {
+                            for j in (i + 1)..exit_dirs.len() {
+                                let d = exit_dirs[i].dot(exit_dirs[j]);
+                                if d < best_dot {
+                                    best_dot = d;
+                                    best_pair = (i, j);
+                                }
+                            }
+                        }
+                        if best_dot <= -0.45 {
+                            let basis =
+                                (exit_dirs[best_pair.0] - exit_dirs[best_pair.1]).normalize_or_zero();
+                            if basis.length_squared() > 0.5 {
+                                new_bases[lu] = basis;
+                            }
+                        } else {
+                            new_bases[lu] = exit_dirs[0];
+                        }
+                    }
+                }
+                let _ = new_edge_samples;
+
+                // Slightly prefer unrotated centered fans (`angle_deg == 0`, `scale == 1.0`) when equally clear.
+                let score = min_clear - angle_deg.abs() * 0.25 - (scale - 1.0).abs() * 12.0;
+                if best_plan.as_ref().is_none_or(|p| score > p.clearance_score) {
+                    best_plan = Some(PlannedExpansion {
+                        stub_idx,
+                        anchor_node,
+                        bridge_spline: stub.spline.clone(),
+                        new_positions,
+                        new_radii,
+                        new_bases,
+                        new_edges,
+                        new_stubs,
+                        clearance_score: score,
+                    });
+                }
+            }
+        }
+
+        best_plan
+    }
+
+    /// Commits a [`PlannedExpansion`], turning the consumed stub into a bidirectional road
+    /// and appending the new intersections, curvy roads, and outward stubs while preserving
+    /// all existing node and road IDs.
+    pub fn apply_expansion(&mut self, plan: PlannedExpansion) -> ExpandedRegionResult {
+        let lanes_per_direction = self.edges.first().map_or(1, |e| e.lanes.len());
+        let lane_width = self.lane_width;
+        let base_node_id = self.nodes.len();
+
+        // 1. Remove the consumed expansion stub and prepare new nodes.
+        self.expansion_stubs.remove(plan.stub_idx);
+
+        let mut new_nodes = Vec::with_capacity(plan.new_positions.len());
+        for (li, &pos) in plan.new_positions.iter().enumerate() {
+            let nid = base_node_id + li;
+            let rule = TrafficRule::StopSign {
+                min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
+            };
+            let mut node = IntersectionNode::new(nid, pos, plan.new_radii[li], rule);
+            node.signal_basis = plan.new_bases[li];
+            self.nodes.push(node);
+            new_nodes.push(nid);
+        }
+
+        // 2. Connect anchor_node <-> new_0 using the exact stub spline, preserving anchor junction geometry.
+        self.add_curved_bidirectional_road(
+            plan.anchor_node,
+            base_node_id,
+            plan.bridge_spline.p1,
+            plan.bridge_spline.p2,
+            lanes_per_direction,
+            lane_width,
+        );
+
+        // 3. Connect the new region's internal roads.
+        for (lu, lv, p1, p2) in plan.new_edges {
+            self.add_curved_bidirectional_road(
+                base_node_id + lu,
+                base_node_id + lv,
+                p1,
+                p2,
+                lanes_per_direction,
+                lane_width,
+            );
+        }
+
+        // 4. Append the new outward expansion stubs and re-index all stub IDs cleanly.
+        for (local_n, dir, spline) in plan.new_stubs {
+            self.expansion_stubs.push(ExpansionStub {
+                id: 0,
+                node_id: base_node_id + local_n,
+                lane_count: lanes_per_direction,
+                lane_width,
+                direction: dir,
+                spline,
+            });
+        }
+        for node in &mut self.nodes {
+            node.expansion_stubs.clear();
+        }
+        for (sid, stub) in self.expansion_stubs.iter_mut().enumerate() {
+            stub.id = sid;
+            self.nodes[stub.node_id].expansion_stubs.push(sid);
+        }
+
+        self.recompute_bounds();
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+
+        ExpandedRegionResult {
+            new_nodes,
+            anchor_node: plan.anchor_node,
+        }
     }
 
     /// Adds two opposite directed [`RoadEdge`]s connecting `node_a` and `node_b` along a straight line.
@@ -3087,13 +3680,13 @@ mod tests {
                 .any(|(a, b)| a.position.distance(b.position) > 1.0);
         assert!(differs, "Expected distinct seeds to yield distinct maps");
 
-        // Validate bigger footprint, connectivity, 3-or-4-road intersections, stubs,
+        // Validate smaller starting footprint, connectivity, 3-or-4-road intersections, stubs,
         // and curvature across 120 seeds.
         for i in 0..120u64 {
             let s = hash_seed(&format!("test-seed-{i}"));
             let g = RoadGraph::new_organic(s, 2);
             assert!(
-                g.nodes.len() >= 18 && g.nodes.len() <= 26,
+                g.nodes.len() >= 5 && g.nodes.len() <= 9,
                 "Unexpected node count {} for seed {i}",
                 g.nodes.len()
             );
@@ -3172,6 +3765,51 @@ mod tests {
                 curvy_count * 5 >= g.edges.len() * 2,
                 "Expected curvy roads on seed {i}, got {curvy_count}/{}",
                 g.edges.len()
+            );
+        }
+    }
+
+    #[test]
+    fn organic_region_expansion_adds_connected_nodes_without_breaking_existing_ids() {
+        for i in 0..80u64 {
+            let s = hash_seed(&format!("expand-seed-{i}"));
+            let mut g = RoadGraph::new_organic(s, 1);
+            let orig_nodes = g.nodes.len();
+            let orig_edges = g.edges.len();
+            let orig_stubs = g.expansion_stubs.len();
+            let orig_pos0 = g.nodes[0].position;
+
+            let best = (0..g.expansion_stubs.len())
+                .filter_map(|si| g.try_plan_expansion_from_stub(si, &[], 1))
+                .max_by(|a, b| a.clearance_score.total_cmp(&b.clearance_score))
+                .expect("at least one expansion stub should be clear");
+
+            let res = g.apply_expansion(best);
+            assert_eq!(res.new_nodes.len(), 5);
+            assert_eq!(g.nodes.len(), orig_nodes + 5);
+            assert_eq!(g.nodes[0].position, orig_pos0);
+            assert!(g.edges.len() > orig_edges);
+            assert_eq!(g.expansion_stubs.len(), orig_stubs - 1 + 2);
+
+            for (idx, stub) in g.expansion_stubs.iter().enumerate() {
+                assert_eq!(stub.id, idx);
+                assert!(g.nodes[stub.node_id].expansion_stubs.contains(&idx));
+            }
+            for node in &g.nodes {
+                let deg = node.connected_road_count();
+                assert!(
+                    deg == 3 || deg == 4,
+                    "Expanded node {} has {} roads on seed {i}",
+                    node.id,
+                    deg
+                );
+                assert!(node.incoming_roads.len() >= 2 && node.outgoing_roads.len() >= 2);
+            }
+
+            let dists = g.distances_to(0);
+            assert!(
+                dists.iter().all(|&d| d != u32::MAX),
+                "Expanded graph disconnected on seed {i}"
             );
         }
     }

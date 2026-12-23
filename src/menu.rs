@@ -1161,11 +1161,16 @@ impl NewGameUi {
         let mut lx = pb.x + 14.0;
         let square_farm_color = Color::new(0.36, 0.78, 1.0, 1.0);
         let station_color = Color::new(0.78, 0.56, 1.0, 1.0);
+        let (src_legend, dst_legend) = match preview_logistics.starting_commodity {
+            CommodityKind::Circle => ((farm_color, "Circle Farm"), (market_color, "Circle Market")),
+            CommodityKind::Square => (
+                (square_farm_color, "Square Farm"),
+                (station_color, "Train Station"),
+            ),
+        };
         let legend_items = [
-            (farm_color, "Circle Farm"),
-            (market_color, "Market"),
-            (square_farm_color, "Square Farm"),
-            (station_color, "Station"),
+            src_legend,
+            dst_legend,
             (Color::new(0.18, 0.90, 0.48, 1.0), "Signal"),
             (Color::new(0.84, 0.21, 0.22, 1.0), "Stop"),
             (Color::new(0.54, 0.60, 0.68, 1.0), "Roundabout"),
@@ -1317,13 +1322,11 @@ impl NewGameUi {
                     TrafficRule::Yield => yields += 1,
                 }
             }
-            let farm = preview_logistics.source();
-            let market = preview_logistics.destination();
-            let hops = market
-                .distances_to_host
-                .get(farm.host_node)
-                .copied()
-                .unwrap_or(0);
+            let start_kind = preview_logistics.starting_commodity;
+            let chain_col = match start_kind {
+                CommodityKind::Circle => farm_color,
+                CommodityKind::Square => square_farm_color,
+            };
 
             draw_text("MAP SUMMARY", sc.x + 14.0, sc.y + 22.0, 14.0, accent_color);
 
@@ -1344,29 +1347,21 @@ impl NewGameUi {
                     ),
                     muted_color,
                 ),
-                (
-                    format!(
-                        "Circle (#{:02}) -> Market (#{:02})  ({} hops)",
-                        farm.host_node, market.host_node, hops
-                    ),
-                    farm_color,
-                ),
             ];
-            if let (Some(sq_farm), Some(sq_dest)) = (
-                preview_logistics.square_source(),
-                preview_logistics.square_destination(),
-            ) {
-                let sq_hops = sq_dest
+            for route in &preview_logistics.routes {
+                let src = &preview_logistics.facilities[route.source_id];
+                let dst = &preview_logistics.facilities[route.dest_id];
+                let hops = dst
                     .distances_to_host
-                    .get(sq_farm.host_node)
+                    .get(src.host_node)
                     .copied()
                     .unwrap_or(0);
                 rows.push((
                     format!(
-                        "Square (#{:02}) -> Station (#{:02})  ({} hops)",
-                        sq_farm.host_node, sq_dest.host_node, sq_hops
+                        "{} (#{:02}) -> {} (#{:02})  ({} hops)",
+                        src.name, src.host_node, dst.name, dst.host_node, hops
                     ),
-                    square_farm_color,
+                    chain_col,
                 ));
             }
             rows.push((
@@ -1514,21 +1509,25 @@ pub fn draw_preview_world_labels(
         let screen_pos = world_to_viewport_screen(camera, viewport, anchor_world);
 
         let (tag, accent) = match (facility.kind, facility.commodity) {
-            (FacilityKind::Source, CommodityKind::Circle) => {
-                ("FARM", Color::new(0.30, 0.96, 0.58, 1.0))
-            }
-            (FacilityKind::Source, CommodityKind::Square) => {
-                ("SQ FARM", Color::new(0.36, 0.78, 1.0, 1.0))
-            }
-            (FacilityKind::Destination, CommodityKind::Circle) => {
-                ("MARKET", Color::new(0.98, 0.76, 0.24, 1.0))
-            }
-            (FacilityKind::Destination, CommodityKind::Square) => {
-                ("STATION", Color::new(0.78, 0.56, 1.0, 1.0))
-            }
+            (FacilityKind::Source, CommodityKind::Circle) => (
+                facility.name.to_uppercase().replace("CIRCLE ", ""),
+                Color::new(0.30, 0.96, 0.58, 1.0),
+            ),
+            (FacilityKind::Source, CommodityKind::Square) => (
+                facility.name.to_uppercase().replace("SQUARE ", "SQ "),
+                Color::new(0.36, 0.78, 1.0, 1.0),
+            ),
+            (FacilityKind::Destination, CommodityKind::Circle) => (
+                "MARKET".to_owned(),
+                Color::new(0.98, 0.76, 0.24, 1.0),
+            ),
+            (FacilityKind::Destination, CommodityKind::Square) => (
+                "STATION".to_owned(),
+                Color::new(0.78, 0.56, 1.0, 1.0),
+            ),
         };
 
-        let dims = measure_text(tag, None, 13, 1.0);
+        let dims = measure_text(&tag, None, 13, 1.0);
         let pad_x = 6.0;
         let box_w = dims.width + pad_x * 2.0;
         let box_h = 18.0;
@@ -1537,7 +1536,7 @@ pub fn draw_preview_world_labels(
 
         draw_rectangle(bx, by, box_w, box_h, Color::new(0.04, 0.06, 0.09, 0.90));
         draw_rectangle_lines(bx, by, box_w, box_h, 1.0, accent);
-        draw_text(tag, bx + pad_x, by + 13.0, 13.0, accent);
+        draw_text(&tag, bx + pad_x, by + 13.0, 13.0, accent);
     }
 
     {

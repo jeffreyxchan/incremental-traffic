@@ -151,7 +151,7 @@ impl NodeMenu {
                 if add_btn.contains(mouse) {
                     if let Some(route) = logistics.routes.get(*route_id) {
                         let cost = route.next_truck_cost();
-                        let route_name = route.name;
+                        let route_name = route.name.clone();
                         if logistics.credits < cost {
                             self.set_feedback(format!("Need ${} to add truck", cost));
                         } else if sim.purchase_and_spawn_route_truck(graph, logistics, *route_id) {
@@ -511,7 +511,7 @@ impl NodeMenu {
             );
 
             draw_text(
-                route.name,
+                &route.name,
                 card_rect.x + 12.0,
                 card_rect.y + 22.0,
                 16.0,
@@ -704,10 +704,12 @@ mod tests {
     use crate::road_graph::RoadGraph;
 
     #[test]
-    fn node_menu_layout_fits_inside_popup_for_all_four_facilities() {
-        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
-        let logistics = LogisticsWorld::new_city(&graph);
-        assert_eq!(logistics.facilities.len(), 4);
+    fn node_menu_layout_fits_inside_popup_for_level1_and_expanded_facilities() {
+        let mut graph = RoadGraph::new_organic(crate::road_graph::hash_seed("tokyo-99"), 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        assert_eq!(logistics.facilities.len(), 3);
+        assert!(logistics.expand_for_region(&mut graph));
+        assert_eq!(logistics.facilities.len(), 5);
 
         for fid in 0..logistics.facilities.len() {
             let offers = logistics.upgrade_offers(fid);
@@ -717,7 +719,15 @@ mod tests {
                 .map(|r| r.id)
                 .collect();
             assert!(!offers.is_empty());
-            assert_eq!(route_ids.len(), 1);
+            if fid == logistics.dest_id {
+                assert_eq!(
+                    route_ids.len(),
+                    2,
+                    "Level 1 destination should list both incoming routes"
+                );
+            } else {
+                assert_eq!(route_ids.len(), 1);
+            }
 
             let layout = compute_layout(1280.0, 800.0, &offers, &route_ids);
             assert!(layout.popup.x >= 0.0 && layout.popup.y >= 0.0);
