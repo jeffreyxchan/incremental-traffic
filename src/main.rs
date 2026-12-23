@@ -11,6 +11,7 @@
 mod logistics;
 mod renderer;
 mod road_graph;
+mod settings;
 mod vehicle;
 
 use macroquad::prelude::*;
@@ -18,6 +19,7 @@ use macroquad::prelude::*;
 use logistics::{FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS};
 use renderer::InstancedWorldRenderer;
 use road_graph::{NodeId, RoadGraph};
+use settings::{GameSettings, SettingsMenu, HUD_BUTTON_WIDTH};
 use vehicle::{TrafficSimulation, TRUCK_MAX_LOAD};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
@@ -30,6 +32,9 @@ const LANES_PER_DIRECTION: usize = 1;
 const DELIVERY_TRUCK_COUNT: usize = 12;
 const AMBIENT_VEHICLE_COUNT: usize = 88;
 const SIMULATION_SEED: u64 = 0x5452_4146_4649_4331;
+/// Base exponential zoom multiplier per normalized scroll notch at 1.0x sensitivity.
+const WHEEL_ZOOM_BASE: f32 = 1.08;
+const MAX_WHEEL_NOTCHES_PER_FRAME: f32 = 4.0;
 
 /// Deep slate-navy backdrop color.
 const BG_COLOR: Color = Color::new(0.068, 0.088, 0.122, 1.0);
@@ -43,6 +48,40 @@ fn window_conf() -> Conf {
         window_resizable: true,
         sample_count: 4,
         ..Default::default()
+    }
+}
+
+/// Platform-appropriate divisor converting raw `mouse_wheel().1` deltas into ~1.0 per detent.
+#[inline]
+const fn wheel_platform_divisor() -> f32 {
+    if cfg!(target_arch = "wasm32") {
+        100.0
+    } else if cfg!(target_os = "windows") {
+        120.0
+    } else if cfg!(target_os = "macos") {
+        25.0
+    } else {
+        1.0
+    }
+}
+
+/// Normalizes a raw vertical mouse wheel delta into clamped scroll notches.
+#[inline]
+fn normalize_wheel_delta_with_divisor(wheel_y: f32, divisor: f32) -> f32 {
+    if wheel_y.abs() <= 0.001 {
+        return 0.0;
+    }
+    (wheel_y / divisor.max(1e-3)).clamp(-MAX_WHEEL_NOTCHES_PER_FRAME, MAX_WHEEL_NOTCHES_PER_FRAME)
+}
+
+/// Computes the zoom multiplier for a raw vertical wheel delta and user sensitivity setting.
+#[inline]
+fn compute_wheel_zoom_factor(wheel_y: f32, scroll_sensitivity: f32, divisor: f32) -> f32 {
+    let step = normalize_wheel_delta_with_divisor(wheel_y, divisor);
+    if step == 0.0 {
+        1.0
+    } else {
+        WHEEL_ZOOM_BASE.powf(step * scroll_sensitivity.max(0.0))
     }
 }
 
@@ -83,6 +122,11 @@ impl CameraRig {
         self.pixels_per_meter = fitted.pixels_per_meter;
     }
 
+    fn cancel_drag(&mut self) {
+        self.drag_anchor_world = None;
+        self.dragged_beyond_threshold = false;
+    }
+
     fn to_camera2d(&self) -> Camera2D {
         let sw = screen_width().max(1.0);
         let sh = screen_height().max(1.0);
@@ -98,7 +142,12 @@ impl CameraRig {
 
     /// Updates pan/zoom from keyboard and mouse input.
     /// Returns `Some(world_pos)` if the user completed a clean click (no drag).
-    fn update(&mut self, frame_dt: f32, graph: &RoadGraph) -> Option<Vec2> {
+    fn update(
+        &mut self,
+        frame_dt: f32,
+        graph: &RoadGraph,
+        scroll_sensitivity: f32,
+    ) -> Option<Vec2> {
         let mut clicked_world: Option<Vec2> = None;
 
         // 1. Keyboard panning (WASD / Arrow keys), scaled cleanly by current zoom level.
@@ -134,10 +183,11 @@ impl CameraRig {
 
         // 3. Mouse wheel zoom anchored around the cursor's world coordinate.
         let (_, wheel_y) = mouse_wheel();
-        if wheel_y.abs() > 0.001 {
-            let step = wheel_y.signum() * wheel_y.abs().min(3.0);
-            zoom_factor *= 1.12f32.powf(step);
-        }
+        zoom_factor *= compute_wheel_zoom_factor(
+            wheel_y,
+            scroll_sensitivity,
+            wheel_platform_divisor(),
+        );
 
         let mouse_screen = Vec2::from(mouse_position());
         if (zoom_factor - 1.0).abs() > 1e-4 {
@@ -491,11 +541,12 @@ fn draw_hud(
     }
 
     // --- Bottom Compact Controls Bar ---
-    let controls_text = "WASD / Drag: Pan   |   Wheel / Q,E: Zoom   |   Click Node: Cycle Rule   |   Space: Pause   |   1-3: Speed   |   R: Reset";
+    let controls_text = "WASD / Drag: Pan   |   Wheel / Q,E: Zoom   |   Click Node: Cycle Rule   |   Space: Pause   |   1-3: Speed   |   R: Reset   |   Esc: Settings";
     let text_dims = measure_text(controls_text, None, 15, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
-    let bar_w = (text_dims.width + 24.0).min(screen_width() - 28.0);
+    let max_bar_w = (screen_width() - HUD_BUTTON_WIDTH - 36.0).max(120.0);
+    let bar_w = (text_dims.width + 24.0).min(max_bar_w);
     draw_rectangle(14.0, bar_y, bar_w, bar_h, Color::new(0.05, 0.07, 0.10, 0.82));
     draw_rectangle_lines(
         14.0,
@@ -534,46 +585,61 @@ async fn main() {
         InstancedWorldRenderer::new(ctx)
     };
 
-    // 3. Configure camera & deterministic fixed-timestep simulation state.
+    // 3. Configure camera, settings, & deterministic fixed-timestep simulation state.
     let mut camera_rig = CameraRig::fit_graph(&graph);
+    let mut settings = GameSettings::default();
+    let mut settings_menu = SettingsMenu::new();
     let mut accumulator = 0.0f32;
-    let mut paused = false;
+    let mut user_paused = false;
     let mut time_scale = 1.0f32;
 
     loop {
         let frame_dt = get_frame_time().min(MAX_FRAME_DT);
 
-        // Simulation playback hotkeys
-        if is_key_pressed(KeyCode::Space) {
-            paused = !paused;
-        }
-        if is_key_pressed(KeyCode::Key1) {
-            time_scale = 1.0;
-            paused = false;
-        }
-        if is_key_pressed(KeyCode::Key2) {
-            time_scale = 2.0;
-            paused = false;
-        }
-        if is_key_pressed(KeyCode::Key3) {
-            time_scale = 4.0;
-            paused = false;
+        // Settings popup (pauses simulation while open; resumes when dismissed)
+        let settings_outcome = settings_menu.update(&mut settings);
+        if settings_outcome.just_opened {
+            camera_rig.cancel_drag();
         }
 
-        // Camera pan/zoom & intersection rule click-to-cycle
-        let clicked_world = camera_rig.update(frame_dt, &graph);
-        let camera = camera_rig.to_camera2d();
-        let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
-        let hovered_node = graph.pick_intersection(mouse_world);
+        let mut hovered_node = None;
 
-        if let Some(click_pos) = clicked_world {
-            if let Some(node_id) = graph.pick_intersection(click_pos) {
-                graph.cycle_intersection_rule(node_id);
+        if !settings_outcome.consumes_world_input {
+            // Simulation playback hotkeys
+            if is_key_pressed(KeyCode::Space) {
+                user_paused = !user_paused;
+            }
+            if is_key_pressed(KeyCode::Key1) {
+                time_scale = 1.0;
+                user_paused = false;
+            }
+            if is_key_pressed(KeyCode::Key2) {
+                time_scale = 2.0;
+                user_paused = false;
+            }
+            if is_key_pressed(KeyCode::Key3) {
+                time_scale = 4.0;
+                user_paused = false;
+            }
+
+            // Camera pan/zoom & intersection rule click-to-cycle
+            let clicked_world = camera_rig.update(frame_dt, &graph, settings.scroll_sensitivity);
+            let camera = camera_rig.to_camera2d();
+            let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
+            hovered_node = graph.pick_intersection(mouse_world);
+
+            if let Some(click_pos) = clicked_world {
+                if let Some(node_id) = graph.pick_intersection(click_pos) {
+                    graph.cycle_intersection_rule(node_id);
+                }
             }
         }
 
+        let effective_paused = user_paused || settings_outcome.is_open;
+        let camera = camera_rig.to_camera2d();
+
         // Deterministic fixed-timestep traffic & logistics simulation update
-        if !paused {
+        if !effective_paused {
             accumulator += frame_dt * time_scale;
             let mut substeps = 0u32;
             while accumulator >= FIXED_DT && substeps < 8 {
@@ -601,7 +667,7 @@ async fn main() {
             );
         }
 
-        // Screen-space facility badges & HUD telemetry rendered via Macroquad's batched 2D layer.
+        // Screen-space facility badges, HUD telemetry, & settings popup rendered via Macroquad UI layer.
         set_default_camera();
         draw_world_labels(&camera, &logistics);
         draw_hud(
@@ -609,11 +675,44 @@ async fn main() {
             &logistics,
             &sim,
             &renderer,
-            paused,
+            effective_paused,
             time_scale,
             hovered_node,
         );
+        settings_menu.draw(&settings);
 
         next_frame().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_normalization_scales_browser_and_desktop_deltas_cleanly() {
+        assert_eq!(compute_wheel_zoom_factor(0.0, 1.0, 100.0), 1.0);
+        assert_eq!(compute_wheel_zoom_factor(0.0005, 1.0, 100.0), 1.0);
+
+        let wasm_notch = compute_wheel_zoom_factor(100.0, 1.0, 100.0);
+        let linux_notch = compute_wheel_zoom_factor(1.0, 1.0, 1.0);
+        let win_notch = compute_wheel_zoom_factor(120.0, 1.0, 120.0);
+        assert!((wasm_notch - WHEEL_ZOOM_BASE).abs() < 1e-6);
+        assert!((linux_notch - WHEEL_ZOOM_BASE).abs() < 1e-6);
+        assert!((win_notch - WHEEL_ZOOM_BASE).abs() < 1e-6);
+
+        let mut accum_trackpad = 1.0f32;
+        for delta in [5.0, 12.0, 20.0, 26.0, 20.0, 12.0, 5.0] {
+            accum_trackpad *= compute_wheel_zoom_factor(delta, 1.0, 100.0);
+        }
+        assert!((accum_trackpad - WHEEL_ZOOM_BASE).abs() < 1e-5);
+
+        let zoom_in = compute_wheel_zoom_factor(100.0, 1.5, 100.0);
+        let zoom_out = compute_wheel_zoom_factor(-100.0, 1.5, 100.0);
+        assert!((zoom_in * zoom_out - 1.0).abs() < 1e-6);
+
+        let half = compute_wheel_zoom_factor(100.0, 0.5, 100.0);
+        let full = compute_wheel_zoom_factor(100.0, 1.0, 100.0);
+        assert!((half * half - full).abs() < 1e-6);
     }
 }
