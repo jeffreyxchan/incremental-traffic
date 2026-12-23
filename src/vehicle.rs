@@ -15,8 +15,10 @@ pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
     roundabout_turn_length, sample_hermite_turn, sample_roundabout_turn, ApproachClearance,
     LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutArcGeometry, RoundaboutCurve,
-    RoundaboutTurnParams, SplineSample, TrafficRule, YieldArm,
+    RoundaboutTurnParams, SplineSample, TrafficRule,
 };
+#[cfg(test)]
+use crate::road_graph::YieldArm;
 
 const ROUNDABOUT_SPEED_2D: f32 = 9.0;
 const ROUNDABOUT_APPROACH_DECEL_DIST: f32 = 20.0;
@@ -1085,12 +1087,10 @@ impl TrafficSimulation {
                 };
                 let lookahead = 48.0f32.max(speed * 2.5);
                 if dist_to_stop > min_stop_check && dist_to_stop < lookahead {
-                    let yield_arm_opt = match graph.nodes[end_node_id].rule {
-                        TrafficRule::Yield { yield_arm } => Some(yield_arm),
-                        _ => None,
-                    };
+                    let end_rule = graph.nodes[end_node_id].rule;
+                    let is_yield_rule = matches!(end_rule, TrafficRule::Yield { .. });
                     let is_yield_priority =
-                        yield_arm_opt.is_some_and(|arm| !arm.matches_road(road_id));
+                        is_yield_rule && !end_rule.yield_matches_road(road_id);
 
                     let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
                         self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
@@ -1142,13 +1142,13 @@ impl TrafficSimulation {
                         } else {
                             ApproachClearance::Proceed
                         }
-                    } else if let Some(yield_arm) = yield_arm_opt {
+                    } else if is_yield_rule {
                         self.evaluate_yield_clearance(
                             graph,
                             logistics,
                             idx,
                             end_node_id,
-                            yield_arm,
+                            end_rule,
                             Some(road_id),
                             dist_to_stop,
                             speed,
@@ -2136,12 +2136,9 @@ impl TrafficSimulation {
                 let stop_wait_time = self.vehicles[idx].stop_wait_time;
 
                 let next_route = self.vehicles[idx].next_route;
-                let yield_arm_opt = match graph.nodes[end_node_id].rule {
-                    TrafficRule::Yield { yield_arm } => Some(yield_arm),
-                    _ => None,
-                };
+                let end_rule = graph.nodes[end_node_id].rule;
                 let is_yield_priority =
-                    yield_arm_opt.is_some_and(|arm| !arm.matches_road(road_id));
+                    matches!(end_rule, TrafficRule::Yield { .. }) && !end_rule.yield_matches_road(road_id);
                 let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
                     self.downstream_facility_has_room(fid, end_is_rb, end_node_radius, length)
                 } else if let Some((next_road, next_lane)) = next_route {
@@ -2271,13 +2268,13 @@ impl TrafficSimulation {
                 } else {
                     true
                 }
-            } else if let TrafficRule::Yield { yield_arm } = graph.nodes[cand.node_id].rule {
+            } else if matches!(graph.nodes[cand.node_id].rule, TrafficRule::Yield { .. }) {
                 self.evaluate_yield_clearance(
                     graph,
                     logistics,
                     cand.veh_idx,
                     cand.node_id,
-                    yield_arm,
+                    graph.nodes[cand.node_id].rule,
                     cand.entry_road.map(|(r, _)| r),
                     cand.dist_to_stop,
                     cand.speed,
@@ -2617,13 +2614,13 @@ impl TrafficSimulation {
                     } else {
                         ApproachClearance::Proceed
                     }
-                } else if let TrafficRule::Yield { yield_arm } = graph.nodes[host_node].rule {
+                } else if matches!(graph.nodes[host_node].rule, TrafficRule::Yield { .. }) {
                     self.evaluate_yield_clearance(
                         graph,
                         logistics,
                         idx,
                         host_node,
-                        yield_arm,
+                        graph.nodes[host_node].rule,
                         None,
                         dist_to_stop,
                         speed,
@@ -2694,7 +2691,9 @@ impl TrafficSimulation {
             self.vehicles[idx].current_speed = next_speed;
 
             if let Some(hb) = holding_bay_index {
-                if new_dist >= BAY_STALL_EXIT_CLEARANCE {
+                let release_dist =
+                    (self.vehicles[idx].length * 0.9).max(BAY_STALL_EXIT_CLEARANCE);
+                if new_dist >= release_dist {
                     logistics.facilities[facility_id].release_bay(hb, veh_id);
                     holding_bay_index = None;
                 }
@@ -3380,14 +3379,14 @@ impl TrafficSimulation {
         logistics: &LogisticsWorld,
         veh_idx: usize,
         node_id: NodeId,
-        yield_arm: YieldArm,
+        rule: TrafficRule,
         entry_road: Option<RoadId>,
         dist_to_stop: f32,
         speed: f32,
         target_speed: f32,
         length: f32,
     ) -> ApproachClearance {
-        if entry_road.is_some_and(|r| !yield_arm.matches_road(r)) {
+        if entry_road.is_some_and(|r| !rule.yield_matches_road(r)) {
             return ApproachClearance::Proceed;
         }
 
@@ -3482,7 +3481,7 @@ impl TrafficSimulation {
                     if Some(ov.road_id) == entry_road {
                         continue;
                     }
-                    let is_o_priority = !yield_arm.matches_road(ov.road_id);
+                    let is_o_priority = !rule.yield_matches_road(ov.road_id);
                     let o_stop_d = o_edge.stop_line_distance(node_r);
                     let o_committed = ov.claimed_node == Some(node_id)
                         || ov.intersection_cleared
@@ -3760,6 +3759,19 @@ impl TrafficSimulation {
         logistics: &LogisticsWorld,
         vehicle: &Vehicle,
     ) -> VehiclePose {
+        self.vehicle_pose_at_offset(graph, logistics, vehicle, 0.0)
+    }
+
+    /// Computes a 2D pose shifted longitudinally along the vehicle's active trajectory by
+    /// `offset_m` (`+` forward toward the cab, `-` backward toward trailing cargo beds),
+    /// articulating smoothly across road-to-road corners, roundabouts, and facility driveways.
+    pub fn vehicle_pose_at_offset(
+        &self,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        vehicle: &Vehicle,
+        offset_m: f32,
+    ) -> VehiclePose {
         if let Some(drive) = vehicle.facility_drive {
             match drive {
                 FacilityDrive::Entering {
@@ -3770,19 +3782,26 @@ impl TrafficSimulation {
                     from_lane,
                 } => {
                     let fac = &logistics.facilities[facility_id];
-                    let host_r = graph.nodes[fac.host_node].radius;
-                    let sample = if dist < host_r {
-                        let u = (0.5 + 0.5 * (dist / host_r.max(0.1))).clamp(0.5, 1.0);
-                        let in_edge = &graph.edges[from_road];
-                        let p_start =
-                            in_edge.sample_lane((in_edge.length() - host_r).max(0.0), from_lane);
+                    let host_r = graph.nodes[fac.host_node].radius.max(0.1);
+                    let in_edge = &graph.edges[from_road];
+                    let in_len = in_edge.length();
+                    let s = dist + offset_m;
+                    let sample = if s >= host_r {
+                        fac.sample_inbound_at(bay_index, s)
+                    } else if s >= -host_r {
+                        let u = (0.5 + 0.5 * (s / host_r)).clamp(0.0, 1.0);
+                        let p_start = in_edge.sample_lane((in_len - host_r).max(0.0), from_lane);
                         let p_end = fac.driveway_inbound_sample(host_r);
                         let rb = Self::roundabout_params_for_facility_entry(
-                            graph, logistics, from_road, from_lane, facility_id,
+                            graph,
+                            logistics,
+                            from_road,
+                            from_lane,
+                            facility_id,
                         );
                         Self::sample_junction_blend(rb, p_start, p_end, u)
                     } else {
-                        fac.sample_inbound_at(bay_index, dist)
+                        in_edge.sample_lane((in_len + s).clamp(0.0, in_len), from_lane)
                     };
                     return VehiclePose {
                         position: sample.position,
@@ -3797,27 +3816,45 @@ impl TrafficSimulation {
                     ..
                 } => {
                     let fac = &logistics.facilities[facility_id];
-                    let host_r = graph.nodes[fac.host_node].radius;
+                    let host_r = graph.nodes[fac.host_node].radius.max(0.1);
                     let safe_bay = path_bay_index.min(fac.bays.len().saturating_sub(1));
                     let total_len = fac.outbound_total_length(safe_bay);
-                    let sample = if dist > total_len - host_r {
+                    let s = dist + offset_m;
+                    if s < 0.0 {
+                        let sample0 = fac.sample_outbound_at(safe_bay, 0.0);
+                        return VehiclePose {
+                            position: sample0.position + sample0.tangent * s,
+                            heading: sample0.tangent,
+                        };
+                    }
+                    let sample = if s > total_len - host_r {
                         if let Some((out_road, out_lane)) = out_route {
-                            let u = (0.5 * (dist - (total_len - host_r)) / host_r.max(0.1))
-                                .clamp(0.0, 0.5);
-                            let p_start = fac
-                                .driveway_outbound_sample((fac.driveway_length() - host_r).max(0.0));
+                            let excess = s - (total_len - host_r);
                             let out_edge = &graph.edges[out_road];
-                            let p_end =
-                                out_edge.sample_lane(host_r.min(out_edge.length()), out_lane);
-                            let rb = Self::roundabout_params_for_facility_exit(
-                                graph, logistics, facility_id, out_road, out_lane,
-                            );
-                            Self::sample_junction_blend(rb, p_start, p_end, u)
+                            let out_len = out_edge.length();
+                            if excess <= 2.0 * host_r {
+                                let u = (0.5 * excess / host_r).clamp(0.0, 1.0);
+                                let p_start = fac.driveway_outbound_sample(
+                                    (fac.driveway_length() - host_r).max(0.0),
+                                );
+                                let p_end = out_edge.sample_lane(host_r.min(out_len), out_lane);
+                                let rb = Self::roundabout_params_for_facility_exit(
+                                    graph,
+                                    logistics,
+                                    facility_id,
+                                    out_road,
+                                    out_lane,
+                                );
+                                Self::sample_junction_blend(rb, p_start, p_end, u)
+                            } else {
+                                let d_out = (host_r + (excess - 2.0 * host_r)).clamp(0.0, out_len);
+                                out_edge.sample_lane(d_out, out_lane)
+                            }
                         } else {
-                            fac.sample_outbound_at(safe_bay, dist)
+                            fac.sample_outbound_at(safe_bay, s)
                         }
                     } else {
-                        fac.sample_outbound_at(safe_bay, dist)
+                        fac.sample_outbound_at(safe_bay, s)
                     };
                     return VehiclePose {
                         position: sample.position,
@@ -3835,7 +3872,7 @@ impl TrafficSimulation {
                     .and_then(|f| f.bays.get(bay_idx))
                 {
                     return VehiclePose {
-                        position: bay.world_pos,
+                        position: bay.world_pos + bay.heading * offset_m,
                         heading: bay.heading,
                     };
                 }
@@ -3843,25 +3880,32 @@ impl TrafficSimulation {
         }
 
         let edge = &graph.edges[vehicle.road_id];
-        let start_r = graph.nodes[edge.start_node].radius;
-        let end_r = graph.nodes[edge.end_node].radius;
+        let start_r = graph.nodes[edge.start_node].radius.max(0.1);
+        let end_r = graph.nodes[edge.end_node].radius.max(0.1);
         let edge_len = edge.length();
-        let d = vehicle.distance_along_road;
+        let s = vehicle.distance_along_road + offset_m;
 
-        if d > edge_len - end_r {
+        if s > edge_len - end_r {
             if let Some((next_road_id, next_lane)) = vehicle.next_route {
-                let u = (0.5 * (d - (edge_len - end_r)) / end_r.max(0.1)).clamp(0.0, 0.5);
+                let excess = s - (edge_len - end_r);
                 let next_edge = &graph.edges[next_road_id];
-                let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
-                let p_end = next_edge.sample_lane(end_r.min(next_edge.length()), next_lane);
-                let rb = Self::roundabout_params_for_transition(
-                    graph,
-                    vehicle.road_id,
-                    vehicle.lane_index,
-                    next_road_id,
-                    next_lane,
-                );
-                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
+                let next_len = next_edge.length();
+                let sample = if excess <= 2.0 * end_r {
+                    let u = (0.5 * excess / end_r).clamp(0.0, 1.0);
+                    let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
+                    let p_end = next_edge.sample_lane(end_r.min(next_len), next_lane);
+                    let rb = Self::roundabout_params_for_transition(
+                        graph,
+                        vehicle.road_id,
+                        vehicle.lane_index,
+                        next_road_id,
+                        next_lane,
+                    );
+                    Self::sample_junction_blend(rb, p_start, p_end, u)
+                } else {
+                    let d_next = (end_r + (excess - 2.0 * end_r)).clamp(0.0, next_len);
+                    next_edge.sample_lane(d_next, next_lane)
+                };
                 return VehiclePose {
                     position: sample.position,
                     heading: sample.tangent,
@@ -3872,58 +3916,23 @@ impl TrafficSimulation {
                 .and_then(TruckState::driving_target_facility)
                 .filter(|&fid| logistics.facilities[fid].host_node == edge.end_node)
             {
-                let u = (0.5 * (d - (edge_len - end_r)) / end_r.max(0.1)).clamp(0.0, 0.5);
-                let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
-                let p_end = logistics.facilities[fid].driveway_inbound_sample(end_r);
-                let rb = Self::roundabout_params_for_facility_entry(
-                    graph,
-                    logistics,
-                    vehicle.road_id,
-                    vehicle.lane_index,
-                    fid,
-                );
-                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
-                return VehiclePose {
-                    position: sample.position,
-                    heading: sample.tangent,
-                };
-            }
-        }
-
-        if d < start_r {
-            if let Some((prev_road_id, prev_lane)) = vehicle.prev_route {
-                let u = (0.5 + 0.5 * (d / start_r.max(0.1))).clamp(0.5, 1.0);
-                let prev_edge = &graph.edges[prev_road_id];
-                let p_start =
-                    prev_edge.sample_lane((prev_edge.length() - start_r).max(0.0), prev_lane);
-                let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
-                let rb = Self::roundabout_params_for_transition(
-                    graph,
-                    prev_road_id,
-                    prev_lane,
-                    vehicle.road_id,
-                    vehicle.lane_index,
-                );
-                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
-                return VehiclePose {
-                    position: sample.position,
-                    heading: sample.tangent,
-                };
-            }
-            if let Some((fid, _)) = vehicle.prev_facility_exit {
                 let fac = &logistics.facilities[fid];
-                let u = (0.5 + 0.5 * (d / start_r.max(0.1))).clamp(0.5, 1.0);
-                let p_start =
-                    fac.driveway_outbound_sample((fac.driveway_length() - start_r).max(0.0));
-                let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
-                let rb = Self::roundabout_params_for_facility_exit(
-                    graph,
-                    logistics,
-                    fid,
-                    vehicle.road_id,
-                    vehicle.lane_index,
-                );
-                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
+                let excess = s - (edge_len - end_r);
+                let sample = if excess <= 2.0 * end_r {
+                    let u = (0.5 * excess / end_r).clamp(0.0, 1.0);
+                    let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
+                    let p_end = fac.driveway_inbound_sample(end_r);
+                    let rb = Self::roundabout_params_for_facility_entry(
+                        graph,
+                        logistics,
+                        vehicle.road_id,
+                        vehicle.lane_index,
+                        fid,
+                    );
+                    Self::sample_junction_blend(rb, p_start, p_end, u)
+                } else {
+                    fac.sample_inbound_at(Some(0), end_r + (excess - 2.0 * end_r))
+                };
                 return VehiclePose {
                     position: sample.position,
                     heading: sample.tangent,
@@ -3931,7 +3940,71 @@ impl TrafficSimulation {
             }
         }
 
-        let sample = edge.sample_lane(d, vehicle.lane_index);
+        if s < start_r {
+            if let Some((prev_road_id, prev_lane)) = vehicle.prev_route {
+                let prev_edge = &graph.edges[prev_road_id];
+                let prev_len = prev_edge.length();
+                let sample = if s >= -start_r {
+                    let u = (0.5 + 0.5 * (s / start_r)).clamp(0.0, 1.0);
+                    let p_start = prev_edge.sample_lane((prev_len - start_r).max(0.0), prev_lane);
+                    let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
+                    let rb = Self::roundabout_params_for_transition(
+                        graph,
+                        prev_road_id,
+                        prev_lane,
+                        vehicle.road_id,
+                        vehicle.lane_index,
+                    );
+                    Self::sample_junction_blend(rb, p_start, p_end, u)
+                } else {
+                    prev_edge.sample_lane((prev_len + s).clamp(0.0, prev_len), prev_lane)
+                };
+                return VehiclePose {
+                    position: sample.position,
+                    heading: sample.tangent,
+                };
+            }
+            if let Some((fid, safe_bay)) = vehicle.prev_facility_exit {
+                let fac = &logistics.facilities[fid];
+                let sample = if s >= -start_r {
+                    let u = (0.5 + 0.5 * (s / start_r)).clamp(0.0, 1.0);
+                    let p_start =
+                        fac.driveway_outbound_sample((fac.driveway_length() - start_r).max(0.0));
+                    let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
+                    let rb = Self::roundabout_params_for_facility_exit(
+                        graph,
+                        logistics,
+                        fid,
+                        vehicle.road_id,
+                        vehicle.lane_index,
+                    );
+                    Self::sample_junction_blend(rb, p_start, p_end, u)
+                } else {
+                    let total_exit = fac.outbound_total_length(safe_bay);
+                    fac.sample_outbound_at(safe_bay, (total_exit + s).max(0.0))
+                };
+                return VehiclePose {
+                    position: sample.position,
+                    heading: sample.tangent,
+                };
+            }
+        }
+
+        if s < 0.0 {
+            let sample = edge.sample_lane(0.0, vehicle.lane_index);
+            return VehiclePose {
+                position: sample.position + sample.tangent * s,
+                heading: sample.tangent,
+            };
+        }
+        if s > edge_len {
+            let sample = edge.sample_lane(edge_len, vehicle.lane_index);
+            return VehiclePose {
+                position: sample.position + sample.tangent * (s - edge_len),
+                heading: sample.tangent,
+            };
+        }
+        let sample = edge.sample_lane(s, vehicle.lane_index);
         VehiclePose {
             position: sample.position,
             heading: sample.tangent,
@@ -4707,6 +4780,7 @@ mod tests {
             .id;
         graph.nodes[1].rule = TrafficRule::Yield {
             yield_arm: YieldArm::IncomingRoad(yield_other),
+            secondary_arm: None,
         };
         let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
 
@@ -7274,4 +7348,162 @@ mod tests {
             "expected cross-river deliveries within 120 simulated seconds"
         );
     }
+
+    #[test]
+    fn four_way_yield_opposite_arms_yield_while_priority_corridor_flows_unobstructed() {
+        let mut graph = RoadGraph::new_grid(3, 3, 100.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        logistics.facilities.clear();
+        logistics.routes.clear();
+
+        // 4-way center node 4: neighbors 1 (North), 7 (South), 3 (West), 5 (East).
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+        let north_in = find_road(1, 4);
+        let south_in = find_road(7, 4);
+        let south_out = find_road(4, 7);
+        let north_out = find_road(4, 1);
+        let west_in = find_road(3, 4);
+        let east_out = find_road(4, 5);
+
+        let rule = graph
+            .set_yield_rule(4, YieldArm::IncomingRoad(north_in))
+            .expect("4-way intersection supports Yield with opposite arm pairing");
+        assert!(rule.yield_matches_road(north_in));
+        assert!(rule.yield_matches_road(south_in));
+        assert!(!rule.yield_matches_road(west_in));
+
+        let mut sim = TrafficSimulation::new(99);
+        let r_stop = graph.edges[west_in].length() - graph.nodes[4].radius - 1.2;
+
+        // Priority West->East vehicle near stop bar (38m back at 16 m/s -> reaches stop line ~1.3s).
+        let mut prio = make_test_vehicle(0, west_in, r_stop - 22.0, 16.0, VehicleRole::Ambient);
+        prio.target_speed = 16.0;
+        prio.next_route = Some((east_out, 0));
+
+        // North & South vehicles queued right near their yield bars.
+        let mut yield_n = make_test_vehicle(1, north_in, r_stop - 1.0, 0.0, VehicleRole::Ambient);
+        yield_n.target_speed = 15.0;
+        yield_n.next_route = Some((south_out, 0));
+
+        let mut yield_s = make_test_vehicle(2, south_in, r_stop - 1.0, 0.0, VehicleRole::Ambient);
+        yield_s.target_speed = 15.0;
+        yield_s.next_route = Some((north_out, 0));
+
+        sim.vehicles = vec![prio, yield_n, yield_s];
+
+        let mut prio_min_speed = f32::INFINITY;
+        let mut prio_cleared = false;
+        let mut yielding_held_while_prio_approaching = true;
+
+        for _ in 0..(10 * 60) {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+            let vp = &sim.vehicles[0];
+            if vp.road_id == west_in || !prio_cleared {
+                prio_min_speed = prio_min_speed.min(vp.current_speed);
+                if vp.road_id == east_out {
+                    prio_cleared = true;
+                }
+            }
+            if vp.road_id == west_in && vp.distance_along_road > r_stop - 20.0 {
+                if sim.vehicles[1].road_id != north_in
+                    || sim.vehicles[2].road_id != south_in
+                {
+                    yielding_held_while_prio_approaching = false;
+                }
+            }
+        }
+
+        assert!(prio_cleared, "Priority vehicle must cross 4-way Yield junction");
+        assert!(
+            prio_min_speed >= 15.5,
+            "Priority corridor at 4-way Yield must not brake (min_speed={prio_min_speed:.2})"
+        );
+        assert!(
+            yielding_held_while_prio_approaching,
+            "Both North and South yielding arms must hold until priority West->East clears"
+        );
+        assert_eq!(sim.vehicles[1].road_id, south_out);
+        assert_eq!(sim.vehicles[2].road_id, north_out);
+    }
+
+    #[test]
+    fn multi_segment_truck_articulates_smoothly_around_corners_and_roundabouts() {
+        assert_eq!(TruckType::Light.cargo_beds(), 1);
+        assert_eq!(TruckType::Medium.cargo_beds(), 2);
+        assert_eq!(TruckType::Heavy.cargo_beds(), 3);
+        assert!(TruckType::Light.length() < TruckType::Medium.length());
+        assert!(TruckType::Medium.length() < TruckType::Heavy.length());
+        for kind in TruckType::ALL {
+            let (cab, beds, hitches) = kind.segment_offsets();
+            assert_eq!(beds.len(), kind.cargo_beds());
+            assert_eq!(hitches.len(), kind.cargo_beds());
+            assert!(cab > beds[0]);
+            for w in beds.windows(2) {
+                assert!(w[0] > w[1]);
+            }
+        }
+
+        let mut graph = RoadGraph::new_grid(3, 3, 100.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let find_road = |a: usize, b: usize| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.start_node == a && e.end_node == b)
+                .unwrap()
+                .id
+        };
+        let west_in = find_road(3, 4);
+        let south_out = find_road(4, 7);
+
+        // Convert center node 4 into a roundabout so a 3-bed Heavy truck articulates cleanly around the curve.
+        graph.cycle_intersection_rule(4);
+        assert!(matches!(
+            graph.cycle_intersection_rule(4),
+            Some(TrafficRule::Roundabout { .. })
+        ));
+
+        let mut truck = make_test_vehicle(0, west_in, 55.0, 12.0, VehicleRole::Ambient);
+        truck.length = TruckType::Heavy.length();
+        truck.width = TruckType::Heavy.width();
+        truck.target_speed = 12.0;
+        truck.next_route = Some((south_out, 0));
+
+        let mut sim = TrafficSimulation::new(17);
+        sim.vehicles.push(truck);
+
+        let (cab_off, bed_offs, _) = TruckType::Heavy.segment_offsets();
+        let mut max_articulation_bend = 1.0f32;
+
+        for _ in 0..(12 * 60) {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+            let v = &sim.vehicles[0];
+            let cab_pose = sim.vehicle_pose_at_offset(&graph, &logistics, v, cab_off);
+            let mid_pose = sim.vehicle_pose_at_offset(&graph, &logistics, v, bed_offs[1]);
+            let rear_pose = sim.vehicle_pose_at_offset(&graph, &logistics, v, bed_offs[2]);
+
+            assert!(cab_pose.position.is_finite() && rear_pose.position.is_finite());
+            // Longitudinal chord between cab and rear bed never collapses or explodes.
+            let chord = cab_pose.position.distance(rear_pose.position);
+            assert!(
+                (4.0..=TruckType::Heavy.length()).contains(&chord),
+                "Articulated cab-to-rear chord out of physical range: {chord:.2}"
+            );
+            max_articulation_bend = max_articulation_bend.min(cab_pose.heading.dot(rear_pose.heading));
+            let _ = mid_pose;
+        }
+
+        assert!(
+            max_articulation_bend < 0.90,
+            "Expected multi-bed truck cab & rear bed headings to articulate around roundabout turn (min dot={max_articulation_bend:.3})"
+        );
+    }
 }
+

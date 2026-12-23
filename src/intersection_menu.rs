@@ -505,7 +505,7 @@ impl IntersectionMenu {
                 )
             } else {
                 (
-                    "Click 3-way street/node (Esc)".to_owned(),
+                    "Click street or node (Esc)".to_owned(),
                     rule_accent_color(TrafficRuleKind::Yield),
                 )
             }
@@ -529,7 +529,8 @@ impl IntersectionMenu {
     pub fn draw_cursor_badge(
         &self,
         hovered_node_rule: Option<TrafficRuleKind>,
-        hovered_is_three_way: bool,
+        hovered_supports_yield: bool,
+        hovered_is_four_way: bool,
         hovered_yield_arm: bool,
         show: bool,
     ) {
@@ -545,7 +546,11 @@ impl IntersectionMenu {
         let (label, text_col, border_col) = if kind == TrafficRuleKind::Yield {
             if hovered_yield_arm {
                 (
-                    "Yield this street".to_owned(),
+                    if hovered_is_four_way {
+                        "Yield cross-street".to_owned()
+                    } else {
+                        "Yield this street".to_owned()
+                    },
                     Color::new(0.95, 0.98, 1.0, 1.0),
                     accent,
                 )
@@ -555,13 +560,13 @@ impl IntersectionMenu {
                     Color::new(0.95, 0.98, 1.0, 1.0),
                     accent,
                 )
-            } else if hovered_node_rule.is_some() && !hovered_is_three_way {
+            } else if hovered_node_rule.is_some() && !hovered_supports_yield {
                 (
-                    "3-way intersections only".to_owned(),
+                    "3-way or 4-way only".to_owned(),
                     Color::new(0.98, 0.56, 0.56, 1.0),
                     Color::new(0.90, 0.32, 0.32, 0.90),
                 )
-            } else if hovered_is_three_way {
+            } else if hovered_supports_yield {
                 (
                     "Click node or street".to_owned(),
                     Color::new(0.95, 0.98, 1.0, 1.0),
@@ -569,7 +574,7 @@ impl IntersectionMenu {
                 )
             } else {
                 (
-                    "Yield (3-way only)".to_owned(),
+                    "Yield (click street/node)".to_owned(),
                     Color::new(0.92, 0.96, 1.0, 1.0),
                     accent,
                 )
@@ -622,7 +627,7 @@ pub fn rule_accent_color(kind: TrafficRuleKind) -> Color {
 const fn rule_subtitle(kind: TrafficRuleKind) -> &'static str {
     match kind {
         TrafficRuleKind::StopSign => "All-way halt",
-        TrafficRuleKind::Yield => "3-way yield",
+        TrafficRuleKind::Yield => "Street yield",
         TrafficRuleKind::TrafficLight => "2-phase signal",
         TrafficRuleKind::Roundabout => "Center island",
     }

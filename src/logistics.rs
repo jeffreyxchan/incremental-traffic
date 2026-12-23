@@ -637,6 +637,16 @@ impl TruckType {
         }
     }
 
+    /// Number of discrete 2-item cargo beds articulated behind the tractor cab.
+    #[inline]
+    pub const fn cargo_beds(self) -> usize {
+        match self {
+            Self::Light => 1,
+            Self::Medium => 2,
+            Self::Heavy => 3,
+        }
+    }
+
     #[inline]
     pub const fn license_cost(self) -> u64 {
         match self {
@@ -655,13 +665,34 @@ impl TruckType {
         }
     }
 
+    pub const CAB_LENGTH: f32 = 2.4;
+    pub const BED_LENGTH: f32 = 3.0;
+    pub const HITCH_GAP: f32 = 0.45;
+
+    /// Returns `(cab_center_offset, bed_center_offsets, hitch_center_offsets)` relative to the
+    /// vehicle's logical midpoint (`+` forward toward cab nose, `-` backward toward last trailer).
+    #[inline]
+    pub fn segment_offsets(self) -> (f32, Vec<f32>, Vec<f32>) {
+        let beds = self.cargo_beds();
+        let half_len = self.length() * 0.5;
+        let cab_offset = half_len - Self::CAB_LENGTH * 0.5;
+        let mut bed_offsets = Vec::with_capacity(beds);
+        let mut hitch_offsets = Vec::with_capacity(beds);
+        for b in 0..beds {
+            let bed_front = half_len
+                - Self::CAB_LENGTH
+                - (b as f32 + 1.0) * Self::HITCH_GAP
+                - (b as f32) * Self::BED_LENGTH;
+            hitch_offsets.push(bed_front + Self::HITCH_GAP * 0.5);
+            bed_offsets.push(bed_front - Self::BED_LENGTH * 0.5);
+        }
+        (cab_offset, bed_offsets, hitch_offsets)
+    }
+
     #[inline]
     pub const fn length(self) -> f32 {
-        match self {
-            Self::Light => 6.4,
-            Self::Medium => 7.4,
-            Self::Heavy => 8.4,
-        }
+        Self::CAB_LENGTH
+            + (self.cargo_beds() as f32) * (Self::HITCH_GAP + Self::BED_LENGTH)
     }
 
     #[inline]
@@ -1028,7 +1059,7 @@ impl LogisticsFacility {
         let right = self.right();
         let half = self.block_size * 0.5;
 
-        let bay_x = -2.5f32;
+        let bay_x = -4.5f32;
         let usable_y_min = -(half - 18.0);
         let usable_y_max = half - 13.0;
         let span = (usable_y_max - usable_y_min).max(12.0);
@@ -1040,7 +1071,7 @@ impl LogisticsFacility {
         let group_half = 0.5 * step * (count - 1) as f32;
         let center_y = 2.5f32.clamp(usable_y_min + group_half, usable_y_max - group_half);
 
-        let aisle_x = 8.0f32;
+        let aisle_x = 9.0f32;
         let return_y = -(half - 6.5);
         let p_gate_in = self.to_world(Vec2::new(-half, DRIVEWAY_LANE_OFFSET));
         let p_gate_out = self.to_world(Vec2::new(-half, -DRIVEWAY_LANE_OFFSET));
@@ -1062,7 +1093,7 @@ impl LogisticsFacility {
             let entry_from_gate = if (bay_y - DRIVEWAY_LANE_OFFSET).abs() < 0.35 {
                 CompositeSpline1D::new(vec![Spline1D::straight(p_gate_in, p_bay)])
             } else {
-                let pre_x = bay_x - 6.5;
+                let pre_x = bay_x - 8.5;
                 let p_pre = self.to_world(Vec2::new(pre_x, bay_y));
                 let h_in = ((pre_x - (-half)) * 0.45).clamp(4.0, 12.0);
                 CompositeSpline1D::new(vec![
@@ -1076,7 +1107,7 @@ impl LogisticsFacility {
                 ])
             };
 
-            let p_out_stall = self.to_world(Vec2::new(bay_x + 4.5, bay_y));
+            let p_out_stall = self.to_world(Vec2::new(bay_x + 5.5, bay_y));
             let mut exit_segs = vec![Spline1D::straight(p_bay, p_out_stall)];
             let turn_y_room = bay_y - return_y;
             if turn_y_room >= 16.0 {
@@ -2785,16 +2816,37 @@ pub fn compute_canonical_route_paths(
     (fwd, rev)
 }
 
+/// Mixes `seed` bits to deterministically vary placement choices across maps.
+#[inline]
+fn mix_placement_seed(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Selects a well-separated `(source_node, dest_node)` pair across `graph`.
+/// When a river splits the map, seeds randomly produce either cross-river or
+/// same-side source/destination placements.
 fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
     let n = graph.nodes.len();
     if n < 2 {
         return (0, 0);
     }
 
-    let pad_clear: Vec<bool> = (0..n)
-        .map(|u| try_find_clear_facility_center(graph, u, 70.0, false, &[], None).is_some())
+    let pad_centers: Vec<Option<Vec2>> = (0..n)
+        .map(|u| {
+            try_find_clear_facility_center(graph, u, 70.0, false, &[], None).map(|(c, _)| c)
+        })
         .collect();
+
+    let roll = mix_placement_seed(graph.seed ^ 0x5249_5645_525f_5350);
+    let prefer_same_bank = (roll % 100) < 45;
+    let preferred_same_bank = if ((roll >> 8) & 1) == 0 {
+        crate::road_graph::RiverBank::Negative
+    } else {
+        crate::road_graph::RiverBank::Positive
+    };
 
     let mut best_pair = (0usize, n - 1);
     let mut best_score = f32::NEG_INFINITY;
@@ -2810,23 +2862,50 @@ fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
             if hops == u32::MAX {
                 continue;
             }
-            let pad_bonus = if pad_clear[start] && pad_clear[target] {
-                200_000.0
-            } else {
-                0.0
-            };
-            let cross_bank_bonus = match (target_bank, graph.river.as_ref()) {
-                (Some(tb), Some(river))
-                    if river.side_of(graph.nodes[start].position) != tb =>
-                {
-                    50_000.0
-                }
-                _ => 0.0,
-            };
             let euclid = graph.nodes[start]
                 .position
                 .distance(graph.nodes[target].position);
-            let score = pad_bonus + cross_bank_bonus + hops as f32 * 1000.0 + euclid;
+            let mut pad_bonus = match (pad_centers[start], pad_centers[target]) {
+                (Some(cs), Some(ct)) => {
+                    let sep_ok = pads_pair_clear(graph, start, cs, target, ct, 70.0)
+                        || try_find_clear_facility_center(
+                            graph,
+                            target,
+                            70.0,
+                            false,
+                            &[(cs, 70.0, start)],
+                            None,
+                        )
+                        .is_some();
+                    if sep_ok { 200_000.0 } else { 40_000.0 }
+                }
+                _ => 0.0,
+            };
+            if euclid < 86.0 {
+                pad_bonus -= 90_000.0;
+            }
+            let bank_bonus = match (target_bank, graph.river.as_ref()) {
+                (Some(tb), Some(river)) => {
+                    let sb = river.side_of(graph.nodes[start].position);
+                    if prefer_same_bank {
+                        if sb == tb {
+                            if sb == preferred_same_bank {
+                                55_000.0
+                            } else {
+                                45_000.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    } else if sb != tb {
+                        50_000.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            let score = pad_bonus + bank_bonus + hops as f32 * 1000.0 + euclid;
             if score > best_score {
                 best_score = score;
                 best_pair = (start, target);
@@ -4142,7 +4221,10 @@ mod tests {
             }
         };
 
-        for idx in 0..20u64 {
+        let mut same_bank_count = 0usize;
+        let mut opposite_bank_count = 0usize;
+
+        for idx in 0..30u64 {
             let seed = hash_seed(&format!("river-logistics-{idx}"));
             let mut graph = RoadGraph::new_organic(seed, 1);
             let mut world = LogisticsWorld::new_city(&graph);
@@ -4150,20 +4232,19 @@ mod tests {
 
             let src1 = &world.facilities[world.source_id];
             let dst = &world.facilities[world.dest_id];
-            assert_ne!(
-                river.side_of(src1.block_center),
-                river.side_of(dst.block_center),
-                "Level 1 primary source and destination must be on opposite banks (seed idx {idx})"
-            );
-
-            assert!(
-                world.routes[0].to_dest_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
-                "Level 1 route 0 to_dest must cross at least one bridge (seed idx {idx})"
-            );
-            assert!(
-                world.routes[0].to_source_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
-                "Level 1 route 0 to_source must cross at least one bridge (seed idx {idx})"
-            );
+            if river.side_of(src1.block_center) == river.side_of(dst.block_center) {
+                same_bank_count += 1;
+            } else {
+                opposite_bank_count += 1;
+                assert!(
+                    world.routes[0].to_dest_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
+                    "Opposite-bank Level 1 route 0 to_dest must cross at least one bridge (seed idx {idx})"
+                );
+                assert!(
+                    world.routes[0].to_source_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
+                    "Opposite-bank Level 1 route 0 to_source must cross at least one bridge (seed idx {idx})"
+                );
+            }
 
             check_all_facilities_dry_and_disjoint(&world, &graph, &format!("L1 seed {idx}"));
 
@@ -4176,5 +4257,14 @@ mod tests {
             }
             assert_eq!(world.facilities.len(), 7, "expected 7 facilities at Level 4 (seed idx {idx})");
         }
+
+        assert!(
+            same_bank_count >= 5,
+            "Expected multiple seeds to place primary source and destination on the same riverbank, got {same_bank_count}/30"
+        );
+        assert!(
+            opposite_bank_count >= 5,
+            "Expected multiple seeds to place primary source and destination on opposite riverbanks, got {opposite_bank_count}/30"
+        );
     }
 }

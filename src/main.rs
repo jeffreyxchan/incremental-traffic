@@ -716,8 +716,8 @@ fn draw_hud(
     } else if let Some(node_id) = hovered_node {
         let node = &graph.nodes[node_id];
         let (hint, hint_col) = match selected_tool {
-            Some(TrafficRuleKind::Yield) if !graph.is_three_way_intersection(node_id) => (
-                format!("Node #{:02}: {}  (3-way only!)", node_id, node.rule.label()),
+            Some(TrafficRuleKind::Yield) if !graph.supports_yield(node_id) => (
+                format!("Node #{:02}: {}  (3/4-way only!)", node_id, node.rule.label()),
                 Color::new(0.95, 0.45, 0.45, 1.0),
             ),
             Some(TrafficRuleKind::Yield) => (
@@ -2437,7 +2437,7 @@ async fn main() {
                                 match picked {
                                     Some(WorldTarget::Intersection(node_id)) => {
                                         hovered_node = Some(node_id);
-                                        if graph.is_three_way_intersection(node_id)
+                                        if graph.supports_yield(node_id)
                                             && mouse_world.distance(graph.nodes[node_id].position)
                                                 > graph.nodes[node_id].radius * 0.65
                                         {
@@ -2448,7 +2448,7 @@ async fn main() {
                                     }
                                     _ => {
                                         if let Some((nid, arm)) =
-                                            graph.pick_three_way_yield_approach(mouse_world)
+                                            graph.pick_yield_approach(mouse_world)
                                         {
                                             hovered_yield_arm = Some((nid, arm));
                                         } else if let Some(WorldTarget::Facility(fid)) = picked {
@@ -2495,7 +2495,7 @@ async fn main() {
                                         } else if let Some(WorldTarget::Intersection(other_id)) =
                                             pick_world_target(&graph, &logistics, click_pos)
                                         {
-                                            if graph.is_three_way_intersection(other_id)
+                                            if graph.supports_yield(other_id)
                                                 && other_id != pending_id
                                             {
                                                 intersection_menu.pending_yield_node =
@@ -2521,7 +2521,7 @@ async fn main() {
                                                     graph.pick_yield_arm_for_node(nid, click_pos)
                                                 })
                                                 .map(|arm| (nid, arm)),
-                                            _ => graph.pick_three_way_yield_approach(click_pos),
+                                            _ => graph.pick_yield_approach(click_pos),
                                         };
                                         if let Some((nid, arm)) = direct_arm {
                                             apply_yield_rule_and_clear_claims(
@@ -2532,7 +2532,7 @@ async fn main() {
                                             );
                                         } else if let Some(WorldTarget::Intersection(nid)) = picked
                                         {
-                                            if graph.is_three_way_intersection(nid) {
+                                            if graph.supports_yield(nid) {
                                                 intersection_menu.pending_yield_node = Some(nid);
                                             }
                                         } else if let Some(WorldTarget::Facility(fid)) = picked {
@@ -2682,10 +2682,13 @@ async fn main() {
                 );
                 truck_menu.draw(&logistics, any_modal_open || path_editor.is_active());
                 intersection_dialog.draw(&camera, &graph, any_modal_open || path_editor.is_active());
+                let yield_target_node = hovered_yield_arm.map(|(nid, _)| nid).or(hovered_node);
                 intersection_menu.draw_cursor_badge(
                     hud_hovered_node.map(|nid| graph.nodes[nid].rule.kind()),
-                    hovered_node.is_some_and(|nid| graph.is_three_way_intersection(nid))
+                    hovered_node.is_some_and(|nid| graph.supports_yield(nid))
                         || hovered_yield_arm.is_some(),
+                    yield_target_node
+                        .is_some_and(|nid| graph.nodes[nid].connected_road_count() == 4),
                     hovered_yield_arm.is_some(),
                     !any_modal_open
                         && !path_editor.is_active()
@@ -2998,7 +3001,7 @@ mod tests {
                     Some(WorldTarget::Intersection(host_id))
                 );
             }
-            let expected_labels: &[&str] = if graph.is_three_way_intersection(host_id) {
+            let expected_labels: &[&str] = if graph.supports_yield(host_id) {
                 &["Yield", "All-Way Stop", "Traffic Light", "Roundabout"]
             } else {
                 &["All-Way Stop", "Traffic Light", "Roundabout"]
@@ -3433,7 +3436,7 @@ mod tests {
     }
 
     #[test]
-    fn yield_tool_selects_three_way_street_and_rejects_four_way() {
+    fn yield_tool_selects_three_and_four_way_streets_with_opposite_pairing() {
         let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
         assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
         let three_way = graph
@@ -3447,18 +3450,6 @@ mod tests {
             .position(|n| n.connected_road_count() == 4)
             .expect("Expected 4-way intersection");
 
-        // Rejects 4-way intersection.
-        assert!(graph.pick_yield_arm_for_node(four_way, graph.nodes[four_way].position).is_none());
-        let bad_road = graph.nodes[four_way].incoming_roads[0];
-        assert!(apply_yield_rule_and_clear_claims(
-            &mut graph,
-            &mut sim,
-            four_way,
-            YieldArm::IncomingRoad(bad_road)
-        )
-        .is_none());
-        assert_eq!(graph.nodes[four_way].rule.kind(), TrafficRuleKind::StopSign);
-
         // Accepts clicking any of the 3 connected streets on a 3-way intersection.
         let arms = graph.node_yield_arms(three_way);
         assert_eq!(arms.len(), 3);
@@ -3468,7 +3459,7 @@ mod tests {
             let dir = graph.arm_outward_dir(three_way, arm);
             let street_click = node_pos + dir * sample_dist;
             let (picked_node, picked_arm) = graph
-                .pick_three_way_yield_approach(street_click)
+                .pick_yield_approach(street_click)
                 .expect("Clicking street near 3-way node should pick its YieldArm");
             assert_eq!(picked_node, three_way);
             assert_eq!(picked_arm, arm);
@@ -3479,9 +3470,43 @@ mod tests {
                     .expect("Valid 3-way Yield should apply");
             assert!(matches!(
                 rule,
-                road_graph::TrafficRule::Yield { yield_arm } if yield_arm == arm
+                road_graph::TrafficRule::Yield { yield_arm, secondary_arm: None } if yield_arm == arm
             ));
             assert_eq!(sim.vehicles[0].claimed_node, None);
+        }
+
+        // Accepts clicking any of the 4 connected streets on a 4-way intersection and auto-pairs
+        // the opposite street across the intersection.
+        let arms4 = graph.node_yield_arms(four_way);
+        assert_eq!(arms4.len(), 4);
+        let node4_pos = graph.nodes[four_way].position;
+        let sample4_dist = graph.nodes[four_way].radius + 14.0;
+        for &arm in &arms4 {
+            let dir = graph.arm_outward_dir(four_way, arm);
+            let street_click = node4_pos + dir * sample4_dist;
+            let (picked_node, picked_arm) = graph
+                .pick_yield_approach(street_click)
+                .expect("Clicking street near 4-way node should pick its YieldArm");
+            assert_eq!(picked_node, four_way);
+            assert_eq!(picked_arm, arm);
+
+            let opp = graph
+                .opposite_yield_arm(four_way, arm)
+                .expect("4-way intersection should resolve opposite arm");
+            if !graph.nodes[four_way].rule.yield_matches_arm(arm) {
+                sim.vehicles[0].claimed_node = Some(four_way);
+                let rule =
+                    apply_yield_rule_and_clear_claims(&mut graph, &mut sim, picked_node, picked_arm)
+                        .expect("Valid 4-way Yield should apply");
+                assert!(matches!(
+                    rule,
+                    road_graph::TrafficRule::Yield {
+                        yield_arm,
+                        secondary_arm: Some(sec)
+                    } if yield_arm == arm && sec == opp
+                ));
+                assert_eq!(sim.vehicles[0].claimed_node, None);
+            }
         }
     }
 }

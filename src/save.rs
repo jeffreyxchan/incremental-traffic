@@ -28,7 +28,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 7;
+pub const SAVE_FORMAT_VERSION: u32 = 8;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
 
@@ -345,21 +345,41 @@ impl GameSave {
             }
         }
 
-        for (node, saved_node) in graph.nodes.iter_mut().zip(self.nodes.iter()) {
+        for (node_idx, saved_node) in self.nodes.iter().enumerate() {
             if !validate_traffic_rule(&saved_node.rule)
                 || !validate_occupancy(&saved_node.occupancy)
             {
                 return None;
             }
-            if let TrafficRule::Yield { yield_arm } = saved_node.rule {
-                let valid_arm = match yield_arm {
-                    YieldArm::IncomingRoad(r) => node.incoming_roads.contains(&r),
-                    YieldArm::ExpansionStub(s) => node.expansion_stubs.contains(&s),
+            if let TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            } = saved_node.rule
+            {
+                let arm_valid = |arm: YieldArm| {
+                    let node = &graph.nodes[node_idx];
+                    match arm {
+                        YieldArm::IncomingRoad(r) => node.incoming_roads.contains(&r),
+                        YieldArm::ExpansionStub(s) => node.expansion_stubs.contains(&s),
+                    }
                 };
-                if node.connected_road_count() != 3 || !valid_arm {
+                let road_count = graph.nodes[node_idx].connected_road_count();
+                let valid = match road_count {
+                    3 => arm_valid(yield_arm) && secondary_arm.is_none(),
+                    4 => {
+                        arm_valid(yield_arm)
+                            && secondary_arm.is_some_and(|sec| {
+                                arm_valid(sec)
+                                    && graph.opposite_yield_arm(node_idx, yield_arm) == Some(sec)
+                            })
+                    }
+                    _ => false,
+                };
+                if !valid {
                     return None;
                 }
             }
+            let node = &mut graph.nodes[node_idx];
             node.rule = saved_node.rule;
             node.sync_radius_for_rule();
             node.occupancy = saved_node.occupancy;
@@ -1073,11 +1093,24 @@ fn write_saved_node(w: &mut json::Writer, node: &SavedNodeState) {
     w.field_key("rule");
     w.begin_object();
     match node.rule {
-        TrafficRule::Yield { yield_arm } => {
+        TrafficRule::Yield {
+            yield_arm,
+            secondary_arm,
+        } => {
             w.field_str("kind", "yield");
             match yield_arm {
                 YieldArm::IncomingRoad(road_id) => w.field_u64("yield_road", road_id as u64),
                 YieldArm::ExpansionStub(stub_idx) => w.field_u64("yield_stub", stub_idx as u64),
+            }
+            if let Some(sec) = secondary_arm {
+                match sec {
+                    YieldArm::IncomingRoad(road_id) => {
+                        w.field_u64("secondary_yield_road", road_id as u64)
+                    }
+                    YieldArm::ExpansionStub(stub_idx) => {
+                        w.field_u64("secondary_yield_stub", stub_idx as u64)
+                    }
+                }
             }
         }
         TrafficRule::StopSign { min_stop_time } => {
@@ -1134,7 +1167,19 @@ fn read_saved_node(val: &json::Value) -> Option<SavedNodeState> {
                 (None, Some(s)) => YieldArm::ExpansionStub(s.as_usize()?),
                 _ => return None,
             };
-            TrafficRule::Yield { yield_arm }
+            let secondary_arm = match (
+                rule_obj.get("secondary_yield_road"),
+                rule_obj.get("secondary_yield_stub"),
+            ) {
+                (None, None) => None,
+                (Some(r), None) => Some(YieldArm::IncomingRoad(r.as_usize()?)),
+                (None, Some(s)) => Some(YieldArm::ExpansionStub(s.as_usize()?)),
+                _ => return None,
+            };
+            TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            }
         }
         "stop_sign" => TrafficRule::StopSign {
             min_stop_time: rule_obj.get("min_stop_time")?.as_f32()?,
@@ -2814,6 +2859,11 @@ mod tests {
             .expect("Organic graph should contain a 4-way intersection");
         let arm = graph.default_yield_arm(three_way).unwrap();
         assert!(graph.set_yield_rule(three_way, arm).is_some());
+        let arm4 = graph.default_yield_arm(four_way).unwrap();
+        let opp4 = graph
+            .opposite_yield_arm(four_way, arm4)
+            .expect("4-way intersection should have an opposite yield arm");
+        assert!(graph.set_yield_rule(four_way, arm4).is_some());
 
         let save = GameSave::capture(
             "harbor-7",
@@ -2829,22 +2879,42 @@ mod tests {
         );
         let encoded = save.to_json();
         let decoded = GameSave::from_json(&encoded).expect("Yield save JSON should decode");
-        let restored = decoded.restore_world(1).expect("Valid 3-way Yield save should restore");
+        let restored = decoded
+            .restore_world(1)
+            .expect("Valid 3-way and 4-way Yield save should restore");
         assert!(matches!(
             restored.graph.nodes[three_way].rule,
-            TrafficRule::Yield { yield_arm } if yield_arm == arm
+            TrafficRule::Yield { yield_arm, secondary_arm: None } if yield_arm == arm
+        ));
+        assert!(matches!(
+            restored.graph.nodes[four_way].rule,
+            TrafficRule::Yield { yield_arm, secondary_arm: Some(sec) } if yield_arm == arm4 && sec == opp4
         ));
 
-        let mut bad_four_way = decoded.clone();
-        let bad_in = graph.nodes[four_way].incoming_roads[0];
-        bad_four_way.nodes[four_way].rule = TrafficRule::Yield {
-            yield_arm: YieldArm::IncomingRoad(bad_in),
+        // 4-way Yield without matching opposite secondary_arm must be rejected.
+        let mut missing_secondary = decoded.clone();
+        missing_secondary.nodes[four_way].rule = TrafficRule::Yield {
+            yield_arm: arm4,
+            secondary_arm: None,
         };
-        assert!(bad_four_way.restore_world(1).is_none());
+        assert!(missing_secondary.restore_world(1).is_none());
+
+        let ortho4 = graph
+            .node_yield_arms(four_way)
+            .into_iter()
+            .find(|&a| a != arm4 && a != opp4)
+            .expect("4-way should have orthogonal arm");
+        let mut wrong_pair = decoded.clone();
+        wrong_pair.nodes[four_way].rule = TrafficRule::Yield {
+            yield_arm: arm4,
+            secondary_arm: Some(ortho4),
+        };
+        assert!(wrong_pair.restore_world(1).is_none());
 
         let mut bad_arm = decoded;
         bad_arm.nodes[three_way].rule = TrafficRule::Yield {
             yield_arm: YieldArm::IncomingRoad(99999),
+            secondary_arm: None,
         };
         assert!(bad_arm.restore_world(1).is_none());
 

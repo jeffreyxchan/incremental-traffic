@@ -185,7 +185,7 @@ pub enum TrafficRuleKind {
     Roundabout,
 }
 
-/// Which approach arm at a 3-way [`IntersectionNode`] must yield to the other two roads.
+/// Which approach arm at an [`IntersectionNode`] must yield to oncoming/priority traffic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldArm {
     /// Incoming directed road edge (`RoadId` with `end_node == node.id`) that must yield.
@@ -198,6 +198,11 @@ impl YieldArm {
     #[inline]
     pub const fn matches_road(self, road_id: RoadId) -> bool {
         matches!(self, YieldArm::IncomingRoad(id) if id == road_id)
+    }
+
+    #[inline]
+    pub const fn matches_stub(self, stub_id: usize) -> bool {
+        matches!(self, YieldArm::ExpansionStub(id) if id == stub_id)
     }
 }
 
@@ -229,7 +234,7 @@ impl TrafficRuleKind {
     }
 
     /// Instantiates a fresh non-Yield [`TrafficRule`] with default parameters for this kind.
-    /// Returns `None` for [`TrafficRuleKind::Yield`], which requires choosing a yielding street on a 3-way intersection.
+    /// Returns `None` for [`TrafficRuleKind::Yield`], which requires choosing a yielding street.
     pub fn default_rule(self) -> Option<TrafficRule> {
         match self {
             TrafficRuleKind::StopSign => Some(TrafficRule::StopSign {
@@ -247,8 +252,12 @@ impl TrafficRuleKind {
 /// Placement rule governing how vehicles negotiate an [`IntersectionNode`].
 #[derive(Clone, Copy, Debug)]
 pub enum TrafficRule {
-    /// 3-way yield junction: only `yield_arm` yields; cars on the other two roads never slow down.
-    Yield { yield_arm: YieldArm },
+    /// Yield junction: `yield_arm` (plus its paired opposite street `secondary_arm` on 4-way
+    /// intersections) yields to priority traffic; vehicles on priority roads never slow down.
+    Yield {
+        yield_arm: YieldArm,
+        secondary_arm: Option<YieldArm>,
+    },
     /// All-way stop sign: vehicles must halt briefly at the stop bar before entering.
     StopSign { min_stop_time: f32 },
     /// Timed two-axis traffic light.
@@ -270,6 +279,60 @@ impl TrafficRule {
 
     pub const fn label(&self) -> &'static str {
         self.kind().label()
+    }
+
+    /// Returns both yielding arms if this rule is [`TrafficRule::Yield`].
+    #[inline]
+    pub const fn yield_arms(self) -> [Option<YieldArm>; 2] {
+        match self {
+            TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            } => [Some(yield_arm), secondary_arm],
+            _ => [None, None],
+        }
+    }
+
+    /// True if `road_id` must yield under this rule.
+    #[inline]
+    pub fn yield_matches_road(self, road_id: RoadId) -> bool {
+        match self {
+            TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            } => {
+                yield_arm.matches_road(road_id)
+                    || secondary_arm.is_some_and(|sec| sec.matches_road(road_id))
+            }
+            _ => false,
+        }
+    }
+
+    /// True if expansion stub `stub_id` must yield under this rule.
+    #[inline]
+    pub fn yield_matches_stub(self, stub_id: usize) -> bool {
+        match self {
+            TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            } => {
+                yield_arm.matches_stub(stub_id)
+                    || secondary_arm.is_some_and(|sec| sec.matches_stub(stub_id))
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `arm` is one of the yielding arms under this rule.
+    #[inline]
+    pub fn yield_matches_arm(self, arm: YieldArm) -> bool {
+        match self {
+            TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            } => yield_arm == arm || secondary_arm == Some(arm),
+            _ => false,
+        }
     }
 }
 
@@ -5588,43 +5651,62 @@ impl RoadGraph {
                 replaced_stub_roads.push((cs, existing_v, rid));
             }
         }
+        let remap_yield_arm = |arm: YieldArm, node_id: NodeId| -> Option<YieldArm> {
+            match arm {
+                YieldArm::ExpansionStub(sid) if to_remove.contains(&sid) => replaced_stub_roads
+                    .iter()
+                    .find(|&&(s, v, _)| s == sid && v == node_id)
+                    .map(|&(_, _, road_id)| YieldArm::IncomingRoad(road_id)),
+                YieldArm::ExpansionStub(sid) => {
+                    let shifted = sid - to_remove.iter().filter(|&&r| r < sid).count();
+                    Some(YieldArm::ExpansionStub(shifted))
+                }
+                YieldArm::IncomingRoad(rid) => Some(YieldArm::IncomingRoad(rid)),
+            }
+        };
+        let mut pending_four_way_yields: Vec<(NodeId, YieldArm)> = Vec::new();
         for node in &mut self.nodes {
-            if let TrafficRule::Yield { yield_arm } = node.rule {
-                match yield_arm {
-                    YieldArm::ExpansionStub(sid) if to_remove.contains(&sid) => {
-                        if let Some(&(_, host_v, road_id)) = replaced_stub_roads
-                            .iter()
-                            .find(|&&(s, v, _)| s == sid && v == node.id)
-                        {
-                            if node.id == host_v && node.connected_road_count() == 3 {
-                                node.rule = TrafficRule::Yield {
-                                    yield_arm: YieldArm::IncomingRoad(road_id),
-                                };
-                            } else {
-                                node.set_rule(TrafficRule::StopSign {
-                                    min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
-                                });
-                            }
-                        } else {
-                            node.set_rule(TrafficRule::StopSign {
-                                min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
-                            });
-                        }
-                    }
-                    YieldArm::ExpansionStub(sid) => {
-                        let shifted = sid - to_remove.iter().filter(|&&r| r < sid).count();
+            if let TrafficRule::Yield {
+                yield_arm,
+                secondary_arm,
+            } = node.rule
+            {
+                let remapped_primary = remap_yield_arm(yield_arm, node.id);
+                let remapped_secondary = secondary_arm.and_then(|s| remap_yield_arm(s, node.id));
+                let surviving = remapped_primary.or(remapped_secondary);
+                let arm_count = node.connected_road_count();
+                match (surviving, arm_count) {
+                    (Some(arm), 3) => {
                         node.rule = TrafficRule::Yield {
-                            yield_arm: YieldArm::ExpansionStub(shifted),
+                            yield_arm: arm,
+                            secondary_arm: None,
                         };
                     }
-                    YieldArm::IncomingRoad(_) => {
-                        if node.connected_road_count() != 3 {
-                            node.set_rule(TrafficRule::StopSign {
-                                min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
-                            });
-                        }
+                    (Some(arm), 4) => {
+                        node.rule = TrafficRule::Yield {
+                            yield_arm: arm,
+                            secondary_arm: remapped_secondary.filter(|&s| s != arm),
+                        };
+                        pending_four_way_yields.push((node.id, arm));
+                    }
+                    _ => {
+                        node.set_rule(TrafficRule::StopSign {
+                            min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
+                        });
                     }
                 }
+            }
+        }
+        for (nid, arm) in pending_four_way_yields {
+            if let Some(opp) = self.opposite_yield_arm(nid, arm) {
+                self.nodes[nid].rule = TrafficRule::Yield {
+                    yield_arm: arm,
+                    secondary_arm: Some(opp),
+                };
+            } else {
+                self.nodes[nid].set_rule(TrafficRule::StopSign {
+                    min_stop_time: DEFAULT_STOP_SIGN_MIN_TIME,
+                });
             }
         }
 
@@ -5841,12 +5923,21 @@ impl RoadGraph {
             .map(|node| node.id)
     }
 
-    /// True if `node_id` exists and connects exactly 3 road arms (eligible for Yield).
+    /// True if `node_id` exists and connects exactly 3 road arms.
+    #[cfg(test)]
     #[inline]
     pub fn is_three_way_intersection(&self, node_id: NodeId) -> bool {
         self.nodes
             .get(node_id)
             .is_some_and(|n| n.connected_road_count() == 3)
+    }
+
+    /// True if `node_id` exists and connects 3 or 4 road arms (eligible for Yield).
+    #[inline]
+    pub fn supports_yield(&self, node_id: NodeId) -> bool {
+        self.nodes
+            .get(node_id)
+            .is_some_and(|n| matches!(n.connected_road_count(), 3 | 4))
     }
 
     /// Returns all approach arms (`IncomingRoad`s + `ExpansionStub`s) connected to `node_id`.
@@ -5885,9 +5976,28 @@ impl RoadGraph {
         }
     }
 
-    /// Picks the default yielding arm (preferring the T-junction stem) for a 3-way intersection.
+    /// For a 4-way intersection, returns the opposing cross-street arm paired with `arm`.
+    /// Returns `None` for 3-way intersections or if `arm` does not belong to `node_id`.
+    pub fn opposite_yield_arm(&self, node_id: NodeId, arm: YieldArm) -> Option<YieldArm> {
+        let arms = self.node_yield_arms(node_id);
+        if arms.len() != 4 {
+            return None;
+        }
+        let mut ordered: Vec<(YieldArm, f32)> = arms
+            .into_iter()
+            .map(|a| {
+                let d = self.arm_outward_dir(node_id, a);
+                (a, d.y.atan2(d.x))
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let pos = ordered.iter().position(|&(a, _)| a == arm)?;
+        Some(ordered[(pos + 2) % 4].0)
+    }
+
+    /// Picks the default yielding arm for a 3-way (T-stem) or 4-way intersection.
     pub fn default_yield_arm(&self, node_id: NodeId) -> Option<YieldArm> {
-        if !self.is_three_way_intersection(node_id) {
+        if !self.supports_yield(node_id) {
             return None;
         }
         let arms = self.node_yield_arms(node_id);
@@ -5914,9 +6024,10 @@ impl RoadGraph {
         Some(arms[stem_idx])
     }
 
-    /// Picks whichever street arm of 3-way `node_id` lies under `world_pos` (used during Yield street selection).
+    /// Picks whichever street arm of a 3-way or 4-way `node_id` lies under `world_pos`
+    /// (used during Yield street selection).
     pub fn pick_yield_arm_for_node(&self, node_id: NodeId, world_pos: Vec2) -> Option<YieldArm> {
-        if !self.is_three_way_intersection(node_id) {
+        if !self.supports_yield(node_id) {
             return None;
         }
         let node = &self.nodes[node_id];
@@ -5989,15 +6100,15 @@ impl RoadGraph {
         None
     }
 
-    /// Picks a street approach directly leading into any 3-way intersection (outside node hubs).
-    pub fn pick_three_way_yield_approach(&self, world_pos: Vec2) -> Option<(NodeId, YieldArm)> {
+    /// Picks a street approach directly leading into any 3-way or 4-way intersection (outside node hubs).
+    pub fn pick_yield_approach(&self, world_pos: Vec2) -> Option<(NodeId, YieldArm)> {
         if self.pick_intersection(world_pos).is_some() {
             return None;
         }
         let mut best: Option<(NodeId, YieldArm, f32)> = None;
 
         for node in &self.nodes {
-            if node.connected_road_count() != 3 {
+            if !self.supports_yield(node.id) {
                 continue;
             }
             for arm in self.node_yield_arms(node.id) {
@@ -6069,15 +6180,16 @@ impl RoadGraph {
         Some(node.rule)
     }
 
-    /// Applies `TrafficRule::Yield { yield_arm }` to a 3-way intersection `node_id`.
-    /// Returns `None` if `node_id` is not 3-way, `yield_arm` does not belong to `node_id`,
-    /// or that exact Yield arm is already active.
+    /// Applies `TrafficRule::Yield` to a 3-way or 4-way intersection `node_id`.
+    /// On 4-way intersections, automatically pairs `yield_arm` with its opposite cross-street arm.
+    /// Returns `None` if `node_id` does not support Yield, `yield_arm` does not belong to `node_id`,
+    /// or that exact Yield street (or opposite cross-street pair) is already active.
     pub fn set_yield_rule(
         &mut self,
         node_id: NodeId,
         yield_arm: YieldArm,
     ) -> Option<TrafficRule> {
-        if !self.is_three_way_intersection(node_id) {
+        if !self.supports_yield(node_id) {
             return None;
         }
         let node = self.nodes.get(node_id)?;
@@ -6088,28 +6200,39 @@ impl RoadGraph {
         if !arm_valid {
             return None;
         }
-        if matches!(node.rule, TrafficRule::Yield { yield_arm: existing } if existing == yield_arm)
-        {
+        let secondary_arm = if node.connected_road_count() == 4 {
+            Some(self.opposite_yield_arm(node_id, yield_arm)?)
+        } else {
+            None
+        };
+        if node.rule.yield_matches_arm(yield_arm) {
             return None;
         }
-        self.nodes[node_id].set_rule(TrafficRule::Yield { yield_arm });
+        self.nodes[node_id].set_rule(TrafficRule::Yield {
+            yield_arm,
+            secondary_arm,
+        });
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         Some(self.nodes[node_id].rule)
     }
 
     /// Cycles the traffic rule on `node_id` and resets its occupancy lock cleanly.
-    /// Yield is visited only on 3-way intersections (using the T-stem arm).
+    /// Visits `Yield` on both 3-way and 4-way intersections.
     #[allow(dead_code)]
     pub fn cycle_intersection_rule(&mut self, node_id: NodeId) -> Option<TrafficRule> {
         let current_kind = self.nodes.get(node_id)?.rule.kind();
-        let is_three_way = self.is_three_way_intersection(node_id);
+        let supports_yield = self.supports_yield(node_id);
         let next_rule = match current_kind {
             TrafficRuleKind::StopSign => TrafficRuleKind::TrafficLight.default_rule()?,
             TrafficRuleKind::TrafficLight => TrafficRuleKind::Roundabout.default_rule()?,
             TrafficRuleKind::Roundabout => {
-                if is_three_way {
+                if supports_yield {
                     let arm = self.default_yield_arm(node_id)?;
-                    TrafficRule::Yield { yield_arm: arm }
+                    let secondary_arm = self.opposite_yield_arm(node_id, arm);
+                    TrafficRule::Yield {
+                        yield_arm: arm,
+                        secondary_arm,
+                    }
                 } else {
                     TrafficRuleKind::StopSign.default_rule()?
                 }
@@ -6665,7 +6788,7 @@ mod tests {
         // Generic set_intersection_rule does not apply Yield without a chosen street arm.
         assert!(organic.set_intersection_rule(0, TrafficRuleKind::Yield).is_none());
 
-        // 3-way nodes allow Yield on any of their 3 arms; 4-way nodes reject Yield.
+        // Both 3-way and 4-way nodes allow Yield (4-way auto-pairs the opposite cross-street arm).
         let three_way = organic
             .nodes
             .iter()
@@ -6682,12 +6805,12 @@ mod tests {
         assert_eq!(arms3.len(), 3);
         assert!(matches!(
             organic.set_yield_rule(three_way, arms3[0]),
-            Some(TrafficRule::Yield { yield_arm }) if yield_arm == arms3[0]
+            Some(TrafficRule::Yield { yield_arm, secondary_arm: None }) if yield_arm == arms3[0]
         ));
         assert!(organic.set_yield_rule(three_way, arms3[0]).is_none());
         assert!(matches!(
             organic.set_yield_rule(three_way, arms3[1]),
-            Some(TrafficRule::Yield { yield_arm }) if yield_arm == arms3[1]
+            Some(TrafficRule::Yield { yield_arm, secondary_arm: None }) if yield_arm == arms3[1]
         ));
         assert!(matches!(
             organic.set_intersection_rule(three_way, TrafficRuleKind::StopSign),
@@ -6695,10 +6818,38 @@ mod tests {
         ));
 
         let arms4 = organic.node_yield_arms(four_way);
+        assert_eq!(arms4.len(), 4);
+        let opp4 = organic
+            .opposite_yield_arm(four_way, arms4[0])
+            .expect("4-way has opposite arm");
+        assert!(matches!(
+            organic.set_yield_rule(four_way, arms4[0]),
+            Some(TrafficRule::Yield { yield_arm, secondary_arm: Some(sec) })
+                if yield_arm == arms4[0] && sec == opp4
+        ));
+        // Clicking the same arm or its already-paired opposite arm is a no-op.
         assert!(organic.set_yield_rule(four_way, arms4[0]).is_none());
+        assert!(organic.set_yield_rule(four_way, opp4).is_none());
+        // Picking an orthogonal arm switches the yielding pair.
+        let ortho4 = *arms4
+            .iter()
+            .find(|&&a| a != arms4[0] && a != opp4)
+            .expect("4-way has orthogonal arm");
+        let ortho_opp = organic
+            .opposite_yield_arm(four_way, ortho4)
+            .expect("orthogonal arm has opposite");
+        assert!(matches!(
+            organic.set_yield_rule(four_way, ortho4),
+            Some(TrafficRule::Yield { yield_arm, secondary_arm: Some(sec) })
+                if yield_arm == ortho4 && sec == ortho_opp
+        ));
+        assert!(matches!(
+            organic.set_intersection_rule(four_way, TrafficRuleKind::StopSign),
+            Some(TrafficRule::StopSign { .. })
+        ));
 
-        // Verify clicking cycle helper on a 3-way node visits StopSign -> TrafficLight -> Roundabout -> Yield -> StopSign,
-        // and on a 4-way node skips Yield.
+        // Verify clicking cycle helper on both 3-way (node 1) and 4-way (node 5) visits
+        // StopSign -> TrafficLight -> Roundabout -> Yield -> StopSign.
         assert!(matches!(
             grid.cycle_intersection_rule(1),
             Some(TrafficRule::TrafficLight(_))
@@ -6723,6 +6874,10 @@ mod tests {
         assert!(matches!(
             grid.cycle_intersection_rule(5),
             Some(TrafficRule::Roundabout { .. })
+        ));
+        assert!(matches!(
+            grid.cycle_intersection_rule(5),
+            Some(TrafficRule::Yield { secondary_arm: Some(_), .. })
         ));
         assert!(matches!(
             grid.cycle_intersection_rule(5),
@@ -7216,7 +7371,7 @@ mod tests {
     }
 
     #[test]
-    fn yield_arm_picking_selects_each_street_on_three_way_and_rejects_four_way() {
+    fn yield_arm_picking_selects_each_street_on_three_and_four_way() {
         let g = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
         let three_way = g
             .nodes
@@ -7229,31 +7384,34 @@ mod tests {
             .find(|n| n.connected_road_count() == 4)
             .expect("4-way node");
 
+        assert!(g.supports_yield(three_way.id));
+        assert!(g.supports_yield(four_way.id));
         assert!(g.is_three_way_intersection(three_way.id));
         assert!(!g.is_three_way_intersection(four_way.id));
-        assert_eq!(g.pick_yield_arm_for_node(four_way.id, four_way.position), None);
 
-        for arm in g.node_yield_arms(three_way.id) {
-            let sample_pos = match arm {
-                YieldArm::IncomingRoad(rid) => {
-                    let e = &g.edges[rid];
-                    e.spline
-                        .sample_at_distance(e.length() - three_way.radius - 10.0)
-                        .position
-                }
-                YieldArm::ExpansionStub(sid) => g.expansion_stubs[sid]
-                    .spline
-                    .sample_at_distance(three_way.radius + 10.0)
-                    .position,
-            };
-            assert_eq!(
-                g.pick_yield_arm_for_node(three_way.id, sample_pos),
-                Some(arm)
-            );
-            assert_eq!(
-                g.pick_three_way_yield_approach(sample_pos),
-                Some((three_way.id, arm))
-            );
+        for node in [three_way, four_way] {
+            for arm in g.node_yield_arms(node.id) {
+                let sample_pos = match arm {
+                    YieldArm::IncomingRoad(rid) => {
+                        let e = &g.edges[rid];
+                        e.spline
+                            .sample_at_distance(e.length() - node.radius - 10.0)
+                            .position
+                    }
+                    YieldArm::ExpansionStub(sid) => g.expansion_stubs[sid]
+                        .spline
+                        .sample_at_distance(node.radius + 10.0)
+                        .position,
+                };
+                assert_eq!(
+                    g.pick_yield_arm_for_node(node.id, sample_pos),
+                    Some(arm)
+                );
+                assert_eq!(
+                    g.pick_yield_approach(sample_pos),
+                    Some((node.id, arm))
+                );
+            }
         }
     }
 
