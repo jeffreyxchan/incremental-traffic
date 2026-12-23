@@ -614,7 +614,16 @@ fn draw_hud(
         format!("{:.0}x", time_scale)
     };
     let layout_label = if graph.is_procedural {
-        format!("Map: {}N/{}R", graph.nodes.len(), graph.edges.len() / 2)
+        if graph.bridges.is_empty() {
+            format!("Map: {}N/{}R", graph.nodes.len(), graph.edges.len() / 2)
+        } else {
+            format!(
+                "Map: {}N/{}R/{}B",
+                graph.nodes.len(),
+                graph.edges.len() / 2,
+                graph.bridges.len()
+            )
+        }
     } else {
         format!("Grid: {}x{}", graph.grid_cols, graph.grid_rows)
     };

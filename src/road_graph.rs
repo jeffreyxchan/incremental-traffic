@@ -975,6 +975,480 @@ pub struct Lane {
     pub speed_limit: f32,
 }
 
+/// Which side of a [`River`] a world point falls on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RiverBank {
+    Negative,
+    Positive,
+}
+
+impl RiverBank {
+    /// Returns the opposite bank across the river.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn opposite(self) -> Self {
+        match self {
+            RiverBank::Negative => RiverBank::Positive,
+            RiverBank::Positive => RiverBank::Negative,
+        }
+    }
+}
+
+/// 1D arc-length span along a directed [`RoadEdge`] where the road crosses water on a bridge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BridgeSpan {
+    /// Distance (meters) along the spline where the riverbank abutment/deck begins.
+    pub start_dist: f32,
+    /// Distance (meters) along the spline where the deck/abutment ends.
+    pub end_dist: f32,
+}
+
+/// Complete bridge crossing descriptor pairing two opposite directed road edges over water.
+#[derive(Clone, Debug)]
+pub struct Bridge {
+    #[allow(dead_code)]
+    pub edge_ab: RoadId,
+    #[allow(dead_code)]
+    pub edge_ba: RoadId,
+    /// Road centerline cubic spline oriented from `edge_ab` start to `edge_ab` end.
+    pub spline: Spline1D,
+    /// 1D arc-length distance along `spline` where the bridge abutment/deck starts.
+    pub start_dist: f32,
+    /// 1D arc-length distance along `spline` where the bridge deck/abutment ends.
+    pub end_dist: f32,
+    /// Outer half-width (meters) of the road corridor crossing the river.
+    pub half_width: f32,
+    /// Approximate river centerline crossing point.
+    pub crossing_point: Vec2,
+    /// Unit road tangent at the river centerline crossing point.
+    #[allow(dead_code)]
+    pub crossing_dir: Vec2,
+}
+
+/// Procedurally generated winding river splitting a map into two banks.
+#[derive(Clone, Debug)]
+pub struct River {
+    /// Reference origin point shifted together with world centering.
+    pub origin: Vec2,
+    /// Unit downstream flow direction vector.
+    pub flow_dir: Vec2,
+    /// Unit lateral normal orthogonal to `flow_dir` (`Positive` bank = `+perp_dir`).
+    pub perp_dir: Vec2,
+    /// Full water channel width in world meters.
+    pub width: f32,
+    /// Half of `width` in world meters.
+    pub half_width: f32,
+    /// Primary meander harmonic amplitude (meters).
+    pub amp1: f32,
+    /// Primary meander angular frequency (rad/m).
+    pub freq1: f32,
+    /// Primary meander phase offset (rad).
+    pub phase1: f32,
+    /// Secondary meander harmonic amplitude (meters).
+    pub amp2: f32,
+    /// Secondary meander angular frequency (rad/m).
+    pub freq2: f32,
+    /// Secondary meander phase offset (rad).
+    pub phase2: f32,
+    /// Start longitudinal sample coordinate along `flow_dir`.
+    pub s_min: f32,
+    /// End longitudinal sample coordinate along `flow_dir`.
+    pub s_max: f32,
+    /// Longitudinal spacing between adjacent centerline polyline points (meters).
+    pub step: f32,
+    /// Pre-sampled river centerline polyline covering `s_min..=s_max`.
+    pub points: Vec<Vec2>,
+}
+
+impl River {
+    /// Generates a deterministic, smoothly meandering river channel from `seed`.
+    pub fn generate(seed: u64) -> Self {
+        let mut rng = DeterministicRng::new(seed ^ 0x5249_5645_525F_3031);
+        let _ = rng.next_u64();
+        let _ = rng.next_u64();
+
+        let angle = rng.range_f32(0.0, std::f32::consts::TAU);
+        let flow_dir = Vec2::new(angle.cos(), angle.sin());
+        let perp_dir = Vec2::new(-flow_dir.y, flow_dir.x);
+        let origin_shift = rng.range_f32(-18.0, 18.0);
+        let origin = perp_dir * origin_shift;
+
+        let width = rng.range_f32(36.0, 44.0);
+        let half_width = width * 0.5;
+        let amp1 = rng.range_f32(32.0, 58.0);
+        let lambda1 = rng.range_f32(460.0, 660.0);
+        let freq1 = std::f32::consts::TAU / lambda1;
+        let phase1 = rng.range_f32(0.0, std::f32::consts::TAU);
+
+        let amp2 = rng.range_f32(10.0, 20.0);
+        let lambda2 = rng.range_f32(250.0, 360.0);
+        let freq2 = std::f32::consts::TAU / lambda2;
+        let phase2 = rng.range_f32(0.0, std::f32::consts::TAU);
+
+        let s_min = -2000.0f32;
+        let s_max = 2000.0f32;
+        let step = 16.0f32;
+        let count = ((s_max - s_min) / step).round() as usize + 1;
+
+        let mut river = Self {
+            origin,
+            flow_dir,
+            perp_dir,
+            width,
+            half_width,
+            amp1,
+            freq1,
+            phase1,
+            amp2,
+            freq2,
+            phase2,
+            s_min,
+            s_max,
+            step,
+            points: Vec::with_capacity(count),
+        };
+        for i in 0..count {
+            let s = s_min + i as f32 * step;
+            let lat = river.lateral_offset_at(s);
+            river
+                .points
+                .push(origin + flow_dir * s + perp_dir * lat);
+        }
+        river
+    }
+
+    /// Shifts river origin and centerline polyline in world coordinates.
+    pub fn translate(&mut self, delta: Vec2) {
+        self.origin += delta;
+        for pt in &mut self.points {
+            *pt += delta;
+        }
+    }
+
+    /// Analytic lateral centerline offset along `perp_dir` at longitudinal coordinate `s`.
+    #[inline]
+    pub fn lateral_offset_at(&self, s: f32) -> f32 {
+        self.amp1 * (self.freq1 * s + self.phase1).sin()
+            + self.amp2 * (self.freq2 * s + self.phase2).sin()
+    }
+
+    /// Analytic unit downstream river tangent at longitudinal coordinate `s`.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn tangent_at_s(&self, s: f32) -> Vec2 {
+        let dl_ds = self.amp1 * self.freq1 * (self.freq1 * s + self.phase1).cos()
+            + self.amp2 * self.freq2 * (self.freq2 * s + self.phase2).cos();
+        (self.flow_dir + self.perp_dir * dl_ds).normalize()
+    }
+
+    /// Signed perpendicular-to-`flow_dir` distance from the river centerline (`< 0` = Negative bank).
+    #[inline]
+    pub fn signed_lateral(&self, pt: Vec2) -> f32 {
+        let rel = pt - self.origin;
+        let s = rel.dot(self.flow_dir);
+        let d_perp = rel.dot(self.perp_dir);
+        d_perp - self.lateral_offset_at(s)
+    }
+
+    /// Returns which side of the river `pt` lies on.
+    #[inline]
+    pub fn side_of(&self, pt: Vec2) -> RiverBank {
+        if self.signed_lateral(pt) < 0.0 {
+            RiverBank::Negative
+        } else {
+            RiverBank::Positive
+        }
+    }
+
+    #[inline]
+    fn inv_lipschitz_factor(&self) -> f32 {
+        let max_slope = self.amp1 * self.freq1 + self.amp2 * self.freq2;
+        1.0 / (1.0 + max_slope * max_slope).sqrt()
+    }
+
+    #[inline]
+    fn max_curvature_bound(&self) -> f32 {
+        self.amp1 * self.freq1 * self.freq1 + self.amp2 * self.freq2 * self.freq2
+    }
+
+    /// Inclusive index range into `self.points` covering longitudinal coordinates `s_lo..=s_hi`.
+    #[inline]
+    fn segment_range_for_s_bounds(&self, s_a: f32, s_b: f32, margin: f32) -> (usize, usize) {
+        let max_seg = self.points.len().saturating_sub(2) as isize;
+        let s_lo = s_a.min(s_b) - margin;
+        let s_hi = s_a.max(s_b) + margin;
+        let lo = (((s_lo - self.s_min) / self.step).floor() as isize).clamp(0, max_seg) as usize;
+        let hi = (((s_hi - self.s_min) / self.step).ceil() as isize).clamp(0, max_seg) as usize;
+        (lo.min(hi), lo.max(hi))
+    }
+
+    /// Returns true if world point `pt` is at least `min_dist` meters from the river centerline.
+    #[inline]
+    pub fn clears_point(&self, pt: Vec2, min_dist: f32) -> bool {
+        let rel = pt - self.origin;
+        let s = rel.dot(self.flow_dir);
+        let d_perp = rel.dot(self.perp_dir);
+        let signed_lat = (d_perp - self.lateral_offset_at(s)).abs();
+        if signed_lat < min_dist {
+            return false;
+        }
+        if signed_lat * self.inv_lipschitz_factor() >= min_dist {
+            return true;
+        }
+        if self.points.len() < 2 || s < self.s_min + 64.0 || s > self.s_max - 64.0 {
+            return true;
+        }
+        let (lo, hi) = self.segment_range_for_s_bounds(s, s, min_dist + self.step);
+        let min_sq = min_dist * min_dist;
+        for k in lo..=hi {
+            if point_segment_dist_sq(pt, self.points[k], self.points[k + 1]) < min_sq {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if closed segment `ab` maintains at least `min_dist` from the river centerline.
+    #[inline]
+    pub fn clears_segment(&self, a: Vec2, b: Vec2, min_dist: f32) -> bool {
+        let rel_a = a - self.origin;
+        let rel_b = b - self.origin;
+        let sa_coord = rel_a.dot(self.flow_dir);
+        let sb_coord = rel_b.dot(self.flow_dir);
+        let lat_a = rel_a.dot(self.perp_dir) - self.lateral_offset_at(sa_coord);
+        let lat_b = rel_b.dot(self.perp_dir) - self.lateral_offset_at(sb_coord);
+        if lat_a * lat_b <= 0.0 {
+            return false;
+        }
+        let abs_min = lat_a.abs().min(lat_b.abs());
+        if abs_min < min_dist {
+            return false;
+        }
+        let ds = (sb_coord - sa_coord).abs();
+        let sagitta_bound = 0.125 * self.max_curvature_bound() * ds * ds;
+        if (abs_min - sagitta_bound) * self.inv_lipschitz_factor() >= min_dist + 0.5 {
+            return true;
+        }
+        if self.points.len() < 2 {
+            return true;
+        }
+        let (lo, hi) = self.segment_range_for_s_bounds(sa_coord, sb_coord, min_dist + self.step);
+        let min_sq = min_dist * min_dist;
+        for k in lo..=hi {
+            if segment_segment_dist_sq(a, b, self.points[k], self.points[k + 1]) < min_sq {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if polyline `pts` maintains at least `min_dist` from the river centerline.
+    #[inline]
+    pub fn clears_polyline(&self, pts: &[Vec2], min_dist: f32) -> bool {
+        if pts.len() == 1 {
+            return self.clears_point(pts[0], min_dist);
+        }
+        pts.windows(2)
+            .all(|w| self.clears_segment(w[0], w[1], min_dist))
+    }
+
+    /// Exact Euclidean distance from world point `pt` to the sampled river centerline polyline.
+    pub fn dist_to_centerline(&self, pt: Vec2) -> f32 {
+        let rel = pt - self.origin;
+        let s = rel.dot(self.flow_dir);
+        let signed_lat = (rel.dot(self.perp_dir) - self.lateral_offset_at(s)).abs();
+        if self.points.len() < 2 || s < self.s_min + 64.0 || s > self.s_max - 64.0 {
+            return signed_lat;
+        }
+        let (lo, hi) = self.segment_range_for_s_bounds(s, s, signed_lat + self.step);
+        let mut min_sq = f32::INFINITY;
+        for k in lo..=hi {
+            let d_sq = point_segment_dist_sq(pt, self.points[k], self.points[k + 1]);
+            if d_sq < min_sq {
+                min_sq = d_sq;
+            }
+        }
+        min_sq.sqrt()
+    }
+
+    /// Minimum Euclidean distance from segment `ab` to the river centerline.
+    pub fn segment_min_dist(&self, a: Vec2, b: Vec2) -> f32 {
+        let rel_a = a - self.origin;
+        let rel_b = b - self.origin;
+        let sa = rel_a.dot(self.flow_dir);
+        let sb = rel_b.dot(self.flow_dir);
+        let la = (rel_a.dot(self.perp_dir) - self.lateral_offset_at(sa)).abs();
+        let lb = (rel_b.dot(self.perp_dir) - self.lateral_offset_at(sb)).abs();
+        if self.points.len() < 2 {
+            return la.min(lb);
+        }
+        let (lo, hi) = self.segment_range_for_s_bounds(sa, sb, la.min(lb) + self.step);
+        let mut min_sq = f32::INFINITY;
+        for k in lo..=hi {
+            let d_sq = segment_segment_dist_sq(a, b, self.points[k], self.points[k + 1]);
+            if d_sq == 0.0 {
+                return 0.0;
+            }
+            if d_sq < min_sq {
+                min_sq = d_sq;
+            }
+        }
+        min_sq.sqrt()
+    }
+
+    /// Minimum Euclidean distance from polyline `pts` to the river centerline.
+    pub fn polyline_min_dist(&self, pts: &[Vec2]) -> f32 {
+        if pts.is_empty() {
+            return f32::INFINITY;
+        }
+        if pts.len() == 1 {
+            return self.dist_to_centerline(pts[0]);
+        }
+        let mut min_d = f32::INFINITY;
+        for win in pts.windows(2) {
+            let d = self.segment_min_dist(win[0], win[1]);
+            if d == 0.0 {
+                return 0.0;
+            }
+            if d < min_d {
+                min_d = d;
+            }
+        }
+        min_d
+    }
+
+    /// Returns `(crossing_pos, river_tangent, poly_dir)` for each river centerline crossing along `pts`.
+    pub fn polyline_crossing_details(&self, pts: &[Vec2]) -> Vec<(Vec2, Vec2, Vec2)> {
+        let mut out: Vec<(Vec2, Vec2, Vec2)> = Vec::new();
+        if self.points.len() < 2 || pts.len() < 2 {
+            return out;
+        }
+        let max_curv = self.max_curvature_bound();
+        for win in pts.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            let ab = b - a;
+            let ab_len_sq = ab.length_squared();
+            if ab_len_sq < 1e-6 {
+                continue;
+            }
+            let rel_a = a - self.origin;
+            let rel_b = b - self.origin;
+            let sa = rel_a.dot(self.flow_dir);
+            let sb = rel_b.dot(self.flow_dir);
+            let la = rel_a.dot(self.perp_dir) - self.lateral_offset_at(sa);
+            let lb = rel_b.dot(self.perp_dir) - self.lateral_offset_at(sb);
+            let ds = (sb - sa).abs();
+            if la * lb > 0.0 && la.abs().min(lb.abs()) > 0.125 * max_curv * ds * ds + 0.5 {
+                continue;
+            }
+            let pdir = ab / ab_len_sq.sqrt();
+            let (lo, hi) = self.segment_range_for_s_bounds(sa, sb, self.step);
+            let mut seg_hits: Vec<(f32, Vec2, Vec2)> = Vec::new();
+            for k in lo..=hi {
+                let c = self.points[k];
+                let d = self.points[k + 1];
+                if let Some(hit) = segment_intersection_point(a, b, c, d) {
+                    let t = ((hit - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0);
+                    let rtan = (d - c).normalize_or_zero();
+                    seg_hits.push((t, hit, rtan));
+                }
+            }
+            seg_hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+            for (_, hit, rtan) in seg_hits {
+                if let Some(&(prev_pos, _, _)) = out.last() {
+                    if prev_pos.distance_squared(hit) < 2.25 {
+                        continue;
+                    }
+                }
+                out.push((hit, rtan, pdir));
+            }
+        }
+        out
+    }
+
+    /// Returns `(crossing_pos, river_tangent)` for every crossing along `pts`.
+    pub fn polyline_crossings(&self, pts: &[Vec2]) -> Vec<(Vec2, Vec2)> {
+        self.polyline_crossing_details(pts)
+            .into_iter()
+            .map(|(pos, rtan, _)| (pos, rtan))
+            .collect()
+    }
+
+    /// Detects if `spline` crosses the river and computes `(start_dist, end_dist, crossing_pos, crossing_dir)`.
+    pub fn compute_spline_bridge_span(
+        &self,
+        spline: &Spline1D,
+        road_half_width: f32,
+    ) -> Option<(f32, f32, Vec2, Vec2)> {
+        let len = spline.length();
+        if len < 8.0 {
+            return None;
+        }
+        let samples = ((len / 2.2).ceil() as usize).clamp(64, 256);
+        let mut pts = Vec::with_capacity(samples + 1);
+        let mut dists = Vec::with_capacity(samples + 1);
+        let mut center_dists = Vec::with_capacity(samples + 1);
+        for i in 0..=samples {
+            let d = len * i as f32 / samples as f32;
+            let sample = spline.sample_at_distance(d);
+            pts.push(sample.position);
+            dists.push(d);
+            center_dists.push(self.dist_to_centerline(sample.position));
+        }
+
+        let crossings = self.polyline_crossing_details(&pts);
+        if crossings.is_empty() {
+            return None;
+        }
+
+        let cover_threshold = self.half_width + road_half_width * 0.8 + 5.5;
+        let first_idx = center_dists.iter().position(|&cd| cd <= cover_threshold)?;
+        let last_idx = center_dists.iter().rposition(|&cd| cd <= cover_threshold)?;
+
+        let mut start_dist = if first_idx == 0 {
+            0.0
+        } else {
+            let mut lo = dists[first_idx - 1];
+            let mut hi = dists[first_idx];
+            for _ in 0..7 {
+                let mid = 0.5 * (lo + hi);
+                let cd = self.dist_to_centerline(spline.sample_at_distance(mid).position);
+                if cd > cover_threshold {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            hi
+        };
+
+        let mut end_dist = if last_idx + 1 >= dists.len() {
+            len
+        } else {
+            let mut lo = dists[last_idx];
+            let mut hi = dists[last_idx + 1];
+            for _ in 0..7 {
+                let mid = 0.5 * (lo + hi);
+                let cd = self.dist_to_centerline(spline.sample_at_distance(mid).position);
+                if cd <= cover_threshold {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        let min_end = (len - 6.0).max(8.0);
+        start_dist = start_dist.clamp(6.0, (min_end - 4.0).max(6.0));
+        end_dist = end_dist.clamp(start_dist + 4.0, min_end);
+
+        let (crossing_pos, _, crossing_dir) = crossings[0];
+        Some((start_dist, end_dist, crossing_pos, crossing_dir))
+    }
+}
+
 /// A directed multi-lane road segment between two [`IntersectionNode`]s.
 #[derive(Clone, Debug)]
 pub struct RoadEdge {
@@ -983,6 +1457,8 @@ pub struct RoadEdge {
     pub end_node: NodeId,
     pub lanes: Vec<Lane>,
     pub spline: Spline1D,
+    /// Present when this road crosses a [`River`] on a bridge structure.
+    pub bridge: Option<BridgeSpan>,
 }
 
 impl RoadEdge {
@@ -1094,6 +1570,8 @@ pub struct RoadGraph {
     pub nodes: Vec<IntersectionNode>,
     pub edges: Vec<RoadEdge>,
     pub expansion_stubs: Vec<ExpansionStub>,
+    pub river: Option<River>,
+    pub bridges: Vec<Bridge>,
     pub grid_cols: usize,
     pub grid_rows: usize,
     pub block_spacing: f32,
@@ -1128,6 +1606,8 @@ impl RoadGraph {
             nodes: Vec::with_capacity(cols * rows),
             edges: Vec::with_capacity((cols * (rows - 1) + rows * (cols - 1)) * 2),
             expansion_stubs: Vec::new(),
+            river: None,
+            bridges: Vec::new(),
             grid_cols: cols,
             grid_rows: rows,
             block_spacing,
@@ -1190,55 +1670,156 @@ impl RoadGraph {
         let lane_width = 3.8f32;
         let half_corridor_width = lane_width * lanes_per_direction as f32;
         let base_radius = half_corridor_width + 2.4;
+        let road_half_width = half_corridor_width + 1.1;
 
-        // 1. Place 7..=9 intersections with generous road separation so longer roads create
-        //    interior city blocks wide enough for facility pads inside the starting network.
+        // 0. Generate deterministic winding river splitting the map into two banks.
+        let mut river = River::generate(seed);
+        let node_river_clear = river.half_width + roundabout_outer_radius(base_radius) + 20.0;
+        let same_bank_road_clear = river.half_width + road_half_width + 10.0;
+
+        // 1. Place 7..=9 intersections split cleanly across both riverbanks so each bank forms
+        //    a non-collinear 2D cluster with both riverfront bridgehead and inland nodes.
         let target_nodes = 7 + rng.next_usize(3);
-        let half_w = rng.range_f32(235.0, 290.0);
-        let half_h = rng.range_f32(175.0, 225.0);
-        let tilt = rng.range_f32(-0.52, 0.52);
-        let cos_t = tilt.cos();
-        let sin_t = tilt.sin();
-        let lobe_phase_a = rng.range_f32(0.0, std::f32::consts::TAU);
-        let lobe_phase_b = rng.range_f32(0.0, std::f32::consts::TAU);
-        let lobe_amp_a = rng.range_f32(0.06, 0.14);
-        let lobe_amp_b = rng.range_f32(0.05, 0.12);
+        let left_target = match target_nodes {
+            7 => 3 + rng.next_usize(2),
+            8 => 4,
+            _ => 4 + rng.next_usize(2),
+        };
+        let right_target = target_nodes - left_target;
+        let mut left_count = 0usize;
+        let mut right_count = 0usize;
+
+        let longitudinal_span = rng.range_f32(215.0, 265.0);
+        let bank_inland_depth = rng.range_f32(155.0, 200.0);
 
         let mut positions: Vec<Vec2> = Vec::with_capacity(target_nodes);
-        // Seed one slightly off-center hub node so interior loops form naturally.
-        positions.push(Vec2::new(
-            rng.range_f32(-30.0, 30.0),
-            rng.range_f32(-24.0, 24.0),
-        ));
+        let mut node_bank: Vec<RiverBank> = Vec::with_capacity(target_nodes);
+
+        let make_bank_pt = |bank: RiverBank, s: f32, depth: f32| -> Vec2 {
+            let sign = match bank {
+                RiverBank::Negative => -1.0f32,
+                RiverBank::Positive => 1.0f32,
+            };
+            let mut lat = river.lateral_offset_at(s) + sign * depth;
+            let mut pt = river.origin + river.flow_dir * s + river.perp_dir * lat;
+            for _ in 0..8 {
+                if river.side_of(pt) == bank && river.dist_to_centerline(pt) >= node_river_clear {
+                    break;
+                }
+                lat += sign * 8.0;
+                pt = river.origin + river.flow_dir * s + river.perp_dir * lat;
+            }
+            pt
+        };
+
+        // Seed a non-collinear 3-node triangle on each bank (two separated riverfront bridgeheads
+        // plus one centered inland node), preventing degenerate collinear chains on any bank.
+        let s_shift = rng.range_f32(-30.0, 30.0);
+        for &bank in &[RiverBank::Negative, RiverBank::Positive] {
+            let sign = match bank {
+                RiverBank::Negative => -1.0f32,
+                RiverBank::Positive => 1.0f32,
+            };
+            let s_span = rng.range_f32(84.0, 114.0);
+            let s_a = s_shift - s_span + rng.range_f32(-14.0, 14.0);
+            let s_b = s_shift + s_span + rng.range_f32(-14.0, 14.0);
+            let mut front_a = make_bank_pt(
+                bank,
+                s_a,
+                node_river_clear + rng.range_f32(14.0, 44.0),
+            );
+            let mut front_b = make_bank_pt(
+                bank,
+                s_b,
+                node_river_clear + rng.range_f32(14.0, 44.0),
+            );
+            for _ in 0..8 {
+                if river.clears_segment(front_a, front_b, same_bank_road_clear + 8.0)
+                    && front_a.distance(front_b) >= 136.0
+                {
+                    break;
+                }
+                front_a += river.perp_dir * (sign * 12.0);
+                front_b += river.perp_dir * (sign * 12.0);
+            }
+            positions.push(front_a);
+            node_bank.push(bank);
+            positions.push(front_b);
+            node_bank.push(bank);
+
+            let s_back = 0.5 * (s_a + s_b) + rng.range_f32(-34.0, 34.0);
+            let mut back_pt = make_bank_pt(
+                bank,
+                s_back,
+                node_river_clear + rng.range_f32(138.0, bank_inland_depth),
+            );
+            for _ in 0..6 {
+                if back_pt.distance(front_a) >= 134.0 && back_pt.distance(front_b) >= 134.0 {
+                    break;
+                }
+                back_pt += river.perp_dir * (sign * 14.0);
+            }
+            positions.push(back_pt);
+            node_bank.push(bank);
+
+            match bank {
+                RiverBank::Negative => left_count += 3,
+                RiverBank::Positive => right_count += 3,
+            }
+        }
 
         let mut min_node_dist = 136.0f32;
         let mut attempts = 0usize;
-        while positions.len() < target_nodes && attempts < 1400 {
+        while positions.len() < target_nodes && attempts < 2000 {
             attempts += 1;
-            if attempts == 550 && positions.len() < target_nodes {
-                min_node_dist = 116.0;
+            if attempts == 650 && positions.len() < target_nodes {
+                min_node_dist = 118.0;
             }
-            if attempts == 1000 && positions.len() < target_nodes {
-                min_node_dist = 98.0;
+            if attempts == 1250 && positions.len() < target_nodes {
+                min_node_dist = 102.0;
             }
-            let angle = rng.range_f32(0.0, std::f32::consts::TAU);
-            let radial_mod =
-                1.0 + lobe_amp_a * (2.0 * angle + lobe_phase_a).sin()
-                    + lobe_amp_b * (3.0 * angle + lobe_phase_b).cos();
-            let r = rng.next_f32().sqrt() * radial_mod.clamp(0.76, 1.16);
-            let lx = angle.cos() * r * half_w;
-            let ly = angle.sin() * r * half_h;
-            let candidate = Vec2::new(lx * cos_t - ly * sin_t, lx * sin_t + ly * cos_t);
+            if attempts == 1700 && positions.len() < target_nodes {
+                min_node_dist = 90.0;
+            }
 
+            let bank = if left_count < left_target && right_count < right_target {
+                if rng.next_f32() < 0.5 {
+                    RiverBank::Negative
+                } else {
+                    RiverBank::Positive
+                }
+            } else if left_count < left_target {
+                RiverBank::Negative
+            } else {
+                RiverBank::Positive
+            };
+
+            let s = rng.range_f32(-longitudinal_span, longitudinal_span);
+            let s_frac = (s / longitudinal_span).abs();
+            // Taper outer longitudinal corners subtly inward like an organic district footprint.
+            let max_depth = (node_river_clear + bank_inland_depth) * (1.0 - 0.18 * s_frac * s_frac);
+            let depth = rng.range_f32(node_river_clear + 10.0, max_depth.max(node_river_clear + 60.0));
+            let candidate = make_bank_pt(bank, s, depth);
+
+            if river.side_of(candidate) != bank
+                || river.dist_to_centerline(candidate) < node_river_clear
+            {
+                continue;
+            }
             if positions
                 .iter()
                 .all(|p| p.distance_squared(candidate) >= min_node_dist * min_node_dist)
             {
                 positions.push(candidate);
+                node_bank.push(bank);
+                match bank {
+                    RiverBank::Negative => left_count += 1,
+                    RiverBank::Positive => right_count += 1,
+                }
             }
         }
 
-        // Light relaxation pass to smooth tight clusters while preserving organic variety.
+        // Light relaxation pass to smooth tight clusters while preserving bank membership & river clearance.
         let mut n = positions.len();
         for _ in 0..5 {
             let mut forces = vec![Vec2::ZERO; n];
@@ -1255,10 +1836,28 @@ impl RoadGraph {
             }
             for i in 0..n {
                 positions[i] += forces[i];
+                let bank = node_bank[i];
+                let sign = match bank {
+                    RiverBank::Negative => -1.0f32,
+                    RiverBank::Positive => 1.0f32,
+                };
+                if river.side_of(positions[i]) != bank {
+                    let s = (positions[i] - river.origin).dot(river.flow_dir);
+                    let lat = river.lateral_offset_at(s) + sign * (node_river_clear + 4.0);
+                    positions[i] = river.origin + river.flow_dir * s + river.perp_dir * lat;
+                }
+                for _ in 0..8 {
+                    if river.dist_to_centerline(positions[i]) >= node_river_clear
+                        && river.side_of(positions[i]) == bank
+                    {
+                        break;
+                    }
+                    positions[i] += river.perp_dir * (sign * 6.0);
+                }
             }
         }
 
-        // Center node cloud around world origin.
+        // Center node cloud and river symmetrically around world origin.
         let (mut min_p, mut max_p) = (positions[0], positions[0]);
         for &p in &positions {
             min_p = min_p.min(p);
@@ -1268,8 +1867,9 @@ impl RoadGraph {
         for p in &mut positions {
             *p -= center_offset;
         }
+        river.translate(-center_offset);
 
-        // 2. Build a connected planar undirected edge list (EMST + chords + off-map stubs)
+        // 2. Build a connected planar undirected edge list (same-bank EMST + 1..=2 bridges + chords + stubs)
         //    so every intersection has 3 or 4 connected roads and >= 2 internal roads.
         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
         for i in 0..n {
@@ -1291,9 +1891,12 @@ impl RoadGraph {
             x
         }
 
-        // 2a. Euclidean Minimum Spanning Tree (capping vertex degree at 4 whenever possible).
+        // 2a-1. Same-bank Euclidean Minimum Spanning Tree (capping vertex degree at 4 whenever possible).
         for &(u, v, _) in &pairs {
-            if adj[u].len() >= 4 || adj[v].len() >= 4 {
+            if node_bank[u] != node_bank[v] || adj[u].len() >= 4 || adj[v].len() >= 4 {
+                continue;
+            }
+            if river.segment_min_dist(positions[u], positions[v]) < same_bank_road_clear {
                 continue;
             }
             let ru = uf_find(&mut uf, u);
@@ -1305,7 +1908,197 @@ impl RoadGraph {
                 adj[v].push(u);
             }
         }
-        // Safety fallback if degree-4 cap prevented connecting any remaining component.
+        // Fallback within each bank if degree-4 cap or generous river buffer prevented joining components.
+        for &(u, v, _) in &pairs {
+            if node_bank[u] != node_bank[v] {
+                continue;
+            }
+            if river.segment_min_dist(positions[u], positions[v]) < river.half_width + 5.0 {
+                continue;
+            }
+            let ru = uf_find(&mut uf, u);
+            let rv = uf_find(&mut uf, v);
+            if ru != rv {
+                uf[ru] = rv;
+                undirected_edges.push((u, v));
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+        }
+
+        // 2a-2. Add 1 or 2 bridges connecting opposite riverbanks across the water.
+        let target_bridges = if n >= 7 && rng.next_f32() < 0.62 { 2 } else { 1 };
+        let mut bridge_crossings: Vec<Vec2> = Vec::new();
+        let mut bridge_endpoints: Vec<(usize, usize)> = Vec::new();
+
+        for pass_idx in 0..target_bridges {
+            let mut best_cand: Option<(usize, usize, Vec2, f32)> = None;
+            for &(max_tan_dot, min_deg, nc, sc, min_sep) in &[
+                (0.66f32, 46.0f32, 30.0f32, 26.0f32, 135.0f32),
+                (0.74f32, 36.0f32, 24.0f32, 20.0f32, 115.0f32),
+                (0.84f32, 24.0f32, 18.0f32, 14.0f32, 90.0f32),
+            ] {
+                for &(u, v, dist) in &pairs {
+                    if node_bank[u] == node_bank[v] || adj[u].contains(&v) {
+                        continue;
+                    }
+                    if adj[u].len() >= 4
+                        || adj[v].len() >= 4
+                        || bridge_endpoints
+                            .iter()
+                            .any(|&(bu, bv)| bu == u || bu == v || bv == u || bv == v)
+                    {
+                        continue;
+                    }
+                    let pa = positions[u];
+                    let pb = positions[v];
+                    let dir_uv = (pb - pa).normalize_or_zero();
+                    let min_cos = min_deg.to_radians().cos();
+
+                    let mut angle_ok = true;
+                    for &nbr in &adj[u] {
+                        if (positions[nbr] - pa).normalize_or_zero().dot(dir_uv) > min_cos {
+                            angle_ok = false;
+                            break;
+                        }
+                    }
+                    if !angle_ok {
+                        continue;
+                    }
+                    for &nbr in &adj[v] {
+                        if (positions[nbr] - pb).normalize_or_zero().dot(-dir_uv) > min_cos {
+                            angle_ok = false;
+                            break;
+                        }
+                    }
+                    if !angle_ok {
+                        continue;
+                    }
+
+                    let crossings = river.polyline_crossing_details(&[pa, pb]);
+                    if crossings.len() != 1 {
+                        continue;
+                    }
+                    let (cross_pt, river_tan, road_dir) = crossings[0];
+                    let tan_dot = road_dir.dot(river_tan).abs();
+                    if tan_dot > max_tan_dot {
+                        continue;
+                    }
+                    if bridge_crossings
+                        .iter()
+                        .any(|&prev_pt| prev_pt.distance(cross_pt) < min_sep)
+                    {
+                        continue;
+                    }
+
+                    let mut clear_ok = true;
+                    for (w, &pw) in positions.iter().enumerate() {
+                        if w != u && w != v && point_segment_dist_sq(pw, pa, pb) < nc * nc {
+                            clear_ok = false;
+                            break;
+                        }
+                    }
+                    if !clear_ok {
+                        continue;
+                    }
+                    for &(ea, eb) in &undirected_edges {
+                        if ea == u || ea == v || eb == u || eb == v {
+                            continue;
+                        }
+                        if segments_intersect(pa, pb, positions[ea], positions[eb])
+                            || segment_segment_dist_sq(pa, pb, positions[ea], positions[eb])
+                                < sc * sc
+                        {
+                            clear_ok = false;
+                            break;
+                        }
+                    }
+                    if !clear_ok {
+                        continue;
+                    }
+
+                    let disconnects_fixed = if uf_find(&mut uf, u) != uf_find(&mut uf, v) {
+                        -220.0f32
+                    } else {
+                        0.0
+                    };
+                    let shared_bridgehead_penalty = if bridge_endpoints
+                        .iter()
+                        .any(|&(bu, bv)| bu == u || bu == v || bv == u || bv == v)
+                    {
+                        95.0f32
+                    } else {
+                        0.0
+                    };
+                    let angle_penalty = tan_dot * 90.0;
+                    let river_dist_penalty =
+                        (river.dist_to_centerline(pa) + river.dist_to_centerline(pb)) * 0.55;
+                    let score = dist
+                        + angle_penalty
+                        + river_dist_penalty
+                        + shared_bridgehead_penalty
+                        + disconnects_fixed;
+                    if best_cand.is_none_or(|(_, _, _, bs)| score < bs) {
+                        best_cand = Some((u, v, cross_pt, score));
+                    }
+                }
+                if best_cand.is_some() {
+                    break;
+                }
+            }
+
+            if let Some((u, v, cross_pt, _)) = best_cand {
+                let ru = uf_find(&mut uf, u);
+                let rv = uf_find(&mut uf, v);
+                uf[ru] = rv;
+                undirected_edges.push((u, v));
+                adj[u].push(v);
+                adj[v].push(u);
+                bridge_crossings.push(cross_pt);
+                bridge_endpoints.push((u, v));
+            } else if pass_idx == 0 {
+                if let Some(&(u, v, _)) = pairs
+                    .iter()
+                    .find(|&&(a, b, _)| node_bank[a] != node_bank[b])
+                {
+                    let ru = uf_find(&mut uf, u);
+                    let rv = uf_find(&mut uf, v);
+                    uf[ru] = rv;
+                    undirected_edges.push((u, v));
+                    adj[u].push(v);
+                    adj[v].push(u);
+                    if let Some((cp, _, _)) = river
+                        .polyline_crossing_details(&[positions[u], positions[v]])
+                        .into_iter()
+                        .next()
+                    {
+                        bridge_crossings.push(cp);
+                    }
+                    bridge_endpoints.push((u, v));
+                }
+            }
+        }
+
+        // 2a-3. Connect any remaining disconnected components (preferring non-crossing links first).
+        for &(u, v, _) in &pairs {
+            let ru = uf_find(&mut uf, u);
+            let rv = uf_find(&mut uf, v);
+            if ru != rv {
+                let same_bank_ok = node_bank[u] == node_bank[v]
+                    && river.segment_min_dist(positions[u], positions[v]) >= river.half_width + 4.0;
+                let bridge_ok = node_bank[u] != node_bank[v]
+                    && river
+                        .polyline_crossing_details(&[positions[u], positions[v]])
+                        .len()
+                        == 1;
+                if same_bank_ok || bridge_ok {
+                    uf[ru] = rv;
+                    undirected_edges.push((u, v));
+                    adj[u].push(v);
+                    adj[v].push(u);
+                }
+            }
+        }
         for &(u, v, _) in &pairs {
             let ru = uf_find(&mut uf, u);
             let rv = uf_find(&mut uf, v);
@@ -1327,6 +2120,7 @@ impl RoadGraph {
         let can_add_chord_with_stubs = |u: usize,
                                         v: usize,
                                         pos: &[Vec2],
+                                        banks: &[RiverBank],
                                         edges: &[(usize, usize)],
                                         adj_list: &[Vec<usize>],
                                         stubs: &[PlannedStub],
@@ -1335,7 +2129,7 @@ impl RoadGraph {
                                         seg_clearance: f32,
                                         max_degree: usize|
          -> bool {
-            if u == v || adj_list[u].contains(&v) {
+            if u == v || adj_list[u].contains(&v) || banks[u] != banks[v] {
                 return false;
             }
             let stubs_u = stubs.iter().filter(|s| s.node == u).count();
@@ -1347,6 +2141,9 @@ impl RoadGraph {
             }
             let pa = pos[u];
             let pb = pos[v];
+            if river.segment_min_dist(pa, pb) < same_bank_road_clear {
+                return false;
+            }
             let dir_uv = (pb - pa).normalize_or_zero();
             let min_cos = min_angle_rad.cos();
 
@@ -1407,12 +2204,15 @@ impl RoadGraph {
 
         let find_clear_stub_dir = |u: usize,
                                    pos: &[Vec2],
+                                   banks: &[RiverBank],
                                    edges: &[(usize, usize)],
                                    adj_list: &[Vec<usize>],
                                    stubs: &[PlannedStub],
                                    min_angle_rad: f32,
                                    ray_clear: f32,
                                    stub_len: f32,
+                                   river_lookahead: f32,
+                                   river_margin: f32,
                                    rng_val: f32|
          -> Option<Vec2> {
             let pa = pos[u];
@@ -1420,6 +2220,10 @@ impl RoadGraph {
             let min_cos = min_angle_rad.cos();
             let centroid = pos.iter().copied().sum::<Vec2>() / pos.len().max(1) as f32;
             let outward = (pa - centroid).normalize_or_zero();
+            let away_from_river = match banks[u] {
+                RiverBank::Negative => -river.perp_dir,
+                RiverBank::Positive => river.perp_dir,
+            };
 
             let mut best: Option<(Vec2, f32)> = None;
             let steps = 48usize;
@@ -1456,9 +2260,14 @@ impl RoadGraph {
                     continue;
                 }
 
-                // Infinite-ray clearance guarantees the stub leads off the exterior perimeter.
+                // Infinite-ray clearance guarantees the stub leads off the exterior perimeter,
+                // while river lookahead guarantees the stub stays solidly on its own bank.
                 let ray_end = pa + dir * far;
                 let stub_end = pa + dir * stub_len;
+                let river_end = pa + dir * river_lookahead.max(stub_len + 24.0);
+                if river.segment_min_dist(pa, river_end) < river_margin {
+                    continue;
+                }
 
                 let mut clear = true;
                 for (w, &pw) in pos.iter().enumerate() {
@@ -1518,7 +2327,9 @@ impl RoadGraph {
 
                 // Score directions that balance intersection angles while pointing outward off-map.
                 let angular_balance = 1.0 - min_arm_dot;
-                let score = angular_balance * 2.0 + dir.dot(outward) * 0.85;
+                let score = angular_balance * 2.0
+                    + dir.dot(outward) * 0.85
+                    + dir.dot(away_from_river) * 0.45;
                 if best.is_none_or(|(_, bs)| score > bs) {
                     best = Some((dir, score));
                 }
@@ -1532,6 +2343,9 @@ impl RoadGraph {
             let j = rng.next_usize(i + 1);
             node_order.swap(i, j);
         }
+
+        let stub_river_margin = river.half_width + road_half_width + 20.0;
+        let relaxed_stub_margin = river.half_width + road_half_width + 10.0;
 
         // 2b. Eliminate internal degree-1 dead ends so every node has >= 2 internal roads.
         for &u in &node_order {
@@ -1555,6 +2369,7 @@ impl RoadGraph {
                         u,
                         v,
                         &positions,
+                        &node_bank,
                         &undirected_edges,
                         &adj,
                         &planned_stubs,
@@ -1586,12 +2401,15 @@ impl RoadGraph {
                     && find_clear_stub_dir(
                         u,
                         &positions,
+                        &node_bank,
                         &undirected_edges,
                         &adj,
                         &planned_stubs,
                         50.0f32.to_radians(),
                         36.0,
                         130.0,
+                        360.0,
+                        stub_river_margin,
                         0.0,
                     )
                     .is_none()
@@ -1624,6 +2442,7 @@ impl RoadGraph {
                         u,
                         v,
                         &positions,
+                        &node_bank,
                         &undirected_edges,
                         &adj,
                         &planned_stubs,
@@ -1650,9 +2469,15 @@ impl RoadGraph {
         let target_edges = ((n as f32 * 1.48).round() as usize + rng.next_usize(3)).min(n * 2);
         let mut weighted_pairs: Vec<(usize, usize, f32)> = pairs
             .iter()
-            .filter(|&&(u, v, dist)| dist <= 295.0 && !adj[u].contains(&v))
+            .filter(|&&(u, v, dist)| {
+                dist <= 295.0 && node_bank[u] == node_bank[v] && !adj[u].contains(&v)
+            })
             .map(|&(u, v, dist)| {
-                let deg_weight = if adj[u].len() == 2 && adj[v].len() == 2 {
+                let deg_weight = if adj[u].len() <= 1 && adj[v].len() <= 1 {
+                    0.42
+                } else if adj[u].len() <= 1 || adj[v].len() <= 1 {
+                    0.54
+                } else if adj[u].len() == 2 && adj[v].len() == 2 {
                     0.68
                 } else if adj[u].len() == 2 || adj[v].len() == 2 {
                     0.82
@@ -1672,6 +2497,7 @@ impl RoadGraph {
                 u,
                 v,
                 &positions,
+                &node_bank,
                 &undirected_edges,
                 &adj,
                 &planned_stubs,
@@ -1686,31 +2512,83 @@ impl RoadGraph {
             }
         }
 
-        // 2e. Resolve any remaining degree < 3 nodes with either an outward off-map stub
-        //     or an internal chord, and ensure a healthy spread of off-map expansion roads.
+        // 2e. Resolve any remaining degree < 3 or dead-end (< 2 internal edge) nodes cleanly.
         let total_deg = |u: usize, adj_list: &[Vec<usize>], stubs: &[PlannedStub]| -> usize {
             adj_list[u].len() + stubs.iter().filter(|s| s.node == u).count()
         };
 
         for &u in &node_order {
-            if total_deg(u, &adj, &planned_stubs) >= 3 {
+            if total_deg(u, &adj, &planned_stubs) >= 3 && adj[u].len() >= 2 {
                 continue;
             }
+
+            // Ensure node `u` has at least 2 internal edges before giving it an off-map stub.
+            if adj[u].len() < 2 {
+                let mut candidates: Vec<(usize, f32)> = (0..n)
+                    .filter(|&v| v != u && node_bank[v] == node_bank[u])
+                    .map(|v| (v, positions[u].distance(positions[v]) * rng.range_f32(0.92, 1.08)))
+                    .collect();
+                candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+                let mut added_internal = false;
+                for &(min_deg, nc, sc) in &[
+                    (46.0f32, 32.0f32, 26.0f32),
+                    (34.0f32, 26.0f32, 20.0f32),
+                    (24.0f32, 20.0f32, 16.0f32),
+                ] {
+                    for &(v, _) in &candidates {
+                        if can_add_chord_with_stubs(
+                            u,
+                            v,
+                            &positions,
+                            &node_bank,
+                            &undirected_edges,
+                            &adj,
+                            &planned_stubs,
+                            min_deg.to_radians(),
+                            nc,
+                            sc,
+                            4,
+                        ) {
+                            undirected_edges.push((u, v));
+                            adj[u].push(v);
+                            adj[v].push(u);
+                            added_internal = true;
+                            break;
+                        }
+                    }
+                    if added_internal {
+                        break;
+                    }
+                }
+            }
+
+            if total_deg(u, &adj, &planned_stubs) >= 3 && adj[u].len() >= 2 {
+                continue;
+            }
+
             // Prefer an off-map expansion stub on perimeter nodes (~55% chance if <= 6 stubs,
             // or whenever no clean internal chord exists).
             let stub_len = rng.range_f32(115.0, 155.0);
             let jitter = rng.next_f32() / 48.0;
-            let stub_dir = find_clear_stub_dir(
-                u,
-                &positions,
-                &undirected_edges,
-                &adj,
-                &planned_stubs,
-                48.0f32.to_radians(),
-                36.0,
-                stub_len,
-                jitter,
-            );
+            let stub_dir = if adj[u].len() >= 2 {
+                find_clear_stub_dir(
+                    u,
+                    &positions,
+                    &node_bank,
+                    &undirected_edges,
+                    &adj,
+                    &planned_stubs,
+                    48.0f32.to_radians(),
+                    36.0,
+                    stub_len,
+                    360.0,
+                    stub_river_margin,
+                    jitter,
+                )
+            } else {
+                None
+            };
 
             let mut resolved = false;
             if let Some(dir) = stub_dir {
@@ -1741,6 +2619,7 @@ impl RoadGraph {
                             u,
                             v,
                             &positions,
+                            &node_bank,
                             &undirected_edges,
                             &adj,
                             &planned_stubs,
@@ -1762,16 +2641,19 @@ impl RoadGraph {
                 }
             }
 
-            if !resolved {
+            if !resolved && adj[u].len() >= 2 {
                 if let Some(dir) = find_clear_stub_dir(
                     u,
                     &positions,
+                    &node_bank,
                     &undirected_edges,
                     &adj,
                     &planned_stubs,
                     38.0f32.to_radians(),
                     28.0,
                     stub_len,
+                    stub_len + 45.0,
+                    relaxed_stub_margin,
                     jitter,
                 ) {
                     planned_stubs.push(PlannedStub {
@@ -1789,6 +2671,7 @@ impl RoadGraph {
         let mut stub_candidates: Vec<(usize, Vec2)> = Vec::new();
         for &u in &node_order {
             if total_deg(u, &adj, &planned_stubs) >= 4
+                || adj[u].len() < 2
                 || planned_stubs.iter().any(|s| s.node == u)
             {
                 continue;
@@ -1796,12 +2679,15 @@ impl RoadGraph {
             if let Some(dir) = find_clear_stub_dir(
                 u,
                 &positions,
+                &node_bank,
                 &undirected_edges,
                 &adj,
                 &planned_stubs,
                 54.0f32.to_radians(),
                 38.0,
                 135.0,
+                360.0,
+                stub_river_margin,
                 rng.next_f32() / 48.0,
             ) {
                 stub_candidates.push((u, dir));
@@ -1827,19 +2713,22 @@ impl RoadGraph {
                 }
             }
             let (u, _) = stub_candidates.remove(best_idx);
-            if total_deg(u, &adj, &planned_stubs) >= 4 {
+            if total_deg(u, &adj, &planned_stubs) >= 4 || adj[u].len() < 2 {
                 continue;
             }
             let stub_len = rng.range_f32(115.0, 155.0);
             if let Some(dir) = find_clear_stub_dir(
                 u,
                 &positions,
+                &node_bank,
                 &undirected_edges,
                 &adj,
                 &planned_stubs,
                 52.0f32.to_radians(),
                 36.0,
                 stub_len,
+                360.0,
+                stub_river_margin,
                 rng.next_f32() / 48.0,
             ) {
                 planned_stubs.push(PlannedStub {
@@ -1850,7 +2739,7 @@ impl RoadGraph {
             }
         }
 
-        // 2g. Belt-and-suspenders pass: dissolve any stubborn node still below degree 3
+        // 2g. Belt-and-suspenders pass: resolve or dissolve any stubborn node still below degree 3
         //     (or below 2 internal roads) so every remaining intersection strictly has 3 or 4 roads.
         let mut safety_iters = 0usize;
         while safety_iters < 32 {
@@ -1860,10 +2749,221 @@ impl RoadGraph {
                 break;
             };
 
-            // First try freeing a degree-4 chord (x, y) if needed and connecting u -> x.
+            // Try adding a relaxed same-bank chord first.
+            let mut candidates: Vec<(usize, f32)> = (0..n)
+                .filter(|&v| v != u && node_bank[v] == node_bank[u])
+                .map(|v| (v, positions[u].distance(positions[v])))
+                .collect();
+            candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
             let mut fixed = false;
+            for &(v, _) in &candidates {
+                if adj[u].contains(&v) {
+                    continue;
+                }
+                let steal_idx = if total_deg(v, &adj, &planned_stubs) >= 4 {
+                    if planned_stubs.len() > 2 {
+                        match planned_stubs.iter().rposition(|s| s.node == v) {
+                            Some(idx) => Some(idx),
+                            None => continue,
+                        }
+                    } else {
+                        continue;
+                    }
+                } else {
+                    None
+                };
+                let pa = positions[u];
+                let pb = positions[v];
+                if river.segment_min_dist(pa, pb) < river.half_width + road_half_width + 4.0 {
+                    continue;
+                }
+                let dir_uv = (pb - pa).normalize_or_zero();
+                let min_cos = 22.0f32.to_radians().cos();
+                let mut ok = true;
+                for &nbr in &adj[u] {
+                    if (positions[nbr] - pa).normalize_or_zero().dot(dir_uv) > min_cos {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    for &nbr in &adj[v] {
+                        if (positions[nbr] - pb).normalize_or_zero().dot(-dir_uv) > min_cos {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for (si, s) in planned_stubs.iter().enumerate() {
+                        if Some(si) == steal_idx {
+                            continue;
+                        }
+                        if (s.node == u && s.dir.dot(dir_uv) > min_cos)
+                            || (s.node == v && s.dir.dot(-dir_uv) > min_cos)
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for (w, &pw) in positions.iter().enumerate() {
+                        if w != u && w != v && point_segment_dist_sq(pw, pa, pb) < 18.0 * 18.0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for &(ea, eb) in &undirected_edges {
+                        if ea == u || ea == v || eb == u || eb == v {
+                            continue;
+                        }
+                        if segments_intersect(pa, pb, positions[ea], positions[eb])
+                            || segment_segment_dist_sq(pa, pb, positions[ea], positions[eb])
+                                < 14.0 * 14.0
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for (si, s) in planned_stubs.iter().enumerate() {
+                        if Some(si) == steal_idx || s.node == u || s.node == v {
+                            continue;
+                        }
+                        let sa = positions[s.node];
+                        let sb = sa + s.dir * s.length;
+                        if segments_intersect(pa, pb, sa, sb)
+                            || segment_segment_dist_sq(pa, pb, sa, sb) < 14.0 * 14.0
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some(si) = steal_idx {
+                        planned_stubs.remove(si);
+                    }
+                    undirected_edges.push((u, v));
+                    adj[u].push(v);
+                    adj[v].push(u);
+                    fixed = true;
+                    break;
+                }
+            }
+            if fixed {
+                continue;
+            }
+
+            // If still below degree 3 (or < 2 internal edges) and we have fewer than 2 bridges, allow
+            // adding a clean second bridge across the river.
+            if (adj[u].len() < 2 || total_deg(u, &adj, &planned_stubs) < 3)
+                && bridge_crossings.len() < 2
+            {
+                let mut opp: Vec<(usize, f32)> = (0..n)
+                    .filter(|&v| v != u && node_bank[v] != node_bank[u])
+                    .map(|v| (v, positions[u].distance(positions[v])))
+                    .collect();
+                opp.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for &(v, _) in &opp {
+                    if adj[u].contains(&v) {
+                        continue;
+                    }
+                    let steal_idx = if total_deg(v, &adj, &planned_stubs) >= 4 {
+                        if planned_stubs.len() > 2 {
+                            match planned_stubs.iter().rposition(|s| s.node == v) {
+                                Some(idx) => Some(idx),
+                                None => continue,
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        None
+                    };
+                    let pa = positions[u];
+                    let pb = positions[v];
+                    let crossings = river.polyline_crossing_details(&[pa, pb]);
+                    if crossings.len() != 1 {
+                        continue;
+                    }
+                    let (cp, rtan, rdir) = crossings[0];
+                    if rdir.dot(rtan).abs() > 0.72
+                        || bridge_crossings.iter().any(|&prev| prev.distance(cp) < 105.0)
+                    {
+                        continue;
+                    }
+                    let dir_uv = (pb - pa).normalize_or_zero();
+                    let min_cos = 24.0f32.to_radians().cos();
+                    let mut angle_ok = adj[u]
+                        .iter()
+                        .all(|&nbr| (positions[nbr] - pa).normalize_or_zero().dot(dir_uv) <= min_cos)
+                        && adj[v].iter().all(|&nbr| {
+                            (positions[nbr] - pb).normalize_or_zero().dot(-dir_uv) <= min_cos
+                        });
+                    if angle_ok {
+                        for (si, s) in planned_stubs.iter().enumerate() {
+                            if Some(si) == steal_idx {
+                                continue;
+                            }
+                            if (s.node == u && s.dir.dot(dir_uv) > min_cos)
+                                || (s.node == v && s.dir.dot(-dir_uv) > min_cos)
+                            {
+                                angle_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !angle_ok {
+                        continue;
+                    }
+                    let node_blocked = positions.iter().enumerate().any(|(w, &pw)| {
+                        w != u && w != v && point_segment_dist_sq(pw, pa, pb) < 20.0 * 20.0
+                    });
+                    let blocked = node_blocked
+                        || undirected_edges.iter().any(|&(ea, eb)| {
+                            ea != u
+                                && eb != u
+                                && ea != v
+                                && eb != v
+                                && (segments_intersect(pa, pb, positions[ea], positions[eb])
+                                    || segment_segment_dist_sq(pa, pb, positions[ea], positions[eb])
+                                        < 18.0 * 18.0)
+                        })
+                        || planned_stubs.iter().enumerate().any(|(si, s)| {
+                            if Some(si) == steal_idx || s.node == u || s.node == v {
+                                return false;
+                            }
+                            let sa = positions[s.node];
+                            let sb = sa + s.dir * s.length;
+                            segments_intersect(pa, pb, sa, sb)
+                                || segment_segment_dist_sq(pa, pb, sa, sb) < 18.0 * 18.0
+                        });
+                    if !blocked {
+                        if let Some(si) = steal_idx {
+                            planned_stubs.remove(si);
+                        }
+                        undirected_edges.push((u, v));
+                        adj[u].push(v);
+                        adj[v].push(u);
+                        bridge_crossings.push(cp);
+                        bridge_endpoints.push((u, v));
+                        fixed = true;
+                        break;
+                    }
+                }
+                if fixed {
+                    continue;
+                }
+            }
+
+            // Try freeing a same-bank degree-4 chord (x, y) if needed and connecting u -> x on same bank.
             for &(x, y) in &undirected_edges {
-                if x == u || y == u {
+                if x == u || y == u || node_bank[x] != node_bank[y] || node_bank[u] != node_bank[x] {
                     continue;
                 }
                 if total_deg(x, &adj, &planned_stubs) == 4
@@ -1873,6 +2973,9 @@ impl RoadGraph {
                 {
                     let pa = positions[u];
                     let px = positions[x];
+                    if river.segment_min_dist(pa, px) < same_bank_road_clear {
+                        continue;
+                    }
                     let crosses = undirected_edges.iter().any(|&(ea, eb)| {
                         ea != u
                             && eb != u
@@ -1928,28 +3031,69 @@ impl RoadGraph {
                 continue;
             }
 
-            // Otherwise dissolve degree-2 node `u` (if it has 2 internal neighbors) by bridging (a, b)
-            // or removing `u` if (a, b) already exists and both stay >= 3.
-            let can_dissolve = adj[u].len() == 2 && planned_stubs.iter().all(|s| s.node != u);
-            if can_dissolve {
+            // If node has >= 2 internal edges and needs a stub, try a relaxed outward stub before dissolving.
+            if adj[u].len() >= 2 && total_deg(u, &adj, &planned_stubs) < 3 {
+                let stub_len = rng.range_f32(105.0, 130.0);
+                if let Some(dir) = find_clear_stub_dir(
+                    u,
+                    &positions,
+                    &node_bank,
+                    &undirected_edges,
+                    &adj,
+                    &planned_stubs,
+                    30.0f32.to_radians(),
+                    20.0,
+                    stub_len,
+                    stub_len + 28.0,
+                    river.half_width + road_half_width + 5.0,
+                    rng.next_f32() / 48.0,
+                ) {
+                    planned_stubs.push(PlannedStub {
+                        node: u,
+                        dir,
+                        length: stub_len,
+                    });
+                    continue;
+                }
+            }
+
+            // Otherwise dissolve stubborn degree-2 node `u` (keeping at least 3 nodes on its bank).
+            let same_bank_count = node_bank.iter().filter(|&&b| b == node_bank[u]).count();
+            let can_dissolve_deg2 =
+                adj[u].len() == 2 && same_bank_count > 3 && planned_stubs.iter().all(|s| s.node != u);
+            if can_dissolve_deg2 {
                 let a = adj[u][0];
                 let b = adj[u][1];
                 let already_linked = adj[a].contains(&b);
+                let bridge_clear = already_linked
+                    || if node_bank[a] == node_bank[b] && node_bank[a] == node_bank[u] {
+                        river.clears_segment(
+                            positions[a],
+                            positions[b],
+                            river.half_width + road_half_width + 4.0,
+                        )
+                    } else if node_bank[a] != node_bank[b] {
+                        let c = river.polyline_crossing_details(&[positions[a], positions[b]]);
+                        c.len() == 1 && c[0].2.dot(c[0].1).abs() <= 0.78
+                    } else {
+                        false
+                    };
                 let bridge_ok = already_linked
-                    || !undirected_edges.iter().any(|&(ea, eb)| {
-                        ea != u
-                            && eb != u
-                            && ea != a
-                            && eb != a
-                            && ea != b
-                            && eb != b
-                            && segments_intersect(
-                                positions[a],
-                                positions[b],
-                                positions[ea],
-                                positions[eb],
-                            )
-                    });
+                    || (bridge_clear
+                        && !undirected_edges.iter().any(|&(ea, eb)| {
+                            ea != u
+                                && eb != u
+                                && ea != a
+                                && eb != a
+                                && ea != b
+                                && eb != b
+                                && segments_intersect(
+                                    positions[a],
+                                    positions[b],
+                                    positions[ea],
+                                    positions[eb],
+                                )
+                        }));
                 if bridge_ok
                     && (!already_linked
                         || (total_deg(a, &adj, &planned_stubs) >= 4
@@ -1957,10 +3101,39 @@ impl RoadGraph {
                 {
                     let map_idx = |idx: usize| -> usize { if idx > u { idx - 1 } else { idx } };
                     positions.remove(u);
+                    node_bank.remove(u);
                     undirected_edges.retain(|&(ea, eb)| ea != u && eb != u);
                     if !already_linked {
                         undirected_edges.push((a, b));
                     }
+                    for e in &mut undirected_edges {
+                        e.0 = map_idx(e.0);
+                        e.1 = map_idx(e.1);
+                    }
+                    for s in &mut planned_stubs {
+                        s.node = map_idx(s.node);
+                    }
+                    n = positions.len();
+                    adj = vec![Vec::new(); n];
+                    for &(ea, eb) in &undirected_edges {
+                        adj[ea].push(eb);
+                        adj[eb].push(ea);
+                    }
+                    continue;
+                }
+            }
+
+            // Final leaf-removal fallback if a dead-end leaf node still couldn't link cleanly.
+            if adj[u].len() == 1 && same_bank_count > 3 {
+                let nbr = adj[u][0];
+                if adj[nbr].len() >= 2
+                    && (node_bank[nbr] == node_bank[u] || bridge_crossings.len() > 1)
+                {
+                    let map_idx = |idx: usize| -> usize { if idx > u { idx - 1 } else { idx } };
+                    positions.remove(u);
+                    node_bank.remove(u);
+                    undirected_edges.retain(|&(ea, eb)| ea != u && eb != u);
+                    planned_stubs.retain(|s| s.node != u);
                     for e in &mut undirected_edges {
                         e.0 = map_idx(e.0);
                         e.1 = map_idx(e.1);
@@ -2181,9 +3354,11 @@ impl RoadGraph {
             let j = rng.next_usize(i + 1);
             edge_order.swap(i, j);
         }
+        let mut placed_bridge_crossings: Vec<Vec2> = Vec::new();
 
         for &e_idx in &edge_order {
             let (u, v) = undirected_edges[e_idx];
+            let is_bridge_edge = node_bank[u] != node_bank[v];
             let pa = positions[u];
             let pb = positions[v];
             let chord = pb - pa;
@@ -2392,6 +3567,25 @@ impl RoadGraph {
                     }
                 }
 
+                // River clearance (for same-bank roads) or clean single bridge crossing.
+                if clear_ok {
+                    if is_bridge_edge {
+                        let crossings = river.polyline_crossing_details(&pts);
+                        if crossings.len() != 1
+                            || crossings[0].2.dot(crossings[0].1).abs() > 0.74
+                            || placed_bridge_crossings
+                                .iter()
+                                .any(|&cp| cp.distance(crossings[0].0) < 105.0)
+                        {
+                            clear_ok = false;
+                        }
+                    } else if river.polyline_min_dist(&pts)
+                        < river.half_width + road_half_width + 6.0
+                    {
+                        clear_ok = false;
+                    }
+                }
+
                 if clear_ok {
                     chosen = Some((p1, p2, pts));
                     break;
@@ -2406,6 +3600,11 @@ impl RoadGraph {
                     .collect();
                 (p1, p2, pts)
             });
+            if is_bridge_edge {
+                if let Some((cp, _)) = river.polyline_crossings(&pts).into_iter().next() {
+                    placed_bridge_crossings.push(cp);
+                }
+            }
             curve_controls[e_idx] = Some((p1, p2));
             edge_samples[e_idx] = pts;
         }
@@ -2490,6 +3689,10 @@ impl RoadGraph {
                         if !ok {
                             break;
                         }
+                    }
+                    if ok && river.polyline_min_dist(&pts) < river.half_width + road_half_width + 10.0
+                    {
+                        ok = false;
                     }
                 }
                 if ok {
@@ -2593,6 +3796,8 @@ impl RoadGraph {
             nodes: Vec::with_capacity(n),
             edges: Vec::with_capacity(edge_count * 2),
             expansion_stubs: built_stubs,
+            river: Some(river),
+            bridges: Vec::new(),
             grid_cols: 0,
             grid_rows: 0,
             block_spacing: 95.0,
@@ -2684,6 +3889,23 @@ impl RoadGraph {
             }
         }
 
+        let lanes_per_dir = self.edges.first().map_or(1, |e| e.lanes.len());
+        let base_radius = self.lane_width * lanes_per_dir as f32 + 2.4;
+        let half_corridor_width = self.lane_width * lanes_per_dir as f32;
+        let road_half_width = half_corridor_width + 1.1;
+        let node_river_clear = self.river.as_ref().map_or(0.0, |r| {
+            r.half_width + roundabout_outer_radius(base_radius) + 18.0
+        });
+        let road_river_clear = self
+            .river
+            .as_ref()
+            .map_or(0.0, |r| r.half_width + road_half_width + 8.0);
+        let stub_river_clear = self
+            .river
+            .as_ref()
+            .map_or(0.0, |r| r.half_width + road_half_width + 12.0);
+        let stub_bank = self.river.as_ref().map(|r| r.side_of(n0_pos));
+
         let map_centroid = if self.nodes.is_empty() {
             Vec2::ZERO
         } else {
@@ -2739,6 +3961,23 @@ impl RoadGraph {
         // `node.radius` so expansion topology remains 100% invariant across roundabout toggles & saves.
         let is_point_clear_core = |pt: Vec2, is_n0: bool| -> Option<f32> {
             let mut min_clear = f32::INFINITY;
+            if let Some(ref river) = self.river {
+                if let Some(expected_bank) = stub_bank {
+                    if river.side_of(pt) != expected_bank {
+                        return None;
+                    }
+                }
+                if !river.clears_point(pt, node_river_clear) {
+                    return None;
+                }
+                let approx_river_clear = river.signed_lateral(pt).abs() - river.half_width;
+                let d_river = if approx_river_clear < 120.0 {
+                    river.dist_to_centerline(pt) - river.half_width
+                } else {
+                    approx_river_clear
+                };
+                min_clear = min_clear.min(d_river);
+            }
             for node in &self.nodes {
                 if is_n0 && node.id == anchor_node {
                     continue;
@@ -2802,9 +4041,6 @@ impl RoadGraph {
             }
         }
 
-        let lanes_per_dir = self.edges.first().map_or(1, |e| e.lanes.len());
-        let base_radius = self.lane_width * lanes_per_dir as f32 + 2.4;
-        let half_corridor_width = self.lane_width * lanes_per_dir as f32;
         let bridge_in_dir = (stub.spline.p2 - n0_pos).normalize_or_zero();
 
         let rotate_vec = |v: Vec2, angle: f32| -> Vec2 {
@@ -3045,6 +4281,12 @@ impl RoadGraph {
                             {
                                 segs_ok = false;
                                 break;
+                            }
+                            if let Some(ref river) = self.river {
+                                if !river.clears_segment(pa, pb, road_river_clear) {
+                                    segs_ok = false;
+                                    break;
+                                }
                             }
                         }
                         if !segs_ok {
@@ -3319,6 +4561,13 @@ impl RoadGraph {
                                     }
                                 }
                                 if c_ok {
+                                    if let Some(ref river) = self.river {
+                                        if !river.clears_polyline(&pts, road_river_clear) {
+                                            c_ok = false;
+                                        }
+                                    }
+                                }
+                                if c_ok {
                                     picked = Some((p1, p2, cmin, cmax, pts));
                                     break;
                                 }
@@ -3486,6 +4735,7 @@ impl RoadGraph {
                         let mut used_existing_ties: Vec<NodeId> = Vec::new();
                         let mut consumed_stubs: Vec<usize> = vec![stub_idx];
                         let mut tie_bonus_score = 0.0f32;
+                        let mut tie_bridge_crossings: Vec<Vec2> = Vec::new();
 
                         for tc in tie_cands {
                             if tie_edges.len() >= max_ties {
@@ -3503,12 +4753,46 @@ impl RoadGraph {
                             }
                             let pa = new_positions[tc.lu];
                             let pb = self.nodes[tc.existing_v].position;
-                            let pts: Vec<Vec2> = (0..=6)
+                            let pts: Vec<Vec2> = (0..=10)
                                 .map(|k| {
-                                    eval_cubic_position(pa, tc.p1, tc.p2, pb, k as f32 / 6.0)
+                                    eval_cubic_position(pa, tc.p1, tc.p2, pb, k as f32 / 10.0)
                                 })
                                 .collect();
                             let (tmin, tmax) = pts_aabb(&pts);
+
+                            let mut tc_bridge_crossing: Option<Vec2> = None;
+                            if let Some(ref river) = self.river {
+                                let bank_a = river.side_of(pa);
+                                let bank_b = river.side_of(pb);
+                                if bank_a == bank_b {
+                                    if !river.clears_polyline(&pts, road_river_clear) {
+                                        continue;
+                                    }
+                                } else {
+                                    let crossings = river.polyline_crossing_details(&pts);
+                                    if !tie_bridge_crossings.is_empty()
+                                        || self.bridges.len() + tie_bridge_crossings.len() >= 3
+                                        || crossings.len() != 1
+                                    {
+                                        continue;
+                                    }
+                                    let (cp, rtan, rdir) = crossings[0];
+                                    if rdir.dot(rtan).abs() > 0.68 {
+                                        continue;
+                                    }
+                                    if self
+                                        .bridges
+                                        .iter()
+                                        .any(|b| b.crossing_point.distance(cp) < 135.0)
+                                        || tie_bridge_crossings
+                                            .iter()
+                                            .any(|&prev| prev.distance(cp) < 135.0)
+                                    {
+                                        continue;
+                                    }
+                                    tc_bridge_crossing = Some(cp);
+                                }
+                            }
 
                             let mut clear = true;
                             for node in &self.nodes {
@@ -3705,6 +4989,10 @@ impl RoadGraph {
                             } else {
                                 42.0 + tc.score * 0.5
                             };
+                            if let Some(cp) = tc_bridge_crossing {
+                                tie_bridge_crossings.push(cp);
+                                tie_bonus_score += 28.0;
+                            }
                             tie_edges.push((
                                 tc.lu,
                                 tc.existing_v,
@@ -3824,162 +5112,188 @@ impl RoadGraph {
                                 fwd
                             };
 
-                            for &deg in &[
-                                0.0f32, 20.0, -20.0, 42.0, -42.0, 65.0, -65.0, 90.0, -90.0, 120.0,
-                                -120.0,
-                            ] {
-                                let dir = rotate_vec(base_dir, deg.to_radians());
-                                if arm_dirs
-                                    .iter()
-                                    .any(|a| a.dot(dir) > 44.0f32.to_radians().cos())
-                                {
-                                    continue;
-                                }
-                                let pb = pa + dir * stub_len;
-                                let rmin = pa.min(pb);
-                                let rmax = pa.max(pb);
-                                let mut clear_ok = true;
-                                for (li, &lp) in new_positions.iter().enumerate() {
-                                    if li != local_n
-                                        && point_segment_dist_sq(lp, pa, pb) < 42.0 * 42.0
-                                    {
-                                        clear_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for node in &self.nodes {
-                                    let pot_r = roundabout_outer_radius(node.base_radius);
-                                    if point_segment_dist_sq(node.position, pa, pb)
-                                        < (pot_r + 34.0).powi(2)
-                                    {
-                                        clear_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for z in blocked_zones {
-                                    if point_segment_dist_sq(z.center, pa, pb)
-                                        < (z.half_size * 1.42 + 18.0).powi(2)
-                                        || segment_segment_dist_sq(
-                                            pa, pb, z.host_pos, z.gate_pos,
-                                        ) < 26.0 * 26.0
-                                    {
-                                        clear_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for (_, _, emin, emax, pts) in &existing_edge_polylines {
-                                    if aabb_disjoint(rmin, rmax, *emin, *emax, 28.0) {
-                                        continue;
-                                    }
-                                    if pts.windows(2).any(|s| {
-                                        segments_intersect(pa, pb, s[0], s[1])
-                                            || segment_segment_dist_sq(pa, pb, s[0], s[1])
-                                                < 28.0 * 28.0
-                                    }) {
-                                        clear_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for (sid, _, sbmin, sbmax, spts) in &other_stub_polylines {
-                                    if consumed_stubs.contains(sid)
-                                        || aabb_disjoint(rmin, rmax, *sbmin, *sbmax, 30.0)
+                            for &lookahead in &[stub_len + 95.0, stub_len + 22.0] {
+                                let req_margin = if lookahead > stub_len + 40.0 {
+                                    stub_river_clear
+                                } else {
+                                    road_river_clear
+                                };
+                                for &deg in &[
+                                    0.0f32, 20.0, -20.0, 42.0, -42.0, 65.0, -65.0, 90.0, -90.0,
+                                    120.0, -120.0,
+                                ] {
+                                    let dir = rotate_vec(base_dir, deg.to_radians());
+                                    if arm_dirs
+                                        .iter()
+                                        .any(|a| a.dot(dir) > 44.0f32.to_radians().cos())
                                     {
                                         continue;
                                     }
-                                    if spts.windows(2).any(|s| {
-                                        segments_intersect(pa, pb, s[0], s[1])
-                                            || segment_segment_dist_sq(pa, pb, s[0], s[1])
-                                                < 30.0 * 30.0
-                                    }) {
-                                        clear_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for &(ou, ov, nmin, nmax, ref npts) in &new_edge_samples {
-                                    if aabb_disjoint(rmin, rmax, nmin, nmax, 26.0) {
-                                        continue;
-                                    }
-                                    let incident = ou == local_n || ov == local_n;
-                                    for s in npts.windows(2) {
-                                        let m = (s[0] + s[1]) * 0.5;
-                                        if incident && m.distance(pa) < 28.0 {
+                                    let pb = pa + dir * stub_len;
+                                    if let Some(ref river) = self.river {
+                                        let look_end = pa + dir * lookahead;
+                                        if !river.clears_segment(pa, look_end, req_margin) {
                                             continue;
                                         }
-                                        if segments_intersect(pa, pb, s[0], s[1])
-                                            || segment_segment_dist_sq(pa, pb, s[0], s[1])
-                                                < 26.0 * 26.0
+                                    }
+                                    let rmin = pa.min(pb);
+                                    let rmax = pa.max(pb);
+                                    let mut clear_ok = true;
+                                    for (li, &lp) in new_positions.iter().enumerate() {
+                                        if li != local_n
+                                            && point_segment_dist_sq(lp, pa, pb) < 42.0 * 42.0
                                         {
                                             clear_ok = false;
                                             break;
                                         }
                                     }
                                     if !clear_ok {
-                                        break;
-                                    }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for &(tu, _, ref tpts, tpmin, tpmax) in &tie_polylines {
-                                    if aabb_disjoint(rmin, rmax, tpmin, tpmax, 26.0) {
                                         continue;
                                     }
-                                    let incident = tu == local_n;
-                                    for s in tpts.windows(2) {
-                                        let m = (s[0] + s[1]) * 0.5;
-                                        if incident && m.distance(pa) < 28.0 {
-                                            continue;
-                                        }
-                                        if segments_intersect(pa, pb, s[0], s[1])
-                                            || segment_segment_dist_sq(pa, pb, s[0], s[1])
-                                                < 26.0 * 26.0
+                                    for node in &self.nodes {
+                                        let pot_r = roundabout_outer_radius(node.base_radius);
+                                        if point_segment_dist_sq(node.position, pa, pb)
+                                            < (pot_r + 34.0).powi(2)
                                         {
                                             clear_ok = false;
                                             break;
                                         }
                                     }
                                     if !clear_ok {
-                                        break;
+                                        continue;
                                     }
-                                }
-                                if !clear_ok {
-                                    continue;
-                                }
-                                for (other_ln, _, other_sp) in existing_stubs {
-                                    let oa = new_positions[*other_ln];
-                                    let ob = other_sp.p3;
-                                    if segments_intersect(pa, pb, oa, ob)
-                                        || segment_segment_dist_sq(pa, pb, oa, ob) < 40.0 * 40.0
-                                    {
-                                        clear_ok = false;
-                                        break;
+                                    for z in blocked_zones {
+                                        if point_segment_dist_sq(z.center, pa, pb)
+                                            < (z.half_size * 1.42 + 18.0).powi(2)
+                                            || segment_segment_dist_sq(
+                                                pa, pb, z.host_pos, z.gate_pos,
+                                            ) < 26.0 * 26.0
+                                        {
+                                            clear_ok = false;
+                                            break;
+                                        }
                                     }
-                                }
-                                if clear_ok {
-                                    let s_perp = Vec2::new(-dir.y, dir.x);
-                                    let bend = s_perp * (side * 0.09 * stub_len);
-                                    let spline = Spline1D::cubic(
-                                        pa,
-                                        pa + dir * (0.34 * stub_len) + bend * 0.4,
-                                        pb - dir * (0.34 * stub_len) + bend,
-                                        pb,
-                                    );
-                                    return Some((dir, spline));
+                                    if !clear_ok {
+                                        continue;
+                                    }
+                                    for (_, _, emin, emax, pts) in &existing_edge_polylines {
+                                        if aabb_disjoint(rmin, rmax, *emin, *emax, 28.0) {
+                                            continue;
+                                        }
+                                        if pts.windows(2).any(|s| {
+                                            segments_intersect(pa, pb, s[0], s[1])
+                                                || segment_segment_dist_sq(pa, pb, s[0], s[1])
+                                                    < 28.0 * 28.0
+                                        }) {
+                                            clear_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !clear_ok {
+                                        continue;
+                                    }
+                                    for (sid, _, sbmin, sbmax, spts) in &other_stub_polylines {
+                                        if consumed_stubs.contains(sid)
+                                            || aabb_disjoint(rmin, rmax, *sbmin, *sbmax, 30.0)
+                                        {
+                                            continue;
+                                        }
+                                        if spts.windows(2).any(|s| {
+                                            segments_intersect(pa, pb, s[0], s[1])
+                                                || segment_segment_dist_sq(pa, pb, s[0], s[1])
+                                                    < 30.0 * 30.0
+                                        }) {
+                                            clear_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !clear_ok {
+                                        continue;
+                                    }
+                                    for &(ou, ov, nmin, nmax, ref npts) in &new_edge_samples {
+                                        if aabb_disjoint(rmin, rmax, nmin, nmax, 26.0) {
+                                            continue;
+                                        }
+                                        let incident = ou == local_n || ov == local_n;
+                                        for s in npts.windows(2) {
+                                            let m = (s[0] + s[1]) * 0.5;
+                                            if incident && m.distance(pa) < 28.0 {
+                                                continue;
+                                            }
+                                            if segments_intersect(pa, pb, s[0], s[1])
+                                                || segment_segment_dist_sq(pa, pb, s[0], s[1])
+                                                    < 26.0 * 26.0
+                                            {
+                                                clear_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if !clear_ok {
+                                            break;
+                                        }
+                                    }
+                                    if !clear_ok {
+                                        continue;
+                                    }
+                                    for &(tu, _, ref tpts, tpmin, tpmax) in &tie_polylines {
+                                        if aabb_disjoint(rmin, rmax, tpmin, tpmax, 26.0) {
+                                            continue;
+                                        }
+                                        let incident = tu == local_n;
+                                        for s in tpts.windows(2) {
+                                            let m = (s[0] + s[1]) * 0.5;
+                                            if incident && m.distance(pa) < 28.0 {
+                                                continue;
+                                            }
+                                            if segments_intersect(pa, pb, s[0], s[1])
+                                                || segment_segment_dist_sq(pa, pb, s[0], s[1])
+                                                    < 26.0 * 26.0
+                                            {
+                                                clear_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if !clear_ok {
+                                            break;
+                                        }
+                                    }
+                                    if !clear_ok {
+                                        continue;
+                                    }
+                                    for (other_ln, _, other_sp) in existing_stubs {
+                                        let oa = new_positions[*other_ln];
+                                        let ob = other_sp.p3;
+                                        if segments_intersect(pa, pb, oa, ob)
+                                            || segment_segment_dist_sq(pa, pb, oa, ob) < 40.0 * 40.0
+                                        {
+                                            clear_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if clear_ok {
+                                        let s_perp = Vec2::new(-dir.y, dir.x);
+                                        let bend = s_perp * (side * 0.09 * stub_len);
+                                        let p1 = pa + dir * (0.34 * stub_len) + bend * 0.4;
+                                        let p2 = pb - dir * (0.34 * stub_len) + bend;
+                                        if let Some(ref river) = self.river {
+                                            let cpts: Vec<Vec2> = (0..=8)
+                                                .map(|k| {
+                                                    eval_cubic_position(
+                                                        pa,
+                                                        p1,
+                                                        p2,
+                                                        pb,
+                                                        k as f32 / 8.0,
+                                                    )
+                                                })
+                                                .collect();
+                                            if !river.clears_polyline(&cpts, road_river_clear) {
+                                                continue;
+                                            }
+                                        }
+                                        let spline = Spline1D::cubic(pa, p1, p2, pb);
+                                        return Some((dir, spline));
+                                    }
                                 }
                             }
                             None
@@ -4393,20 +5707,56 @@ impl RoadGraph {
     ) {
         let pos_a = self.nodes[node_a].position;
         let pos_b = self.nodes[node_b].position;
-        self.add_directed_road_with_spline(
+        let spline_ab = Spline1D::cubic(pos_a, p1, p2, pos_b);
+        let spline_ba = Spline1D::cubic(pos_b, p2, p1, pos_a);
+        let road_half_width = lanes_per_direction as f32 * lane_width + 1.1;
+        let detected_bridge = self
+            .river
+            .as_ref()
+            .and_then(|river| river.compute_spline_bridge_span(&spline_ab, road_half_width));
+
+        let edge_ab = self.add_directed_road_with_spline(
             node_a,
             node_b,
             lanes_per_direction,
             lane_width,
-            Spline1D::cubic(pos_a, p1, p2, pos_b),
+            spline_ab.clone(),
         );
-        self.add_directed_road_with_spline(
+        let edge_ba = self.add_directed_road_with_spline(
             node_b,
             node_a,
             lanes_per_direction,
             lane_width,
-            Spline1D::cubic(pos_b, p2, p1, pos_a),
+            spline_ba,
         );
+
+        if let Some((start_dist, end_dist, crossing_point, crossing_dir)) = detected_bridge {
+            let len_ab = self.edges[edge_ab].length();
+            let len_ba = self.edges[edge_ba].length();
+            let start_ab = start_dist.clamp(0.0, len_ab);
+            let end_ab = end_dist.clamp(start_ab, len_ab);
+            let start_ba = (len_ba - end_ab).clamp(0.0, len_ba);
+            let end_ba = (len_ba - start_ab).clamp(start_ba, len_ba);
+
+            self.edges[edge_ab].bridge = Some(BridgeSpan {
+                start_dist: start_ab,
+                end_dist: end_ab,
+            });
+            self.edges[edge_ba].bridge = Some(BridgeSpan {
+                start_dist: start_ba,
+                end_dist: end_ba,
+            });
+            self.bridges.push(Bridge {
+                edge_ab,
+                edge_ba,
+                spline: spline_ab,
+                start_dist: start_ab,
+                end_dist: end_ab,
+                half_width: road_half_width,
+                crossing_point,
+                crossing_dir,
+            });
+        }
     }
 
     /// Adds a single straight directed [`RoadEdge`] from `start_node` to `end_node`.
@@ -4466,6 +5816,7 @@ impl RoadGraph {
             end_node,
             lanes,
             spline,
+            bridge: None,
         };
 
         self.edges.push(edge);
@@ -5107,6 +6458,24 @@ fn on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
         && p.x <= a.x.max(b.x) + 1e-4
         && p.y >= a.y.min(b.y) - 1e-4
         && p.y <= a.y.max(b.y) + 1e-4
+}
+
+/// Returns the intersection point of closed 2D segments `ab` and `cd`, if any.
+fn segment_intersection_point(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
+    let ab = b - a;
+    let cd = d - c;
+    let denom = cross2d(ab, cd);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let ac = c - a;
+    let t = cross2d(ac, cd) / denom;
+    let u = cross2d(ac, ab) / denom;
+    if (-1e-4..=1.0 + 1e-4).contains(&t) && (-1e-4..=1.0 + 1e-4).contains(&u) {
+        Some(a + ab * t.clamp(0.0, 1.0))
+    } else {
+        None
+    }
 }
 
 /// Squared minimum distance between closed segments `ab` and `cd`.
@@ -5768,6 +7137,8 @@ mod tests {
             nodes: Vec::new(),
             edges: Vec::new(),
             expansion_stubs: Vec::new(),
+            river: None,
+            bridges: Vec::new(),
             grid_cols: 0,
             grid_rows: 0,
             block_spacing: 95.0,
@@ -5883,6 +7254,148 @@ mod tests {
                 g.pick_three_way_yield_approach(sample_pos),
                 Some((three_way.id, arm))
             );
+        }
+    }
+
+    #[test]
+    fn procedural_river_splits_nodes_and_maintains_bridges_and_dry_clearance() {
+        let sample_spline = |spline: &Spline1D, steps: usize| -> Vec<Vec2> {
+            let len = spline.length();
+            (0..=steps)
+                .map(|i| spline.sample_at_distance(len * (i as f32 / steps as f32)).position)
+                .collect()
+        };
+
+        for seed in 0..60u64 {
+            let lanes = if seed % 2 == 0 { 1 } else { 2 };
+            let g = RoadGraph::new_organic(seed, lanes);
+            let g2 = RoadGraph::new_organic(seed, lanes);
+
+            let river = g.river.as_ref().expect("organic graph must have a river");
+            let river2 = g2.river.as_ref().expect("organic graph must have a river");
+            assert_eq!(river.points, river2.points, "river must be deterministic (seed {seed})");
+            assert_eq!(g.bridges.len(), g2.bridges.len(), "bridge count must be deterministic (seed {seed})");
+            assert!(
+                (1..=2).contains(&g.bridges.len()),
+                "Level 1 must start with 1..=2 bridges, got {} (seed {seed})",
+                g.bridges.len()
+            );
+
+            let neg_nodes = g.nodes.iter().filter(|n| river.side_of(n.position) == RiverBank::Negative).count();
+            let pos_nodes = g.nodes.iter().filter(|n| river.side_of(n.position) == RiverBank::Positive).count();
+            assert!(neg_nodes >= 3, "negative bank needs >= 3 nodes (seed {seed}, got {neg_nodes})");
+            assert!(pos_nodes >= 3, "positive bank needs >= 3 nodes (seed {seed}, got {pos_nodes})");
+
+            for node in &g.nodes {
+                let min_node_clear = river.half_width + roundabout_outer_radius(node.base_radius) + 12.0;
+                assert!(
+                    river.clears_point(node.position, min_node_clear),
+                    "node {} too close to river on seed {seed}",
+                    node.id
+                );
+            }
+
+            for bridge in &g.bridges {
+                let span_ab = g.edges[bridge.edge_ab].bridge.as_ref().expect("bridge edge_ab must have BridgeSpan");
+                let span_ba = g.edges[bridge.edge_ba].bridge.as_ref().expect("bridge edge_ba must have BridgeSpan");
+                assert!(span_ab.start_dist < span_ab.end_dist, "invalid span_ab on seed {seed}");
+                assert!(span_ba.start_dist < span_ba.end_dist, "invalid span_ba on seed {seed}");
+                assert_ne!(
+                    river.side_of(g.nodes[g.edges[bridge.edge_ab].start_node].position),
+                    river.side_of(g.nodes[g.edges[bridge.edge_ab].end_node].position),
+                    "bridge edges must connect opposite banks (seed {seed})"
+                );
+            }
+
+            for edge in &g.edges {
+                if edge.bridge.is_none() {
+                    let from_bank = river.side_of(g.nodes[edge.start_node].position);
+                    let to_bank = river.side_of(g.nodes[edge.end_node].position);
+                    assert_eq!(from_bank, to_bank, "non-bridge edge crosses banks on seed {seed}");
+                    let pts = sample_spline(&edge.spline, 16);
+                    assert!(
+                        river.clears_polyline(&pts, river.half_width + 2.0),
+                        "non-bridge edge enters river on seed {seed}"
+                    );
+                }
+            }
+
+            for stub in &g.expansion_stubs {
+                let stub_pts = sample_spline(&stub.spline, 8);
+                assert!(
+                    river.clears_polyline(&stub_pts, river.half_width + 2.0),
+                    "expansion stub enters river on seed {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expansions_preserve_river_clearance_and_limit_total_bridges() {
+        let sample_spline = |spline: &Spline1D, steps: usize| -> Vec<Vec2> {
+            let len = spline.length();
+            (0..=steps)
+                .map(|i| spline.sample_at_distance(len * (i as f32 / steps as f32)).position)
+                .collect()
+        };
+
+        for seed in 0..25u64 {
+            let mut g = RoadGraph::new_organic(seed, 1);
+            for step in 0..3u64 {
+                let mut applied = false;
+                for stub_idx in 0..g.expansion_stubs.len() {
+                    if let Some(plan) = g.try_plan_expansion_from_stub(stub_idx, &[], step * 997 + seed) {
+                        g.apply_expansion(plan);
+                        applied = true;
+                        break;
+                    }
+                }
+                if !applied {
+                    break;
+                }
+            }
+
+            let river = g.river.as_ref().expect("expanded organic graph must keep river");
+            assert!(
+                (1..=3).contains(&g.bridges.len()),
+                "total bridges after expansions must be in 1..=3, got {} (seed {seed})",
+                g.bridges.len()
+            );
+
+            for node in &g.nodes {
+                let min_node_clear = river.half_width + roundabout_outer_radius(node.base_radius) + 10.0;
+                assert!(
+                    river.clears_point(node.position, min_node_clear),
+                    "expanded node {} too close to river on seed {seed}",
+                    node.id
+                );
+            }
+
+            for edge in &g.edges {
+                if edge.bridge.is_none() {
+                    assert_eq!(
+                        river.side_of(g.nodes[edge.start_node].position),
+                        river.side_of(g.nodes[edge.end_node].position),
+                        "expanded non-bridge edge crosses banks on seed {seed}"
+                    );
+                    let pts = sample_spline(&edge.spline, 16);
+                    assert!(
+                        river.clears_polyline(&pts, river.half_width + 1.0),
+                        "expanded non-bridge edge enters river on seed {seed}"
+                    );
+                }
+            }
+
+            for stub in &g.expansion_stubs {
+                let stub_pts = sample_spline(&stub.spline, 8);
+                assert!(
+                    river.clears_polyline(&stub_pts, river.half_width + 1.0),
+                    "expanded stub enters river on seed {seed}"
+                );
+            }
+
+            let dists = g.distances_to(0);
+            assert!(dists.iter().all(|&d| d != u32::MAX), "expanded graph disconnected across river (seed {seed})");
         }
     }
 }

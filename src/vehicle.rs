@@ -7204,4 +7204,74 @@ mod tests {
         assert_eq!(sim.trucks_on_route(er_src, er_dst), 1);
         assert!(sim.route_trucks_uniform_of_type(er_src, er_dst, TruckType::Medium));
     }
+
+    #[test]
+    fn trucks_traverse_river_bridges_to_deliver_between_opposite_banks() {
+        use crate::road_graph::hash_seed;
+
+        let mut graph = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
+        let mut logistics = LogisticsWorld::new_city(&graph);
+        let river = graph.river.as_ref().expect("organic map must have a river").clone();
+
+        assert_ne!(
+            river.side_of(logistics.facilities[logistics.source_id].block_center),
+            river.side_of(logistics.facilities[logistics.dest_id].block_center),
+            "harbor-7 primary facilities must span opposite riverbanks"
+        );
+
+        let mut sim = TrafficSimulation::new(hash_seed("harbor-7"));
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
+        assert_eq!(sim.vehicles.len(), 2);
+
+        let mut saw_bridge_edge = false;
+        let mut saw_mid_bridge_span = false;
+
+        for _tick in 0..(120 * 60) {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+
+            let mut active_poses = Vec::new();
+            for v in &sim.vehicles {
+                let pose = sim.vehicle_pose(&graph, &logistics, v);
+                assert!(
+                    pose.position.x.is_finite() && pose.position.y.is_finite(),
+                    "vehicle pose became non-finite: {:?}",
+                    pose.position
+                );
+                if v.facility_drive.is_none() {
+                    active_poses.push(pose.position);
+                    let edge = &graph.edges[v.road_id];
+                    if let Some(span) = &edge.bridge {
+                        saw_bridge_edge = true;
+                        if v.distance_along_road >= span.start_dist
+                            && v.distance_along_road <= span.end_dist
+                        {
+                            saw_mid_bridge_span = true;
+                            let river_dist = river.dist_to_centerline(pose.position);
+                            assert!(
+                                river_dist <= river.half_width + 10.0,
+                                "bridge-traversing vehicle drifted far from river channel: {river_dist}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            for a in 0..active_poses.len() {
+                for b in (a + 1)..active_poses.len() {
+                    let sep = active_poses[a].distance(active_poses[b]);
+                    assert!(
+                        sep > 1.2,
+                        "vehicles overlapped during river simulation: sep={sep:.2}"
+                    );
+                }
+            }
+        }
+
+        assert!(saw_bridge_edge, "no truck ever entered a bridge edge");
+        assert!(saw_mid_bridge_span, "no truck ever traversed over the river bridge span");
+        assert!(
+            logistics.facilities[logistics.dest_id].total_delivered > 0,
+            "expected cross-river deliveries within 120 simulated seconds"
+        );
+    }
 }

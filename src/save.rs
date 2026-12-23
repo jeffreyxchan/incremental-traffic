@@ -28,7 +28,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 6;
+pub const SAVE_FORMAT_VERSION: u32 = 7;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
 
@@ -354,7 +354,7 @@ impl GameSave {
             if let TrafficRule::Yield { yield_arm } = saved_node.rule {
                 let valid_arm = match yield_arm {
                     YieldArm::IncomingRoad(r) => node.incoming_roads.contains(&r),
-                    YieldArm::ExpansionStub(s) => s < node.expansion_stubs.len(),
+                    YieldArm::ExpansionStub(s) => node.expansion_stubs.contains(&s),
                 };
                 if node.connected_road_count() != 3 || !valid_arm {
                     return None;

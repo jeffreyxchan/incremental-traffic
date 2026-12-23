@@ -2792,20 +2792,41 @@ fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
         return (0, 0);
     }
 
+    let pad_clear: Vec<bool> = (0..n)
+        .map(|u| try_find_clear_facility_center(graph, u, 70.0, false, &[], None).is_some())
+        .collect();
+
     let mut best_pair = (0usize, n - 1);
     let mut best_score = f32::NEG_INFINITY;
 
     for target in 0..n {
         let dists = graph.distances_to(target);
+        let target_bank = graph
+            .river
+            .as_ref()
+            .map(|r| r.side_of(graph.nodes[target].position));
         for start in (target + 1)..n {
             let hops = dists[start];
             if hops == u32::MAX {
                 continue;
             }
+            let pad_bonus = if pad_clear[start] && pad_clear[target] {
+                200_000.0
+            } else {
+                0.0
+            };
+            let cross_bank_bonus = match (target_bank, graph.river.as_ref()) {
+                (Some(tb), Some(river))
+                    if river.side_of(graph.nodes[start].position) != tb =>
+                {
+                    50_000.0
+                }
+                _ => 0.0,
+            };
             let euclid = graph.nodes[start]
                 .position
                 .distance(graph.nodes[target].position);
-            let score = hops as f32 * 1000.0 + euclid;
+            let score = pad_bonus + cross_bank_bonus + hops as f32 * 1000.0 + euclid;
             if score > best_score {
                 best_score = score;
                 best_pair = (start, target);
@@ -2831,6 +2852,12 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
         return (src1, src1, dst);
     }
 
+    let mut sim_pads: Vec<(Vec2, f32, NodeId)> = Vec::new();
+    let src1_center = find_clear_facility_center(graph, src1, 70.0, true, &sim_pads);
+    sim_pads.push((src1_center, 70.0, src1));
+    let dst_center = find_clear_facility_center(graph, dst, 70.0, false, &sim_pads);
+    sim_pads.push((dst_center, 70.0, dst));
+
     let dists_to_dst = graph.distances_to(dst);
     let src1_pos = graph.nodes[src1].position;
     let dst_pos = graph.nodes[dst].position;
@@ -2846,6 +2873,12 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
         if hops == u32::MAX {
             continue;
         }
+        let pad_bonus =
+            if try_find_clear_facility_center(graph, u, 70.0, true, &sim_pads, None).is_some() {
+                200_000.0
+            } else {
+                0.0
+            };
         let pu = graph.nodes[u].position;
         let dist_dst = pu.distance(dst_pos);
         let dist_src1 = pu.distance(src1_pos);
@@ -2856,7 +2889,8 @@ fn pick_three_facility_nodes(graph: &RoadGraph) -> (NodeId, NodeId, NodeId) {
             0.0
         };
 
-        let score = hops as f32 * 500.0 + dist_dst * 0.75 + dist_src1 * 0.65 - crowd_penalty;
+        let score =
+            pad_bonus + hops as f32 * 500.0 + dist_dst * 0.75 + dist_src1 * 0.65 - crowd_penalty;
         if score > best_score {
             best_score = score;
             best_src2 = u;
@@ -3002,12 +3036,36 @@ fn try_find_clear_facility_center(
     }
 
     let half = block_size * 0.5;
+    let host_bank = graph.river.as_ref().map(|r| r.side_of(host_pos));
     let is_pad_and_driveway_clear = |center: Vec2, dir: Vec2| -> bool {
         if host_arm_dirs.iter().any(|&a| a.dot(dir) > min_arm_cos) {
             return false;
         }
 
         let right = Vec2::new(-dir.y, dir.x);
+        if let Some(ref river) = graph.river {
+            if let Some(hb) = host_bank {
+                if river.side_of(center) != hb {
+                    return false;
+                }
+            }
+            let pad_clear = river.half_width + 7.5;
+            if !river.clears_point(center, pad_clear) {
+                return false;
+            }
+            let c00 = center - dir * half - right * half;
+            let c10 = center + dir * half - right * half;
+            let c11 = center + dir * half + right * half;
+            let c01 = center - dir * half + right * half;
+            if !river.clears_segment(c00, c10, pad_clear)
+                || !river.clears_segment(c10, c11, pad_clear)
+                || !river.clears_segment(c11, c01, pad_clear)
+                || !river.clears_segment(c01, c00, pad_clear)
+            {
+                return false;
+            }
+        }
+
         for &(oc, osize, o_host) in placed_pads {
             let min_sep = (half + osize * 0.5) * 1.42 + 12.0;
             if center.distance_squared(oc) < min_sep * min_sep {
@@ -3063,6 +3121,11 @@ fn try_find_clear_facility_center(
         // Check driveway segment outside host_node's roundabout-safe apron.
         let gate_pos = center - dir * half;
         let dw_start = host_pos + dir * (host_pot_r + 8.0);
+        if let Some(ref river) = graph.river {
+            if !river.clears_segment(host_pos, gate_pos, river.half_width + 7.5) {
+                return false;
+            }
+        }
         if dw_start.distance_squared(gate_pos) > 1.0 {
             let dmin = dw_start.min(gate_pos);
             let dmax = dw_start.max(gate_pos);
@@ -3143,7 +3206,7 @@ fn try_find_clear_facility_center(
     };
 
     evaluate_rings(&[64.0f32, 74.0, 86.0, 100.0, 116.0, 134.0])
-        .or_else(|| evaluate_rings(&[154.0f32, 176.0]))
+        .or_else(|| evaluate_rings(&[154.0f32, 176.0, 198.0]))
 }
 
 /// Searches around `host_node` for an oriented facility pad center and driveway clear of all
@@ -3162,6 +3225,51 @@ fn find_clear_facility_center(
     }
 
     let host_pos = graph.nodes[host_node].position;
+    let half = block_size * 0.5;
+    let host_bank = graph.river.as_ref().map(|r| r.side_of(host_pos));
+    for dist in [74.0f32, 92.0, 112.0, 134.0, 158.0, 184.0, 212.0] {
+        for step in 0..48 {
+            let angle = (step as f32 / 48.0) * std::f32::consts::TAU;
+            let dir = Vec2::new(angle.cos(), angle.sin());
+            let cand = host_pos + dir * dist;
+            if let Some(ref river) = graph.river {
+                if let Some(hb) = host_bank {
+                    if river.side_of(cand) != hb {
+                        continue;
+                    }
+                }
+                if !river.clears_point(cand, river.half_width + half + 6.0)
+                    || !river.clears_segment(host_pos, cand, river.half_width + 6.0)
+                {
+                    continue;
+                }
+            }
+            let pads_ok = placed_pads.iter().all(|&(oc, osize, _)| {
+                let sep = half + osize * 0.5 + 10.5;
+                let euclid_sep = (half + osize * 0.5) * 1.42 + 12.0;
+                ((cand.x - oc.x).abs() >= sep || (cand.y - oc.y).abs() >= sep)
+                    && cand.distance_squared(oc) >= euclid_sep * euclid_sep
+            });
+            let nodes_ok = graph.nodes.iter().all(|node| {
+                let min_r = crate::road_graph::roundabout_outer_radius(node.base_radius) + half + 4.0;
+                cand.distance_squared(node.position) >= min_r * min_r
+            });
+            if pads_ok && nodes_ok {
+                return cand;
+            }
+        }
+    }
+
+    if let Some(ref river) = graph.river {
+        let away = match river.side_of(host_pos) {
+            crate::road_graph::RiverBank::Negative => -river.perp_dir,
+            crate::road_graph::RiverBank::Positive => river.perp_dir,
+        };
+        let fallback = host_pos + away * 104.0;
+        if river.clears_point(fallback, river.half_width + half + 8.0) {
+            return fallback;
+        }
+    }
     let mut centroid = Vec2::ZERO;
     for node in &graph.nodes {
         centroid += node.position;
@@ -3970,5 +4078,103 @@ mod tests {
 
         // Downgrading while active trucks run on the route is disallowed.
         assert!(world.try_upgrade_route_trucks(0, 2, TruckType::Light).is_none());
+    }
+
+    #[test]
+    fn level1_facilities_split_across_river_and_pads_stay_dry_across_expansions() {
+        use crate::road_graph::hash_seed;
+
+        let check_all_facilities_dry_and_disjoint = |world: &LogisticsWorld, graph: &RoadGraph, label: &str| {
+            let river = graph.river.as_ref().expect("organic map must have a river");
+            for (fi, f) in world.facilities.iter().enumerate() {
+                let host_pos = graph.nodes[f.host_node].position;
+                let host_bank = river.side_of(host_pos);
+                let half = f.block_size * 0.5;
+                let pad_pts = [
+                    f.block_center,
+                    f.block_center + (-half) * f.right() + (-half) * f.fwd(),
+                    f.block_center + half * f.right() + (-half) * f.fwd(),
+                    f.block_center + half * f.right() + half * f.fwd(),
+                    f.block_center + (-half) * f.right() + half * f.fwd(),
+                ];
+                for pt in pad_pts {
+                    assert_eq!(
+                        river.side_of(pt),
+                        host_bank,
+                        "{label}: facility {fi} ({}) crosses river bank",
+                        f.name
+                    );
+                    assert!(
+                        river.clears_point(pt, river.half_width + 2.0),
+                        "{label}: facility {fi} ({}) pad point inside river",
+                        f.name
+                    );
+                }
+                let perimeter = [pad_pts[1], pad_pts[2], pad_pts[3], pad_pts[4], pad_pts[1]];
+                assert!(
+                    river.clears_polyline(&perimeter, river.half_width + 2.0),
+                    "{label}: facility {fi} ({}) perimeter enters river",
+                    f.name
+                );
+                let driveway = [host_pos, f.block_center];
+                assert!(
+                    river.clears_polyline(&driveway, river.half_width + 1.0),
+                    "{label}: facility {fi} ({}) driveway enters river",
+                    f.name
+                );
+            }
+
+            for a in 0..world.facilities.len() {
+                for b in (a + 1)..world.facilities.len() {
+                    let fa = &world.facilities[a];
+                    let fb = &world.facilities[b];
+                    assert_ne!(fa.host_node, fb.host_node, "{label}: shared host node");
+                    let sep = fa.block_size * 0.5 + fb.block_size * 0.5 + 8.0;
+                    let dx = (fa.block_center.x - fb.block_center.x).abs();
+                    let dy = (fa.block_center.y - fb.block_center.y).abs();
+                    assert!(
+                        dx >= sep || dy >= sep,
+                        "{label}: facilities {} and {} overlap",
+                        fa.name,
+                        fb.name
+                    );
+                }
+            }
+        };
+
+        for idx in 0..20u64 {
+            let seed = hash_seed(&format!("river-logistics-{idx}"));
+            let mut graph = RoadGraph::new_organic(seed, 1);
+            let mut world = LogisticsWorld::new_city(&graph);
+            let river = graph.river.as_ref().expect("organic map must have a river");
+
+            let src1 = &world.facilities[world.source_id];
+            let dst = &world.facilities[world.dest_id];
+            assert_ne!(
+                river.side_of(src1.block_center),
+                river.side_of(dst.block_center),
+                "Level 1 primary source and destination must be on opposite banks (seed idx {idx})"
+            );
+
+            assert!(
+                world.routes[0].to_dest_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
+                "Level 1 route 0 to_dest must cross at least one bridge (seed idx {idx})"
+            );
+            assert!(
+                world.routes[0].to_source_path.iter().any(|&ei| graph.edges[ei].bridge.is_some()),
+                "Level 1 route 0 to_source must cross at least one bridge (seed idx {idx})"
+            );
+
+            check_all_facilities_dry_and_disjoint(&world, &graph, &format!("L1 seed {idx}"));
+
+            for step in 1..=3 {
+                assert!(
+                    world.expand_for_region(&mut graph),
+                    "seed idx {idx} failed expansion step {step}"
+                );
+                check_all_facilities_dry_and_disjoint(&world, &graph, &format!("L{} seed {idx}", step + 1));
+            }
+            assert_eq!(world.facilities.len(), 7, "expected 7 facilities at Level 4 (seed idx {idx})");
+        }
     }
 }

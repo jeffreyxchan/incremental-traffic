@@ -1124,12 +1124,27 @@ impl NewGameUi {
         } else {
             format!("Seed: \"{}\"", self.preview_seed)
         };
-        let counts_tag = format!(
-            "{} nodes  |  {}+{} roads",
-            preview_graph.nodes.len(),
-            preview_graph.edges.len() / 2,
-            preview_graph.expansion_stubs.len()
-        );
+        let counts_tag = if preview_graph.bridges.is_empty() {
+            format!(
+                "{} nodes  |  {}+{} roads",
+                preview_graph.nodes.len(),
+                preview_graph.edges.len() / 2,
+                preview_graph.expansion_stubs.len()
+            )
+        } else {
+            let bw = if preview_graph.bridges.len() == 1 {
+                "bridge"
+            } else {
+                "bridges"
+            };
+            format!(
+                "{} nodes  |  {}+{} roads  |  {} {bw}",
+                preview_graph.nodes.len(),
+                preview_graph.edges.len() / 2,
+                preview_graph.expansion_stubs.len(),
+                preview_graph.bridges.len(),
+            )
+        };
         let counts_w = measure_text(&counts_tag, None, 14, 1.0).width;
         draw_text(
             &counts_tag,
@@ -1332,12 +1347,27 @@ impl NewGameUi {
 
             let mut rows = vec![
                 (
-                    format!(
-                        "Network: {} intersections, {}+{} roads",
-                        preview_graph.nodes.len(),
-                        preview_graph.edges.len() / 2,
-                        preview_graph.expansion_stubs.len()
-                    ),
+                    if preview_graph.bridges.is_empty() {
+                        format!(
+                            "Network: {} intersections, {}+{} roads",
+                            preview_graph.nodes.len(),
+                            preview_graph.edges.len() / 2,
+                            preview_graph.expansion_stubs.len()
+                        )
+                    } else {
+                        let bw = if preview_graph.bridges.len() == 1 {
+                            "bridge"
+                        } else {
+                            "bridges"
+                        };
+                        format!(
+                            "Network: {} nodes, {}+{} roads, {} {bw}",
+                            preview_graph.nodes.len(),
+                            preview_graph.edges.len() / 2,
+                            preview_graph.expansion_stubs.len(),
+                            preview_graph.bridges.len()
+                        )
+                    },
                     title_color,
                 ),
                 (
