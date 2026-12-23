@@ -1,5 +1,6 @@
 //! Logistics facilities (Source Farms & Destination Markets), cargo commodities,
-//! loading/unloading bays, and cached shortest-path routing fields.
+//! loading/unloading bays, 10-second delivery rate telemetry, node upgrades,
+//! and route definitions.
 
 use macroquad::math::Vec2;
 
@@ -7,11 +8,24 @@ use crate::road_graph::{NodeId, RoadGraph};
 
 /// Unique index of a [`LogisticsFacility`] inside [`LogisticsWorld::facilities`].
 pub type FacilityId = usize;
+/// Unique index of a [`LogisticsRoute`] inside [`LogisticsWorld::routes`].
+pub type RouteId = usize;
 
 /// Standardized timeout (seconds) for:
 /// 1. Waiting at a Source bay before dispatching with partial/empty load.
 /// 2. Waiting at a Destination bay when a truck arrives with zero cargo.
 pub const BAY_TIMEOUT_SECONDS: f32 = 10.0;
+
+/// Sampling window (seconds) for calculating destination delivery throughput (circles/min).
+pub const DELIVERY_RATE_WINDOW_SECONDS: f32 = 10.0;
+
+/// Maximum number of truck bays a single facility can hold after upgrades.
+pub const MAX_FACILITY_BAYS: usize = 6;
+
+/// Starting funds so players can immediately experiment with upgrades and adding trucks.
+pub const STARTING_CREDITS: u64 = 150;
+/// Base payout earned for each Circle accepted at the Market.
+pub const BASE_CIRCLE_PAYOUT: u64 = 10;
 
 /// Cargo shape/commodity types carried by delivery fleets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +46,7 @@ impl CommodityKind {
 pub enum FacilityKind {
     /// Produces a commodity into local inventory for truck pickup.
     Source,
-    /// Consumes/receives a demanded commodity dropped off by trucks.
+    /// Final destination that immediately accepts delivered items (no storage needed).
     Destination,
 }
 
@@ -77,6 +91,138 @@ impl BaySlot {
     }
 }
 
+/// Calculates destination delivery throughput (circles per minute) every 10 simulated seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryRateTracker {
+    pub window_seconds: f32,
+    /// Elapsed simulated seconds in the active 10s window `[0, window_seconds)`.
+    pub elapsed: f32,
+    /// Items accepted during the current in-progress 10s window.
+    pub current_window_count: u32,
+    /// Items accepted during the most recently completed 10s window.
+    pub last_window_count: u32,
+    /// Delivery rate in circles/minute computed at the end of each 10s window.
+    pub circles_per_minute: f32,
+    /// Total number of completed 10s sampling windows.
+    pub completed_windows: u64,
+}
+
+impl Default for DeliveryRateTracker {
+    fn default() -> Self {
+        Self::new(DELIVERY_RATE_WINDOW_SECONDS)
+    }
+}
+
+impl DeliveryRateTracker {
+    pub fn new(window_seconds: f32) -> Self {
+        Self {
+            window_seconds: window_seconds.max(1.0),
+            elapsed: 0.0,
+            current_window_count: 0,
+            last_window_count: 0,
+            circles_per_minute: 0.0,
+            completed_windows: 0,
+        }
+    }
+
+    /// Records `count` delivered items into the active 10s measurement window.
+    pub fn record_delivery(&mut self, count: u32) {
+        self.current_window_count = self.current_window_count.saturating_add(count);
+    }
+
+    /// Advances the 10s sampling clock by `dt` seconds and recalculates circles/min on rollover.
+    pub fn update(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        self.elapsed += dt;
+        while self.elapsed >= self.window_seconds {
+            self.elapsed -= self.window_seconds;
+            self.last_window_count = self.current_window_count;
+            self.circles_per_minute =
+                self.current_window_count as f32 * (60.0 / self.window_seconds);
+            self.current_window_count = 0;
+            self.completed_windows = self.completed_windows.saturating_add(1);
+        }
+    }
+
+    /// Remaining seconds until the next 10s delivery rate recalculation.
+    #[inline]
+    pub fn seconds_until_next_calc(&self) -> f32 {
+        (self.window_seconds - self.elapsed).max(0.0)
+    }
+
+    /// Normalized progress `[0..1]` through the active 10s window.
+    #[inline]
+    pub fn window_progress(&self) -> f32 {
+        (self.elapsed / self.window_seconds).clamp(0.0, 1.0)
+    }
+}
+
+/// Upgradeable attributes available inside a Source or Destination node popup menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeUpgradeKind {
+    /// Source: increases Circle production rate (circles/s).
+    ProductionSpeed,
+    /// Source: expands maximum Circle inventory storage.
+    StorageCapacity,
+    /// Source: increases bay loading throughput (circles/s).
+    LoadingSpeed,
+    /// Destination: increases bay unloading throughput (circles/s).
+    UnloadingSpeed,
+    /// Source or Destination: adds another physical truck bay stall (up to `MAX_FACILITY_BAYS`).
+    AddBay,
+    /// Destination: increases credits earned per accepted Circle.
+    CirclePayout,
+}
+
+/// Concrete upgrade row rendered in the node popup menu.
+#[derive(Clone, Debug)]
+pub struct UpgradeOffer {
+    pub kind: NodeUpgradeKind,
+    pub title: &'static str,
+    pub level: u32,
+    pub max_level: Option<u32>,
+    pub detail: String,
+    pub cost: u64,
+}
+
+impl UpgradeOffer {
+    #[inline]
+    pub fn is_maxed(&self) -> bool {
+        self.max_level.is_some_and(|max| self.level >= max)
+    }
+}
+
+/// Per-facility upgrade level counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FacilityUpgrades {
+    pub production_level: u32,
+    pub storage_level: u32,
+    pub transfer_level: u32,
+    pub bay_upgrades: u32,
+    pub payout_level: u32,
+}
+
+/// A logistics route linking a Source facility to a Destination facility.
+#[derive(Clone, Debug)]
+pub struct LogisticsRoute {
+    pub id: RouteId,
+    pub name: &'static str,
+    pub source_id: FacilityId,
+    pub dest_id: FacilityId,
+    pub commodity: CommodityKind,
+    pub base_truck_cost: u64,
+    pub trucks_purchased: u32,
+}
+
+impl LogisticsRoute {
+    /// Cost to add the next delivery truck to this route (scales smoothly per purchase).
+    pub fn next_truck_cost(&self) -> u64 {
+        scaled_cost(self.base_truck_cost, self.trucks_purchased, 1.35)
+    }
+}
+
 /// A logistics hub (Farm or Market) linked to a host [`IntersectionNode`] on the road graph.
 #[derive(Clone, Debug)]
 pub struct LogisticsFacility {
@@ -90,25 +236,27 @@ pub struct LogisticsFacility {
     pub block_center: Vec2,
     /// Footprint size of the facility lot inside its city block (meters).
     pub block_size: f32,
-    /// Current integer inventory available for pickup (Source) or recently received buffer (Destination).
+    /// Current integer inventory available for pickup (Source only; Destinations have no storage).
     pub inventory: u32,
-    /// Maximum stored inventory at a Source (or visual dock buffer cap at a Destination).
+    /// Maximum stored inventory (Source only; 0 for Destinations).
     pub max_inventory: u32,
-    /// Production rate in items per second (Source only; 0.0 for Destination).
+    /// Production rate in items per second (Source only; 0.0 for Destinations).
     pub production_rate: f32,
     /// Fractional accumulator for deterministic production ticks.
     pub production_accum: f32,
     /// Loading or unloading throughput per bay (items per second).
     pub transfer_rate: f32,
-    /// Lifetime items produced (Source) or delivered (Destination).
+    /// Lifetime items produced (Source) or accepted/delivered (Destination).
     pub total_produced: u64,
     pub total_delivered: u64,
-    /// Visual pulse timer `[0..1]` triggered whenever an item is produced or delivered.
+    /// Visual pulse timer `[0..1]` triggered whenever an item is produced or accepted.
     pub activity_pulse: f32,
     /// Truck loading/unloading bays owned by this facility.
     pub bays: Vec<BaySlot>,
     /// Cached shortest-path hop distances from every graph node to `host_node`.
     pub distances_to_host: Vec<u32>,
+    /// Upgrade levels purchased on this facility node.
+    pub upgrades: FacilityUpgrades,
 }
 
 impl LogisticsFacility {
@@ -126,7 +274,6 @@ impl LogisticsFacility {
                     self.activity_pulse = 1.0;
                 }
             } else {
-                // Hold accumulator capped near threshold when storage is full.
                 self.production_accum = self.production_accum.min(0.99);
             }
         }
@@ -160,7 +307,7 @@ impl LogisticsFacility {
 
     /// Removes one unit of commodity from Source inventory if available.
     pub fn take_one_item(&mut self) -> bool {
-        if self.inventory > 0 {
+        if self.kind == FacilityKind::Source && self.inventory > 0 {
             self.inventory -= 1;
             true
         } else {
@@ -168,11 +315,9 @@ impl LogisticsFacility {
         }
     }
 
-    /// Records one unit of commodity delivered to a Destination facility.
-    pub fn receive_one_item(&mut self) {
-        self.total_delivered += 1;
-        // Keep a rolling visual dock pile capped at `max_inventory`.
-        self.inventory = (self.inventory + 1).min(self.max_inventory);
+    /// Accepts one delivered item at a Destination facility (no storage accumulation).
+    pub fn accept_one_item(&mut self) {
+        self.total_delivered = self.total_delivered.saturating_add(1);
         self.activity_pulse = 1.0;
     }
 
@@ -180,22 +325,71 @@ impl LogisticsFacility {
     pub fn occupied_bays(&self) -> usize {
         self.bays.iter().filter(|b| !b.is_free()).count()
     }
+
+    /// Symmetrically distributes bay stalls along the facility's bay apron while preserving occupants.
+    pub fn relayout_bays(&mut self) {
+        let count = self.bays.len();
+        if count == 0 {
+            return;
+        }
+        let y_offset = match self.kind {
+            FacilityKind::Source => -self.block_size * 0.5 + 7.5,
+            FacilityKind::Destination => self.block_size * 0.5 - 7.5,
+        };
+        let heading = match self.kind {
+            FacilityKind::Source => Vec2::new(0.0, -1.0),
+            FacilityKind::Destination => Vec2::new(0.0, 1.0),
+        };
+        let usable_span = (self.block_size - 18.0).max(20.0);
+        let step = if count <= 1 {
+            0.0
+        } else {
+            (usable_span / (count - 1) as f32).min(11.5)
+        };
+        let start_x = -0.5 * step * (count - 1) as f32;
+
+        for (i, bay) in self.bays.iter_mut().enumerate() {
+            bay.world_pos = self.block_center + Vec2::new(start_x + i as f32 * step, y_offset);
+            bay.heading = heading;
+        }
+    }
+
+    /// Appends a new bay stall if below [`MAX_FACILITY_BAYS`] and re-centers all bays.
+    pub fn add_bay(&mut self) -> bool {
+        if self.bays.len() >= MAX_FACILITY_BAYS {
+            return false;
+        }
+        let heading = match self.kind {
+            FacilityKind::Source => Vec2::new(0.0, -1.0),
+            FacilityKind::Destination => Vec2::new(0.0, 1.0),
+        };
+        self.bays.push(BaySlot::new(self.block_center, heading));
+        self.relayout_bays();
+        true
+    }
 }
 
-/// Container holding all logistics facilities on the map and keeping their
-/// shortest-path routing fields synchronized with [`RoadGraph`].
+/// Container holding all logistics facilities, routes, economy credits, and 10s delivery rate.
 #[derive(Clone, Debug)]
 pub struct LogisticsWorld {
     pub facilities: Vec<LogisticsFacility>,
+    pub routes: Vec<LogisticsRoute>,
     pub source_id: FacilityId,
     pub dest_id: FacilityId,
+    /// Player funds earned from deliveries, spent on node upgrades and route trucks.
+    pub credits: u64,
+    /// Credits awarded per Circle accepted at the Market.
+    pub payout_per_circle: u64,
+    /// Destination throughput tracker calculated every 10 simulated seconds.
+    pub delivery_rate: DeliveryRateTracker,
     cached_graph_revision: u64,
 }
 
 impl LogisticsWorld {
     /// Creates the default Farm (Source) and Market (Destination) on the 4x4 grid:
-    /// - **Farm** in top-left city block `(0, 0)`, connected to Node `#00`, producing Circles.
-    /// - **Market** in bottom-right city block `(cols-2, rows-2)`, connected to Node `#15`, wanting Circles.
+    /// - **Circle Farm** in top-left city block `(0, 0)`, connected to Node `#00`, producing Circles.
+    /// - **Circle Market** in bottom-right city block `(cols-2, rows-2)`, connected to Node `#15`,
+    ///   immediately accepting Circles without local storage.
     pub fn new_farm_and_market(graph: &RoadGraph) -> Self {
         let spacing = graph.block_spacing;
         let origin_x = -0.5 * (graph.grid_cols - 1) as f32 * spacing;
@@ -205,16 +399,7 @@ impl LogisticsWorld {
         // Top-left city block (0, 0) adjacent to intersection Node #00.
         let farm_host: NodeId = 0;
         let farm_center = Vec2::new(origin_x + 0.5 * spacing, origin_y + 0.5 * spacing);
-        // Line 4 loading bays neatly along the upper-left apron of the Farm lot, facing North.
-        let farm_bays = (0..4)
-            .map(|i| {
-                let offset_x = -21.0 + i as f32 * 11.5;
-                let pos = farm_center + Vec2::new(offset_x, -block_size * 0.5 + 7.5);
-                BaySlot::new(pos, Vec2::new(0.0, -1.0))
-            })
-            .collect();
-
-        let farm = LogisticsFacility {
+        let mut farm = LogisticsFacility {
             id: 0,
             name: "Circle Farm",
             kind: FacilityKind::Source,
@@ -224,17 +409,22 @@ impl LogisticsWorld {
             block_size,
             inventory: 8,
             max_inventory: 24,
-            production_rate: 1.15, // Produces ~1.15 circles/sec
+            production_rate: 1.15,
             production_accum: 0.0,
-            transfer_rate: 2.2, // Loads ~2.2 circles/sec per bay
+            transfer_rate: 2.2,
             total_produced: 8,
             total_delivered: 0,
             activity_pulse: 0.0,
-            bays: farm_bays,
+            bays: (0..4)
+                .map(|_| BaySlot::new(farm_center, Vec2::new(0.0, -1.0)))
+                .collect(),
             distances_to_host: graph.distances_to(farm_host),
+            upgrades: FacilityUpgrades::default(),
         };
+        farm.relayout_bays();
 
         // Bottom-right city block (cols-2, rows-2) adjacent to intersection Node #(cols*rows - 1).
+        // Final destinations accept items immediately and hold no local storage inventory.
         let market_host: NodeId = graph.nodes.len() - 1;
         let market_c = (graph.grid_cols - 2) as f32;
         let market_r = (graph.grid_rows - 2) as f32;
@@ -242,16 +432,7 @@ impl LogisticsWorld {
             origin_x + (market_c + 0.5) * spacing,
             origin_y + (market_r + 0.5) * spacing,
         );
-        // Line 4 unloading bays neatly along the lower-right apron of the Market lot, facing South.
-        let market_bays = (0..4)
-            .map(|i| {
-                let offset_x = -13.5 + i as f32 * 11.5;
-                let pos = market_center + Vec2::new(offset_x, block_size * 0.5 - 7.5);
-                BaySlot::new(pos, Vec2::new(0.0, 1.0))
-            })
-            .collect();
-
-        let market = LogisticsFacility {
+        let mut market = LogisticsFacility {
             id: 1,
             name: "Circle Market",
             kind: FacilityKind::Destination,
@@ -260,24 +441,41 @@ impl LogisticsWorld {
             block_center: market_center,
             block_size,
             inventory: 0,
-            max_inventory: 24,
+            max_inventory: 0,
             production_rate: 0.0,
             production_accum: 0.0,
-            transfer_rate: 2.5, // Unloads ~2.5 circles/sec per bay
+            transfer_rate: 2.5,
             total_produced: 0,
             total_delivered: 0,
             activity_pulse: 0.0,
-            bays: market_bays,
+            bays: (0..4)
+                .map(|_| BaySlot::new(market_center, Vec2::new(0.0, 1.0)))
+                .collect(),
             distances_to_host: graph.distances_to(market_host),
+            upgrades: FacilityUpgrades::default(),
         };
+        market.relayout_bays();
 
         let source_id = farm.id;
         let dest_id = market.id;
+        let default_route = LogisticsRoute {
+            id: 0,
+            name: "Circle Farm -> Circle Market",
+            source_id,
+            dest_id,
+            commodity: CommodityKind::Circle,
+            base_truck_cost: 50,
+            trucks_purchased: 0,
+        };
 
         Self {
             facilities: vec![farm, market],
+            routes: vec![default_route],
             source_id,
             dest_id,
+            credits: STARTING_CREDITS,
+            payout_per_circle: BASE_CIRCLE_PAYOUT,
+            delivery_rate: DeliveryRateTracker::default(),
             cached_graph_revision: graph.geometry_revision,
         }
     }
@@ -292,7 +490,18 @@ impl LogisticsWorld {
         &self.facilities[self.dest_id]
     }
 
-    /// Recomputes cached shortest-path fields if `graph` topology changed, and advances production.
+    /// Accepts a single delivered item at `dest_id`, updates the 10s delivery rate window,
+    /// and awards delivery credits without storing inventory at the destination.
+    pub fn deliver_item_to(&mut self, dest_id: FacilityId) {
+        if let Some(dest) = self.facilities.get_mut(dest_id) {
+            dest.accept_one_item();
+            self.delivery_rate.record_delivery(1);
+            self.credits = self.credits.saturating_add(self.payout_per_circle);
+        }
+    }
+
+    /// Recomputes cached shortest-path fields if `graph` topology changed, advances production,
+    /// and steps the 10-second delivery rate window.
     pub fn update(&mut self, graph: &RoadGraph, dt: f32) {
         if self.cached_graph_revision != graph.geometry_revision {
             for facility in &mut self.facilities {
@@ -304,6 +513,8 @@ impl LogisticsWorld {
         for facility in &mut self.facilities {
             facility.update(dt);
         }
+
+        self.delivery_rate.update(dt);
     }
 
     /// Returns whether a grid city block `(c, r)` is occupied by a logistics facility.
@@ -313,6 +524,221 @@ impl LogisticsWorld {
         }
         c == (graph.grid_cols as isize - 2) && r == (graph.grid_rows as isize - 2)
     }
+
+    /// Hit-tests `world_pos` against every Source/Destination facility lot AND its host road node.
+    pub fn pick_facility(&self, graph: &RoadGraph, world_pos: Vec2) -> Option<FacilityId> {
+        for facility in &self.facilities {
+            let half = facility.block_size * 0.5 + 2.0;
+            let in_block = (world_pos.x - facility.block_center.x).abs() <= half
+                && (world_pos.y - facility.block_center.y).abs() <= half;
+            let host = &graph.nodes[facility.host_node];
+            let in_host_node =
+                world_pos.distance_squared(host.position) <= (host.radius * 1.35).powi(2);
+
+            if in_block || in_host_node {
+                return Some(facility.id);
+            }
+        }
+        None
+    }
+
+    /// Lists routes connected to `facility_id` (either as source or destination).
+    pub fn routes_for_facility(&self, facility_id: FacilityId) -> Vec<&LogisticsRoute> {
+        self.routes
+            .iter()
+            .filter(|r| r.source_id == facility_id || r.dest_id == facility_id)
+            .collect()
+    }
+
+    /// Returns the buyable upgrades for `facility_id` with current levels, effects, and costs.
+    pub fn upgrade_offers(&self, facility_id: FacilityId) -> Vec<UpgradeOffer> {
+        let Some(fac) = self.facilities.get(facility_id) else {
+            return Vec::new();
+        };
+
+        match fac.kind {
+            FacilityKind::Source => {
+                let prod_lvl = fac.upgrades.production_level;
+                let store_lvl = fac.upgrades.storage_level;
+                let load_lvl = fac.upgrades.transfer_level;
+                let bay_lvl = fac.upgrades.bay_upgrades;
+
+                vec![
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::ProductionSpeed,
+                        title: "Production Speed",
+                        level: prod_lvl + 1,
+                        max_level: None,
+                        detail: format!(
+                            "{:.2}/s -> {:.2}/s",
+                            fac.production_rate,
+                            fac.production_rate + 0.50
+                        ),
+                        cost: scaled_cost(40, prod_lvl, 1.55),
+                    },
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::StorageCapacity,
+                        title: "Storage Capacity",
+                        level: store_lvl + 1,
+                        max_level: Some(4),
+                        detail: if store_lvl + 1 >= 4 {
+                            format!("{} max (Maxed)", fac.max_inventory)
+                        } else {
+                            format!("{} -> {} circles", fac.max_inventory, fac.max_inventory + 8)
+                        },
+                        cost: scaled_cost(35, store_lvl, 1.60),
+                    },
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::LoadingSpeed,
+                        title: "Bay Loading Speed",
+                        level: load_lvl + 1,
+                        max_level: None,
+                        detail: format!(
+                            "{:.1}/s -> {:.1}/s",
+                            fac.transfer_rate,
+                            fac.transfer_rate + 1.0
+                        ),
+                        cost: scaled_cost(45, load_lvl, 1.55),
+                    },
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::AddBay,
+                        title: "Add Loading Bay",
+                        level: fac.bays.len() as u32,
+                        max_level: Some(MAX_FACILITY_BAYS as u32),
+                        detail: if fac.bays.len() >= MAX_FACILITY_BAYS {
+                            format!("{} bays (Maxed)", fac.bays.len())
+                        } else {
+                            format!("{} -> {} bays", fac.bays.len(), fac.bays.len() + 1)
+                        },
+                        cost: scaled_cost(80, bay_lvl, 1.75),
+                    },
+                ]
+            }
+            FacilityKind::Destination => {
+                let unload_lvl = fac.upgrades.transfer_level;
+                let bay_lvl = fac.upgrades.bay_upgrades;
+                let payout_lvl = fac.upgrades.payout_level;
+
+                vec![
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::UnloadingSpeed,
+                        title: "Bay Unloading Speed",
+                        level: unload_lvl + 1,
+                        max_level: None,
+                        detail: format!(
+                            "{:.1}/s -> {:.1}/s",
+                            fac.transfer_rate,
+                            fac.transfer_rate + 1.2
+                        ),
+                        cost: scaled_cost(45, unload_lvl, 1.55),
+                    },
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::AddBay,
+                        title: "Add Unloading Bay",
+                        level: fac.bays.len() as u32,
+                        max_level: Some(MAX_FACILITY_BAYS as u32),
+                        detail: if fac.bays.len() >= MAX_FACILITY_BAYS {
+                            format!("{} bays (Maxed)", fac.bays.len())
+                        } else {
+                            format!("{} -> {} bays", fac.bays.len(), fac.bays.len() + 1)
+                        },
+                        cost: scaled_cost(80, bay_lvl, 1.75),
+                    },
+                    UpgradeOffer {
+                        kind: NodeUpgradeKind::CirclePayout,
+                        title: "Circle Sale Value",
+                        level: payout_lvl + 1,
+                        max_level: None,
+                        detail: format!(
+                            "${} -> ${} / circle",
+                            self.payout_per_circle,
+                            self.payout_per_circle + 5
+                        ),
+                        cost: scaled_cost(60, payout_lvl, 1.70),
+                    },
+                ]
+            }
+        }
+    }
+
+    /// Purchases `kind` on `facility_id` if affordable and not maxed, updating GPU geometry revision
+    /// whenever physical bay layout changes.
+    pub fn buy_upgrade(
+        &mut self,
+        facility_id: FacilityId,
+        kind: NodeUpgradeKind,
+        graph: &mut RoadGraph,
+    ) -> bool {
+        let Some(offer) = self
+            .upgrade_offers(facility_id)
+            .into_iter()
+            .find(|o| o.kind == kind)
+        else {
+            return false;
+        };
+
+        if offer.is_maxed() || self.credits < offer.cost {
+            return false;
+        }
+
+        let Some(fac) = self.facilities.get_mut(facility_id) else {
+            return false;
+        };
+
+        match kind {
+            NodeUpgradeKind::ProductionSpeed if fac.kind == FacilityKind::Source => {
+                fac.production_rate += 0.50;
+                fac.upgrades.production_level += 1;
+            }
+            NodeUpgradeKind::StorageCapacity if fac.kind == FacilityKind::Source => {
+                fac.max_inventory = (fac.max_inventory + 8).min(48);
+                fac.upgrades.storage_level += 1;
+            }
+            NodeUpgradeKind::LoadingSpeed if fac.kind == FacilityKind::Source => {
+                fac.transfer_rate += 1.0;
+                fac.upgrades.transfer_level += 1;
+            }
+            NodeUpgradeKind::UnloadingSpeed if fac.kind == FacilityKind::Destination => {
+                fac.transfer_rate += 1.2;
+                fac.upgrades.transfer_level += 1;
+            }
+            NodeUpgradeKind::AddBay => {
+                if !fac.add_bay() {
+                    return false;
+                }
+                fac.upgrades.bay_upgrades += 1;
+                // Trigger static GPU bay geometry rebuild on the next render frame.
+                graph.geometry_revision = graph.geometry_revision.wrapping_add(1);
+            }
+            NodeUpgradeKind::CirclePayout if fac.kind == FacilityKind::Destination => {
+                fac.upgrades.payout_level += 1;
+                self.payout_per_circle += 5;
+            }
+            _ => return false,
+        }
+
+        self.credits -= offer.cost;
+        true
+    }
+
+    /// Deducts credits for adding a truck to `route_id` and increments the route's purchase counter.
+    pub fn try_purchase_route_truck(&mut self, route_id: RouteId) -> Option<(FacilityId, FacilityId, CommodityKind)> {
+        let route = self.routes.get_mut(route_id)?;
+        let cost = route.next_truck_cost();
+        if self.credits < cost {
+            return None;
+        }
+        self.credits -= cost;
+        route.trucks_purchased = route.trucks_purchased.saturating_add(1);
+        Some((route.source_id, route.dest_id, route.commodity))
+    }
+}
+
+#[inline]
+fn scaled_cost(base: u64, purchases: u32, multiplier: f32) -> u64 {
+    let raw = base as f32 * multiplier.powi(purchases as i32);
+    // Round to clean $5 increments for readable incremental pricing.
+    ((raw / 5.0).round() as u64 * 5).max(base)
 }
 
 #[cfg(test)]
@@ -321,22 +747,20 @@ mod tests {
 
     #[test]
     fn farm_produces_circles_at_configured_rate_up_to_cap() {
-        let graph = RoadGraph::new_grid(4, 4, 95.0, 2);
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         let mut world = LogisticsWorld::new_farm_and_market(&graph);
         world.facilities[world.source_id].inventory = 0;
         world.facilities[world.source_id].total_produced = 0;
-        world.facilities[world.source_id].production_rate = 2.0; // 2 items/sec
+        world.facilities[world.source_id].production_rate = 2.0;
         world.facilities[world.source_id].max_inventory = 10;
 
         let dt = 1.0 / 60.0;
-        // Simulate 3.0 seconds -> should produce 6 circles.
         for _ in 0..180 {
             world.update(&graph, dt);
         }
         assert_eq!(world.source().inventory, 6);
         assert_eq!(world.source().total_produced, 6);
 
-        // Simulate 5.0 more seconds -> should cap at max_inventory (10).
         for _ in 0..300 {
             world.update(&graph, dt);
         }
@@ -345,10 +769,88 @@ mod tests {
     }
 
     #[test]
+    fn market_accepts_items_without_inventory_and_tracks_10s_delivery_rate() {
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_farm_and_market(&graph);
+        let dest_id = world.dest_id;
+        let start_credits = world.credits;
+
+        assert_eq!(world.destination().inventory, 0);
+        assert_eq!(world.destination().max_inventory, 0);
+
+        // Deliver 5 circles during the first 10-second window.
+        for _ in 0..5 {
+            world.deliver_item_to(dest_id);
+        }
+        assert_eq!(world.destination().total_delivered, 5);
+        assert_eq!(world.destination().inventory, 0);
+        assert_eq!(world.destination().max_inventory, 0);
+        assert_eq!(world.credits, start_credits + 5 * BASE_CIRCLE_PAYOUT);
+        // Rate hasn't recalculated yet before the 10s boundary.
+        assert_eq!(world.delivery_rate.circles_per_minute, 0.0);
+
+        // Advance 9.9 seconds -> still inside first 10s window.
+        let dt = 1.0 / 60.0;
+        for _ in 0..594 {
+            world.update(&graph, dt);
+        }
+        assert_eq!(world.delivery_rate.completed_windows, 0);
+
+        // Cross the 10s boundary -> 5 circles in 10s = 30.0 circles/min.
+        for _ in 0..10 {
+            world.update(&graph, dt);
+        }
+        assert_eq!(world.delivery_rate.completed_windows, 1);
+        assert!((world.delivery_rate.circles_per_minute - 30.0).abs() < 1e-4);
+        assert_eq!(world.delivery_rate.current_window_count, 0);
+
+        // Second 10s window with 2 deliveries -> 12.0 circles/min.
+        world.deliver_item_to(dest_id);
+        world.deliver_item_to(dest_id);
+        for _ in 0..600 {
+            world.update(&graph, dt);
+        }
+        assert_eq!(world.delivery_rate.completed_windows, 2);
+        assert!((world.delivery_rate.circles_per_minute - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn buying_node_upgrades_applies_effects_and_expands_bays() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut world = LogisticsWorld::new_farm_and_market(&graph);
+        world.credits = 1000;
+
+        let src = world.source_id;
+        let dst = world.dest_id;
+        let old_rate = world.source().production_rate;
+        let old_bays = world.source().bays.len();
+        let rev_before = graph.geometry_revision;
+
+        assert!(world.buy_upgrade(src, NodeUpgradeKind::ProductionSpeed, &mut graph));
+        assert!((world.source().production_rate - (old_rate + 0.50)).abs() < 1e-4);
+
+        assert!(world.buy_upgrade(src, NodeUpgradeKind::AddBay, &mut graph));
+        assert_eq!(world.source().bays.len(), old_bays + 1);
+        assert_ne!(graph.geometry_revision, rev_before);
+
+        assert!(world.buy_upgrade(dst, NodeUpgradeKind::CirclePayout, &mut graph));
+        assert_eq!(world.payout_per_circle, BASE_CIRCLE_PAYOUT + 5);
+
+        // Picking either the facility pad or its host road node resolves the facility ID.
+        assert_eq!(
+            world.pick_facility(&graph, world.source().block_center),
+            Some(src)
+        );
+        assert_eq!(
+            world.pick_facility(&graph, graph.nodes[world.destination().host_node].position),
+            Some(dst)
+        );
+    }
+
+    #[test]
     fn shortest_path_distance_field_matches_4x4_manhattan_grid() {
-        let graph = RoadGraph::new_grid(4, 4, 95.0, 2);
+        let graph = RoadGraph::new_grid(4, 4, 95.0, 1);
         let world = LogisticsWorld::new_farm_and_market(&graph);
-        // On a 4x4 grid, Node #00 (0,0) to Node #15 (3,3) is exactly 6 hops.
         assert_eq!(world.destination().distances_to_host[0], 6);
         assert_eq!(world.destination().distances_to_host[15], 0);
         assert_eq!(world.source().distances_to_host[15], 6);

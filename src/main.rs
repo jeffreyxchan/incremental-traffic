@@ -9,6 +9,7 @@
 //! - True GPU instanced rendering (<= 3 world draw calls per frame)
 
 mod logistics;
+mod node_menu;
 mod renderer;
 mod road_graph;
 mod settings;
@@ -16,7 +17,10 @@ mod vehicle;
 
 use macroquad::prelude::*;
 
-use logistics::{FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS};
+use logistics::{
+    FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS, DELIVERY_RATE_WINDOW_SECONDS,
+};
+use node_menu::{NodeMenu, NodeMenuOutcome};
 use renderer::InstancedWorldRenderer;
 use road_graph::{NodeId, RoadGraph};
 use settings::{GameSettings, SettingsMenu, HUD_BUTTON_WIDTH};
@@ -301,6 +305,7 @@ fn draw_hud(
     paused: bool,
     time_scale: f32,
     hovered_node: Option<NodeId>,
+    hovered_facility: Option<FacilityId>,
 ) {
     let stats = renderer.last_stats;
     let avg_kmh = sim.average_speed() * 3.6;
@@ -318,7 +323,8 @@ fn draw_hud(
     let panel_x = 14.0;
     let panel_y = 14.0;
     let panel_w = 344.0;
-    let panel_h = if hovered_node.is_some() { 154.0 } else { 132.0 };
+    let has_hover_hint = hovered_facility.is_some() || hovered_node.is_some();
+    let panel_h = if has_hover_hint { 154.0 } else { 132.0 };
     draw_rectangle(
         panel_x,
         panel_y,
@@ -399,7 +405,20 @@ fn draw_hud(
         muted_color,
     );
 
-    if let Some(node_id) = hovered_node {
+    if let Some(fid) = hovered_facility {
+        let fac = &logistics.facilities[fid];
+        let col = match fac.kind {
+            FacilityKind::Source => farm_color,
+            FacilityKind::Destination => market_color,
+        };
+        draw_text(
+            &format!("{}  (Click to open menu)", fac.name),
+            panel_x + 12.0,
+            panel_y + 138.0,
+            16.0,
+            col,
+        );
+    } else if let Some(node_id) = hovered_node {
         let node = &graph.nodes[node_id];
         draw_text(
             &format!(
@@ -414,13 +433,14 @@ fn draw_hud(
         );
     }
 
-    // --- Top-Right Supply Chain & Bay Logistics Card ---
+    // --- Top-Right Delivery Rate & Supply Chain Card ---
     let farm = logistics.source();
     let market = logistics.destination();
     let trucks = sim.truck_summary();
+    let rate = logistics.delivery_rate;
 
-    let log_w = 342.0;
-    let log_h = 198.0;
+    let log_w = 356.0;
+    let log_h = 266.0;
     let log_x = (screen_width() - log_w - 14.0).max(panel_x + panel_w + 10.0);
     let log_y = 14.0;
     if log_x + log_w <= screen_width() + 2.0 {
@@ -429,7 +449,7 @@ fn draw_hud(
             log_y,
             log_w,
             log_h,
-            Color::new(0.05, 0.07, 0.10, 0.86),
+            Color::new(0.05, 0.07, 0.10, 0.88),
         );
         draw_rectangle_lines(
             log_x,
@@ -440,12 +460,71 @@ fn draw_hud(
             Color::new(0.24, 0.34, 0.46, 0.85),
         );
 
+        // Header + Funds readout
         draw_text(
             "CIRCLE SUPPLY CHAIN",
             log_x + 12.0,
             log_y + 24.0,
-            18.0,
+            17.0,
             title_color,
+        );
+        let funds_str = format!("${}", logistics.credits);
+        let funds_dims = measure_text(&funds_str, None, 18, 1.0);
+        draw_text(
+            &funds_str,
+            log_x + log_w - funds_dims.width - 12.0,
+            log_y + 24.0,
+            18.0,
+            farm_color,
+        );
+
+        // Highlighted 10-second Delivery Rate box (Circles / min)
+        let rate_box = Rect::new(log_x + 10.0, log_y + 34.0, log_w - 20.0, 56.0);
+        draw_rectangle(
+            rate_box.x,
+            rate_box.y,
+            rate_box.w,
+            rate_box.h,
+            Color::new(0.09, 0.125, 0.18, 0.95),
+        );
+        draw_rectangle_lines(
+            rate_box.x,
+            rate_box.y,
+            rate_box.w,
+            rate_box.h,
+            1.0,
+            Color::new(0.98, 0.76, 0.24, 0.55),
+        );
+        draw_text(
+            &format!("Delivery Rate: {:.1} circles/min", rate.circles_per_minute),
+            rate_box.x + 10.0,
+            rate_box.y + 21.0,
+            17.0,
+            market_color,
+        );
+        draw_text(
+            &format!(
+                "{:.0}s calc in {:.1}s  |  Current window: {}",
+                DELIVERY_RATE_WINDOW_SECONDS,
+                rate.seconds_until_next_calc(),
+                rate.current_window_count
+            ),
+            rate_box.x + 10.0,
+            rate_box.y + 39.0,
+            13.5,
+            muted_color,
+        );
+        // 10s sampling window progress track
+        let prog_x = rate_box.x + 10.0;
+        let prog_y = rate_box.y + 46.0;
+        let prog_w = rate_box.w - 20.0;
+        draw_rectangle(prog_x, prog_y, prog_w, 4.0, Color::new(0.14, 0.19, 0.27, 1.0));
+        draw_rectangle(
+            prog_x,
+            prog_y,
+            (prog_w * rate.window_progress()).max(2.0),
+            4.0,
+            market_color,
         );
 
         // Source (Farm)
@@ -457,7 +536,7 @@ fn draw_hud(
                 farm.commodity.label()
             ),
             log_x + 12.0,
-            log_y + 48.0,
+            log_y + 110.0,
             15.0,
             farm_color,
         );
@@ -471,21 +550,22 @@ fn draw_hud(
                 farm.bays.len()
             ),
             log_x + 12.0,
-            log_y + 68.0,
+            log_y + 130.0,
             15.0,
             muted_color,
         );
 
-        // Destination (Market)
+        // Destination (Market — accepts immediately, no storage)
         draw_text(
             &format!(
-                "{} (#{:02}) - Wants: {}",
+                "{} (#{:02}) - Accepts: {} (${}/ea)",
                 market.name,
                 market.host_node,
-                market.commodity.label()
+                market.commodity.label(),
+                logistics.payout_per_circle
             ),
             log_x + 12.0,
-            log_y + 96.0,
+            log_y + 158.0,
             15.0,
             market_color,
         );
@@ -498,116 +578,143 @@ fn draw_hud(
                 trucks.total_round_trips
             ),
             log_x + 12.0,
-            log_y + 116.0,
+            log_y + 178.0,
             15.0,
             muted_color,
         );
 
-        // Truck Fleet & Live Single-Truck Inspector
+        // Truck Fleet & Single/Multi-Truck Telemetry
         draw_text(
             &format!(
                 "TRUCKS: {}  (Max {} | {:.0}s Timeout)",
                 trucks.total_trucks, TRUCK_MAX_LOAD, BAY_TIMEOUT_SECONDS
             ),
             log_x + 12.0,
-            log_y + 144.0,
-            16.0,
+            log_y + 206.0,
+            15.5,
             accent_color,
         );
-        if let Some(truck) = sim.vehicles.iter().find_map(|v| v.as_truck()) {
-            let (phase_label, timer_label, status_color) = match truck.phase {
-                TruckPhase::HeadingToSource => (
-                    "Driving -> Farm",
-                    format!("Cargo: {}/{}", truck.cargo, truck.max_load),
-                    muted_color,
-                ),
-                TruckPhase::LoadingAtSource {
-                    bay_index,
-                    wait_timer,
-                    ..
-                } => (
-                    "Loading at Farm",
-                    format!(
-                        "Bay #{} | {:.1}s/{:.0}s | Load {}/{}",
-                        bay_index + 1,
-                        wait_timer,
-                        BAY_TIMEOUT_SECONDS,
-                        truck.cargo,
-                        truck.max_load
+        if trucks.total_trucks == 1 {
+            if let Some(truck) = sim.vehicles.iter().find_map(|v| v.as_truck()) {
+                let (phase_label, timer_label, status_color) = match truck.phase {
+                    TruckPhase::HeadingToSource => (
+                        "Driving -> Farm",
+                        format!("Cargo: {}/{}", truck.cargo, truck.max_load),
+                        muted_color,
                     ),
-                    farm_color,
-                ),
-                TruckPhase::HeadingToDestination => (
-                    "Driving -> Market",
-                    format!("Cargo: {}/{}", truck.cargo, truck.max_load),
-                    market_color,
-                ),
-                TruckPhase::UnloadingAtDestination {
-                    bay_index,
-                    wait_timer,
-                    arrived_empty,
-                    ..
-                } => {
-                    if arrived_empty {
-                        (
-                            "Empty Wait at Market",
-                            format!(
-                                "Bay #{} | {:.1}s/{:.0}s | Empty",
-                                bay_index + 1,
-                                wait_timer,
-                                BAY_TIMEOUT_SECONDS
-                            ),
-                            wait_color,
-                        )
-                    } else {
-                        (
-                            "Unloading at Market",
-                            format!(
-                                "Bay #{} | Cargo Left: {}/{}",
-                                bay_index + 1,
-                                truck.cargo,
-                                truck.max_load
-                            ),
-                            market_color,
-                        )
+                    TruckPhase::LoadingAtSource {
+                        bay_index,
+                        wait_timer,
+                        ..
+                    } => (
+                        "Loading at Farm",
+                        format!(
+                            "Bay #{} | {:.1}s/{:.0}s | Load {}/{}",
+                            bay_index + 1,
+                            wait_timer,
+                            BAY_TIMEOUT_SECONDS,
+                            truck.cargo,
+                            truck.max_load
+                        ),
+                        farm_color,
+                    ),
+                    TruckPhase::HeadingToDestination => (
+                        "Driving -> Market",
+                        format!("Cargo: {}/{}", truck.cargo, truck.max_load),
+                        market_color,
+                    ),
+                    TruckPhase::UnloadingAtDestination {
+                        bay_index,
+                        wait_timer,
+                        arrived_empty,
+                        ..
+                    } => {
+                        if arrived_empty {
+                            (
+                                "Empty Wait at Market",
+                                format!(
+                                    "Bay #{} | {:.1}s/{:.0}s | Empty",
+                                    bay_index + 1,
+                                    wait_timer,
+                                    BAY_TIMEOUT_SECONDS
+                                ),
+                                wait_color,
+                            )
+                        } else {
+                            (
+                                "Unloading at Market",
+                                format!(
+                                    "Bay #{} | Cargo Left: {}/{}",
+                                    bay_index + 1,
+                                    truck.cargo,
+                                    truck.max_load
+                                ),
+                                market_color,
+                            )
+                        }
                     }
-                }
-                TruckPhase::WaitingToDispatch {
-                    next_phase_to_dest, ..
-                } => (
-                    if next_phase_to_dest {
-                        "Dispatching -> Market"
-                    } else {
-                        "Dispatching -> Farm"
-                    },
-                    format!("Cargo: {}/{}", truck.cargo, truck.max_load),
-                    accent_color,
+                    TruckPhase::WaitingToDispatch {
+                        next_phase_to_dest, ..
+                    } => (
+                        if next_phase_to_dest {
+                            "Dispatching -> Market"
+                        } else {
+                            "Dispatching -> Farm"
+                        },
+                        format!("Cargo: {}/{}", truck.cargo, truck.max_load),
+                        accent_color,
+                    ),
+                };
+                draw_text(
+                    &format!("Truck #1: {}", phase_label),
+                    log_x + 12.0,
+                    log_y + 228.0,
+                    15.0,
+                    status_color,
+                );
+                draw_text(
+                    &timer_label,
+                    log_x + 12.0,
+                    log_y + 248.0,
+                    15.0,
+                    muted_color,
+                );
+            }
+        } else {
+            draw_text(
+                &format!(
+                    "To Farm: {}  Loading: {}  To Mkt: {}",
+                    trucks.to_source, trucks.loading, trucks.to_dest
                 ),
-            };
-            draw_text(
-                &format!("Truck #1: {}", phase_label),
                 log_x + 12.0,
-                log_y + 164.0,
-                15.0,
-                status_color,
-            );
-            draw_text(
-                &timer_label,
-                log_x + 12.0,
-                log_y + 184.0,
+                log_y + 228.0,
                 15.0,
                 muted_color,
+            );
+            draw_text(
+                &format!(
+                    "Unloading: {}  Empty Wait: {}  Cargo: {}",
+                    trucks.unloading, trucks.waiting_empty, trucks.cargo_in_transit
+                ),
+                log_x + 12.0,
+                log_y + 248.0,
+                15.0,
+                if trucks.waiting_empty > 0 {
+                    wait_color
+                } else {
+                    muted_color
+                },
             );
         }
     }
 
     // --- Bottom Compact Controls Bar ---
-    let controls_text = "WASD/Drag: Pan | Wheel: Zoom | Click Node: Rule | Space: Pause | 1-3: Speed | P: Farm | X: Clear | R: Reset | Esc: Settings";
-    let text_dims = measure_text(controls_text, None, 15, 1.0);
+    let controls_text = "Click Farm/Market: Node Menu | Click Road Node: Rule | WASD/Drag: Pan | 1-3: Speed | P: Farm | X: Clear | Esc: Settings";
+    let text_dims = measure_text(controls_text, None, 14, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
     let max_bar_w = (screen_width() - HUD_BUTTON_WIDTH - 36.0).max(120.0);
-    let bar_w = (text_dims.width + 24.0).min(max_bar_w);
+    let bar_w = (text_dims.width + 22.0).min(max_bar_w);
     draw_rectangle(14.0, bar_y, bar_w, bar_h, Color::new(0.05, 0.07, 0.10, 0.82));
     draw_rectangle_lines(
         14.0,
@@ -617,7 +724,7 @@ fn draw_hud(
         1.0,
         Color::new(0.24, 0.34, 0.46, 0.65),
     );
-    draw_text(controls_text, 26.0, bar_y + 19.0, 15.0, muted_color);
+    draw_text(controls_text, 25.0, bar_y + 19.0, 14.0, muted_color);
 }
 
 #[macroquad::main(window_conf)]
@@ -630,7 +737,7 @@ async fn main() {
         LANES_PER_DIRECTION,
     );
     let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
-    let default_farm_rate = logistics.source().production_rate;
+    let mut paused_farm_rate: Option<f32> = None;
     let mut sim = TrafficSimulation::new(SIMULATION_SEED);
     sim.spawn_mixed_fleet(
         &graph,
@@ -647,10 +754,11 @@ async fn main() {
         InstancedWorldRenderer::new(ctx)
     };
 
-    // 3. Configure camera, settings, & deterministic fixed-timestep simulation state.
+    // 3. Configure camera, popups, settings, & deterministic fixed-timestep simulation state.
     let mut camera_rig = CameraRig::fit_graph(&graph);
     let mut settings = GameSettings::default();
     let mut settings_menu = SettingsMenu::new();
+    let mut node_menu = NodeMenu::new();
     let mut accumulator = 0.0f32;
     let mut user_paused = false;
     let mut time_scale = 1.0f32;
@@ -658,15 +766,34 @@ async fn main() {
     loop {
         let frame_dt = get_frame_time().min(MAX_FRAME_DT);
 
-        // Settings popup (pauses simulation while open; resumes when dismissed)
-        let settings_outcome = settings_menu.update(&mut settings);
+        // Coordinate Settings modal (top priority, pauses sim) vs Source/Destination Node Menu.
+        let mut node_outcome = NodeMenuOutcome::default();
+        let settings_outcome = if settings_menu.is_open {
+            settings_menu.update(&mut settings)
+        } else if node_menu.is_open() {
+            node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
+            if node_outcome.consumed_escape || node_outcome.is_open {
+                settings::SettingsFrameOutcome::default()
+            } else {
+                // Node popup just closed via outside click; check if that click hit the Settings button.
+                settings_menu.update(&mut settings)
+            }
+        } else {
+            settings_menu.update(&mut settings)
+        };
+
         if settings_outcome.just_opened {
+            node_menu.dismiss();
             camera_rig.cancel_drag();
         }
 
-        let mut hovered_node = None;
+        let ui_consumes_world =
+            settings_outcome.consumes_world_input || node_outcome.consumes_world_input;
 
-        if !settings_outcome.consumes_world_input {
+        let mut hovered_node = None;
+        let mut hovered_facility = None;
+
+        if !ui_consumes_world {
             // Simulation playback & logistics verification hotkeys
             if is_key_pressed(KeyCode::Space) {
                 user_paused = !user_paused;
@@ -686,11 +813,12 @@ async fn main() {
             if is_key_pressed(KeyCode::P) {
                 let src = logistics.source_id;
                 let farm = &mut logistics.facilities[src];
-                farm.production_rate = if farm.production_rate > 0.0 {
-                    0.0
+                if let Some(saved_rate) = paused_farm_rate.take() {
+                    farm.production_rate += saved_rate;
                 } else {
-                    default_farm_rate
-                };
+                    paused_farm_rate = Some(farm.production_rate);
+                    farm.production_rate = 0.0;
+                }
             }
             if is_key_pressed(KeyCode::X) {
                 let src = logistics.source_id;
@@ -698,14 +826,20 @@ async fn main() {
                 logistics.facilities[src].production_accum = 0.0;
             }
 
-            // Camera pan/zoom & intersection rule click-to-cycle
+            // Camera pan/zoom, Source/Destination node menu click, & intersection rule click-to-cycle
             let clicked_world = camera_rig.update(frame_dt, &graph, settings.scroll_sensitivity);
             let camera = camera_rig.to_camera2d();
             let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
-            hovered_node = graph.pick_intersection(mouse_world);
+            hovered_facility = logistics.pick_facility(&graph, mouse_world);
+            if hovered_facility.is_none() {
+                hovered_node = graph.pick_intersection(mouse_world);
+            }
 
             if let Some(click_pos) = clicked_world {
-                if let Some(node_id) = graph.pick_intersection(click_pos) {
+                if let Some(fid) = logistics.pick_facility(&graph, click_pos) {
+                    camera_rig.cancel_drag();
+                    node_menu.open(fid);
+                } else if let Some(node_id) = graph.pick_intersection(click_pos) {
                     graph.cycle_intersection_rule(node_id);
                 }
             }
@@ -713,6 +847,7 @@ async fn main() {
 
         let effective_paused = user_paused || settings_outcome.is_open;
         let camera = camera_rig.to_camera2d();
+        let highlighted_facility = node_menu.open_facility.or(hovered_facility);
 
         // Deterministic fixed-timestep traffic & logistics simulation update
         if !effective_paused {
@@ -740,10 +875,11 @@ async fn main() {
                 &logistics,
                 &sim,
                 hovered_node,
+                highlighted_facility,
             );
         }
 
-        // Screen-space facility badges, HUD telemetry, & settings popup rendered via Macroquad UI layer.
+        // Screen-space facility badges, HUD telemetry, node popup, & settings modal.
         set_default_camera();
         draw_world_labels(&camera, &logistics);
         draw_hud(
@@ -754,7 +890,9 @@ async fn main() {
             effective_paused,
             time_scale,
             hovered_node,
+            hovered_facility,
         );
+        node_menu.draw(&logistics, &sim);
         settings_menu.draw(&settings);
 
         next_frame().await;

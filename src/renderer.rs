@@ -18,7 +18,7 @@ use macroquad::miniquad::{
     VertexFormat, VertexStep,
 };
 
-use crate::logistics::{BayActivity, FacilityKind, LogisticsWorld};
+use crate::logistics::{BayActivity, FacilityId, FacilityKind, LogisticsWorld};
 use crate::road_graph::{LightPhase, NodeId, RoadGraph, SignalAxis, TrafficRule};
 use crate::vehicle::TrafficSimulation;
 
@@ -271,13 +271,14 @@ impl InstancedWorldRenderer {
         logistics: &LogisticsWorld,
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
+        highlighted_facility: Option<FacilityId>,
     ) {
         if self.cached_revision != graph.geometry_revision {
             self.rebuild_static_layers(ctx, graph, logistics);
             self.cached_revision = graph.geometry_revision;
         }
 
-        self.rebuild_dynamic_layer(ctx, graph, logistics, sim, hovered_node);
+        self.rebuild_dynamic_layer(ctx, graph, logistics, sim, hovered_node, highlighted_facility);
 
         let uniforms = shader::Uniforms {
             view_proj: camera.matrix().to_cols_array(),
@@ -445,26 +446,19 @@ impl InstancedWorldRenderer {
                     ));
                 }
                 FacilityKind::Destination => {
-                    // Warm amber-burgundy Market depot pad
+                    // Warm amber-burgundy Market depot pad (accepts circles directly; no storage yard)
                     self.grid_layer.cpu_staging.push(QuadInstance::tile(
                         center,
                         Vec2::splat(size),
                         [0.215, 0.132, 0.156, 1.0],
                         0.95,
                     ));
-                    // Upper-left "Wants Circle" emblem pad
+                    // Open commercial receiving plaza centered above the unloading bays
                     self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(-17.5, -9.0),
-                        Vec2::new(29.0, 42.0),
-                        [0.275, 0.168, 0.182, 1.0],
+                        center + Vec2::new(0.0, -9.0),
+                        Vec2::new(size - 10.0, 42.0),
+                        [0.265, 0.162, 0.178, 1.0],
                         0.55,
-                    ));
-                    // Upper-right delivered goods receiving deck
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(16.0, -9.0),
-                        Vec2::new(32.0, 42.0),
-                        [0.150, 0.105, 0.125, 1.0],
-                        0.50,
                     ));
                     // South unloading-bay asphalt apron
                     self.grid_layer.cpu_staging.push(QuadInstance::tile(
@@ -709,11 +703,36 @@ impl InstancedWorldRenderer {
         logistics: &LogisticsWorld,
         sim: &TrafficSimulation,
         hovered_node: Option<NodeId>,
+        highlighted_facility: Option<FacilityId>,
     ) {
         self.dynamic_layer.cpu_staging.clear();
 
-        // 1. Optional hover ring around the intersection under the mouse cursor.
-        if let Some(node_id) = hovered_node {
+        // 1. Optional hover/selection highlight for a Source/Destination facility or road intersection.
+        if let Some(fid) = highlighted_facility {
+            if let Some(fac) = logistics.facilities.get(fid) {
+                let hl_col = match fac.kind {
+                    FacilityKind::Source => [0.30, 0.96, 0.58, 0.20],
+                    FacilityKind::Destination => [0.98, 0.76, 0.24, 0.20],
+                };
+                let ring_col = match fac.kind {
+                    FacilityKind::Source => [0.30, 0.96, 0.58, 0.88],
+                    FacilityKind::Destination => [0.98, 0.76, 0.24, 0.88],
+                };
+                self.dynamic_layer.cpu_staging.push(QuadInstance::tile(
+                    fac.block_center,
+                    Vec2::splat(fac.block_size + 2.5),
+                    hl_col,
+                    1.0,
+                ));
+                let host = &graph.nodes[fac.host_node];
+                self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                    host.position,
+                    host.radius * 2.55,
+                    ring_col,
+                    1.0,
+                ));
+            }
+        } else if let Some(node_id) = hovered_node {
             if let Some(node) = graph.nodes.get(node_id) {
                 self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                     node.position,
@@ -749,7 +768,7 @@ impl InstancedWorldRenderer {
             }
         }
 
-        // 3. Live Farm & Market emblems, Circle inventory/delivered pips, and bay progress bars.
+        // 3. Live Farm & Market emblems, Farm inventory pips, and bay progress bars.
         for facility in &logistics.facilities {
             let center = facility.block_center;
             let pulse = facility.activity_pulse;
@@ -771,57 +790,49 @@ impl InstancedWorldRenderer {
                         0.0,
                     ));
 
-                    // Live Circle inventory pips (4 cols x 6 rows = up to 24 circles)
-                    let grid_origin = center + Vec2::new(6.4, -7.2);
-                    for i in 0..facility.inventory.min(24) {
-                        let col = (i % 4) as f32;
-                        let row = (i / 4) as f32;
-                        let pip_pos = grid_origin + Vec2::new(col * 6.4, row * 6.2);
+                    // Live Circle inventory pips (adapts cleanly up to 48 when storage is upgraded)
+                    let cols: u32 = if facility.max_inventory > 24 { 6 } else { 4 };
+                    let (dx, dy, diam, start_x, start_y) = if cols == 6 {
+                        (4.6, 4.7, 3.2, 4.5, -7.8)
+                    } else {
+                        (6.4, 6.2, 4.2, 6.4, -7.2)
+                    };
+                    let grid_origin = center + Vec2::new(start_x, start_y);
+                    for i in 0..facility.inventory.min(48) {
+                        let col = (i % cols) as f32;
+                        let row = (i / cols) as f32;
+                        let pip_pos = grid_origin + Vec2::new(col * dx, row * dy);
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             pip_pos,
-                            4.2,
+                            diam,
                             [0.32, 0.98, 0.60, 0.98],
                             0.0,
                         ));
                     }
                 }
                 FacilityKind::Destination => {
-                    // Market "Wants Circle" emblem (bold golden circle ring + delivery pulse disc)
-                    let emblem_pos = center + Vec2::new(-17.5, -9.0);
+                    // Market "Accepts Circle" emblem centered on the open plaza (no local storage)
+                    let emblem_pos = center + Vec2::new(0.0, -9.0);
                     if pulse > 0.02 {
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             emblem_pos,
-                            14.5 + pulse * 4.5,
-                            [0.98, 0.80, 0.28, pulse * 0.55],
-                            0.0,
+                            24.0 + pulse * 10.0,
+                            [0.98, 0.80, 0.28, pulse * 0.60],
+                            1.0,
                         ));
                     }
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        17.5,
+                        24.0,
                         [0.98, 0.74, 0.22, 0.96],
                         1.0,
                     ));
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        8.5,
-                        [0.98, 0.82, 0.36, 0.35 + pulse * 0.55],
+                        12.0,
+                        [0.98, 0.82, 0.36, 0.30 + pulse * 0.60],
                         0.0,
                     ));
-
-                    // Visual dock buffer of recently delivered golden Circle pips
-                    let grid_origin = center + Vec2::new(6.4, -24.5);
-                    for i in 0..facility.inventory.min(24) {
-                        let col = (i % 4) as f32;
-                        let row = (i / 4) as f32;
-                        let pip_pos = grid_origin + Vec2::new(col * 6.4, row * 6.2);
-                        self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
-                            pip_pos,
-                            4.2,
-                            [0.98, 0.76, 0.24, 0.95],
-                            0.0,
-                        ));
-                    }
                 }
             }
 
