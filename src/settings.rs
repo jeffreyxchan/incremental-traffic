@@ -1,10 +1,12 @@
 //! Settings menu popup state, multi-tab layout, and interactive Controls & Cheats UI.
 
+use macroquad::miniquad;
 use macroquad::prelude::*;
 
 use crate::logistics::{
-    DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED, DEFAULT_STORAGE_CAPACITIES,
-    MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
+    DEFAULT_BASE_LOADING_SPEED, DEFAULT_BASE_UNLOADING_SPEED, DEFAULT_PRODUCTION_SPEEDS,
+    DEFAULT_STORAGE_CAPACITIES, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED,
+    MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
 
 /// Minimum configurable mouse scroll zoom sensitivity multiplier.
@@ -17,6 +19,10 @@ pub const DEFAULT_SCROLL_SENSITIVITY: f32 = 1.00;
 const SENSITIVITY_STEP: f32 = 0.10;
 /// Step delta applied by the `-` / `+` buttons on loading/unloading speed sliders.
 const TRANSFER_SPEED_STEP: f32 = 0.10;
+/// Fine step delta applied by `-` / `+` on Farm item generation speed cells (items/sec).
+const PRODUCTION_SPEED_FINE_STEP: f32 = 0.05;
+/// Coarse step delta applied by `-0.5` / `+0.5` on Farm item generation speed cells (items/sec).
+const PRODUCTION_SPEED_COARSE_STEP: f32 = 0.50;
 /// Width of the HUD Settings button aligned in the bottom-right corner.
 pub const HUD_BUTTON_WIDTH: f32 = 132.0;
 
@@ -34,6 +40,8 @@ pub struct GameSettings {
     pub cheat_money_key: KeyCode,
     /// Configurable Farm storage capacities for upgrade levels 1 through 4.
     pub storage_capacities: [u32; 4],
+    /// Configurable Farm item generation speeds (items/sec) for upgrade levels 1 through 4.
+    pub production_speeds: [f32; 4],
     /// Configurable base Farm bay loading speed (circles/sec).
     pub base_loading_speed: f32,
     /// Configurable base Market bay unloading speed (circles/sec).
@@ -46,6 +54,7 @@ impl Default for GameSettings {
             scroll_sensitivity: DEFAULT_SCROLL_SENSITIVITY,
             cheat_money_key: DEFAULT_CHEAT_MONEY_KEY,
             storage_capacities: DEFAULT_STORAGE_CAPACITIES,
+            production_speeds: DEFAULT_PRODUCTION_SPEEDS,
             base_loading_speed: DEFAULT_BASE_LOADING_SPEED,
             base_unloading_speed: DEFAULT_BASE_UNLOADING_SPEED,
         }
@@ -92,6 +101,25 @@ impl GameSettings {
         }
     }
 
+    pub fn set_production_speed(&mut self, level_idx: usize, value: f32) {
+        if let Some(slot) = self.production_speeds.get_mut(level_idx) {
+            let safe = if value.is_finite() {
+                value
+            } else {
+                MIN_PRODUCTION_SPEED
+            };
+            *slot = safe.clamp(MIN_PRODUCTION_SPEED, MAX_PRODUCTION_SPEED);
+        }
+    }
+
+    pub fn adjust_production_speed(&mut self, level_idx: usize, delta: f32) {
+        if let Some(&current) = self.production_speeds.get(level_idx) {
+            let raw = current + delta;
+            let snapped = (raw * 20.0).round() / 20.0;
+            self.set_production_speed(level_idx, snapped);
+        }
+    }
+
     pub fn set_base_loading_speed(&mut self, value: f32) {
         self.base_loading_speed = value.clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
     }
@@ -115,6 +143,7 @@ impl GameSettings {
     pub fn reset_cheats(&mut self) {
         self.cheat_money_key = DEFAULT_CHEAT_MONEY_KEY;
         self.storage_capacities = DEFAULT_STORAGE_CAPACITIES;
+        self.production_speeds = DEFAULT_PRODUCTION_SPEEDS;
         self.base_loading_speed = DEFAULT_BASE_LOADING_SPEED;
         self.base_unloading_speed = DEFAULT_BASE_UNLOADING_SPEED;
     }
@@ -123,6 +152,11 @@ impl GameSettings {
     pub fn is_cheats_default(&self) -> bool {
         self.cheat_money_key == DEFAULT_CHEAT_MONEY_KEY
             && self.storage_capacities == DEFAULT_STORAGE_CAPACITIES
+            && self
+                .production_speeds
+                .iter()
+                .zip(DEFAULT_PRODUCTION_SPEEDS.iter())
+                .all(|(a, b)| (a - b).abs() < 0.005)
             && (self.base_loading_speed - DEFAULT_BASE_LOADING_SPEED).abs() < 0.005
             && (self.base_unloading_speed - DEFAULT_BASE_UNLOADING_SPEED).abs() < 0.005
     }
@@ -172,6 +206,16 @@ struct StorageLevelLayout {
     add5_button: Rect,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProductionLevelLayout {
+    cell: Rect,
+    sub_half_button: Rect,
+    sub_step_button: Rect,
+    value_box: Rect,
+    add_step_button: Rect,
+    add_half_button: Rect,
+}
+
 /// Screen-space geometry for the HUD button and centered popup rectangle.
 #[derive(Clone, Copy, Debug)]
 struct PopupLayout {
@@ -189,6 +233,12 @@ struct PopupLayout {
     plus_button: Rect,
     slider_track: Rect,
     slider_hit: Rect,
+    // Cheats tab viewport & scrollbar
+    cheats_viewport: Rect,
+    cheats_max_scroll: f32,
+    scrollbar_track: Rect,
+    scrollbar_hit: Rect,
+    scrollbar_thumb: Rect,
     // Cheats tab: Give Money
     money_card: Rect,
     give_money_button: Rect,
@@ -196,6 +246,9 @@ struct PopupLayout {
     // Cheats tab: Farm Storage Capacity (Levels 1-4)
     storage_card: Rect,
     storage_levels: [StorageLevelLayout; 4],
+    // Cheats tab: Item Generation Speed (Levels 1-4)
+    production_card: Rect,
+    production_levels: [ProductionLevelLayout; 4],
     // Cheats tab: Bay Loading & Unloading Speed
     speed_card: Rect,
     loading_minus_button: Rect,
@@ -219,6 +272,7 @@ enum ActiveSlider {
 enum HeldStepper {
     ScrollSensitivity(i8),
     Storage { level_idx: usize, delta: i32 },
+    Production { level_idx: usize, step_hundredths: i32 },
     LoadingSpeed(i8),
     UnloadingSpeed(i8),
 }
@@ -231,6 +285,8 @@ pub struct SettingsMenu {
     active_slider: Option<ActiveSlider>,
     held_stepper: Option<(HeldStepper, f32, f32)>,
     listening_for_money_key: bool,
+    cheats_scroll: f32,
+    scrollbar_drag: Option<f32>,
 }
 
 impl Default for SettingsMenu {
@@ -247,6 +303,8 @@ impl SettingsMenu {
             active_slider: None,
             held_stepper: None,
             listening_for_money_key: false,
+            cheats_scroll: 0.0,
+            scrollbar_drag: None,
         }
     }
 
@@ -255,6 +313,8 @@ impl SettingsMenu {
         self.active_slider = None;
         self.held_stepper = None;
         self.listening_for_money_key = false;
+        self.cheats_scroll = 0.0;
+        self.scrollbar_drag = None;
     }
 
     pub fn dismiss(&mut self) {
@@ -262,6 +322,8 @@ impl SettingsMenu {
         self.active_slider = None;
         self.held_stepper = None;
         self.listening_for_money_key = false;
+        self.cheats_scroll = 0.0;
+        self.scrollbar_drag = None;
     }
 
     #[allow(dead_code)]
@@ -279,6 +341,7 @@ impl SettingsMenu {
             self.active_slider = None;
             self.held_stepper = None;
             self.listening_for_money_key = false;
+            self.scrollbar_drag = None;
         }
     }
 
@@ -311,7 +374,8 @@ impl SettingsMenu {
     ) -> SettingsFrameOutcome {
         let sw = screen_width();
         let sh = screen_height();
-        let layout = compute_layout(sw, sh);
+        let mut layout = compute_layout(sw, sh, self.cheats_scroll);
+        self.cheats_scroll = self.cheats_scroll.clamp(0.0, layout.cheats_max_scroll);
         let mouse = Vec2::from(mouse_position());
         let left_pressed = is_mouse_button_pressed(MouseButton::Left);
         let left_down = is_mouse_button_down(MouseButton::Left);
@@ -378,10 +442,35 @@ impl SettingsMenu {
             };
         }
 
-        // Popup is currently open: handle slider drag & hold-to-repeat stepper releases first.
+        // Popup is currently open: handle slider/scrollbar drags & stepper releases first.
         if !left_down {
             self.active_slider = None;
             self.held_stepper = None;
+            self.scrollbar_drag = None;
+        }
+
+        if let Some(grab_offset) = self.scrollbar_drag {
+            if left_down && layout.cheats_max_scroll > 0.0 {
+                let track_span = (layout.scrollbar_track.h - layout.scrollbar_thumb.h).max(1.0);
+                let thumb_top = mouse.y - grab_offset;
+                let t = ((thumb_top - layout.scrollbar_track.y) / track_span).clamp(0.0, 1.0);
+                self.cheats_scroll = t * layout.cheats_max_scroll;
+                layout = compute_layout(sw, sh, self.cheats_scroll);
+            }
+        }
+
+        if self.active_tab == SettingsTab::Cheats
+            && layout.cheats_max_scroll > 0.0
+            && self.active_slider.is_none()
+            && self.scrollbar_drag.is_none()
+        {
+            let (_, wheel_y) = mouse_wheel();
+            if wheel_y.abs() > 0.001 && layout.popup.contains(mouse) {
+                let notches = (wheel_y / cheats_wheel_platform_divisor().max(1e-3)).clamp(-4.0, 4.0);
+                self.cheats_scroll =
+                    (self.cheats_scroll - notches * 38.0).clamp(0.0, layout.cheats_max_scroll);
+                layout = compute_layout(sw, sh, self.cheats_scroll);
+            }
         }
 
         if let Some(slider) = self.active_slider {
@@ -415,7 +504,9 @@ impl SettingsMenu {
 
         if !left_pressed && left_down {
             if let Some((stepper, ref mut hold_t, ref mut repeat_t)) = self.held_stepper {
-                if stepper_rect(&layout, stepper).contains(mouse) {
+                let in_viewport = matches!(stepper, HeldStepper::ScrollSensitivity(_))
+                    || layout.cheats_viewport.contains(mouse);
+                if in_viewport && stepper_rect(&layout, stepper).contains(mouse) {
                     let dt = get_frame_time().min(0.1);
                     *hold_t += dt;
                     if *hold_t >= 0.35 {
@@ -499,65 +590,111 @@ impl SettingsMenu {
                     }
                 }
                 SettingsTab::Cheats => {
-                    if allow_cheats && layout.give_money_button.contains(mouse) {
-                        cheat_money_grant = cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
-                    } else if layout.rebind_money_key_button.contains(mouse) {
-                        self.listening_for_money_key = true;
-                    } else if layout.loading_minus_button.contains(mouse) {
-                        let stepper = HeldStepper::LoadingSpeed(-1);
-                        apply_stepper(settings, stepper);
-                        self.held_stepper = Some((stepper, 0.0, 0.0));
-                    } else if layout.loading_plus_button.contains(mouse) {
-                        let stepper = HeldStepper::LoadingSpeed(1);
-                        apply_stepper(settings, stepper);
-                        self.held_stepper = Some((stepper, 0.0, 0.0));
-                    } else if layout.loading_slider_hit.contains(mouse) {
-                        self.active_slider = Some(ActiveSlider::LoadingSpeed);
-                        let value = slider_x_to_range(
-                            mouse.x,
-                            layout.loading_slider_track,
-                            MIN_TRANSFER_SPEED,
-                            MAX_TRANSFER_SPEED,
-                        );
-                        settings.set_base_loading_speed(value);
-                    } else if layout.unloading_minus_button.contains(mouse) {
-                        let stepper = HeldStepper::UnloadingSpeed(-1);
-                        apply_stepper(settings, stepper);
-                        self.held_stepper = Some((stepper, 0.0, 0.0));
-                    } else if layout.unloading_plus_button.contains(mouse) {
-                        let stepper = HeldStepper::UnloadingSpeed(1);
-                        apply_stepper(settings, stepper);
-                        self.held_stepper = Some((stepper, 0.0, 0.0));
-                    } else if layout.unloading_slider_hit.contains(mouse) {
-                        self.active_slider = Some(ActiveSlider::UnloadingSpeed);
-                        let value = slider_x_to_range(
-                            mouse.x,
-                            layout.unloading_slider_track,
-                            MIN_TRANSFER_SPEED,
-                            MAX_TRANSFER_SPEED,
-                        );
-                        settings.set_base_unloading_speed(value);
-                    } else {
-                        for (level_idx, row) in layout.storage_levels.iter().enumerate() {
-                            let delta = if row.sub5_button.contains(mouse) {
-                                Some(-5)
-                            } else if row.sub1_button.contains(mouse) {
-                                Some(-1)
-                            } else if row.add1_button.contains(mouse) {
-                                Some(1)
-                            } else if row.add5_button.contains(mouse) {
-                                Some(5)
-                            } else {
-                                None
-                            };
-                            if let Some(d) = delta {
-                                let stepper = HeldStepper::Storage {
-                                    level_idx,
-                                    delta: d,
+                    let thumb_hit = Rect::new(
+                        layout.scrollbar_thumb.x - 4.0,
+                        layout.scrollbar_thumb.y,
+                        layout.scrollbar_thumb.w + 8.0,
+                        layout.scrollbar_thumb.h,
+                    );
+                    if layout.cheats_max_scroll > 0.0 && thumb_hit.contains(mouse) {
+                        self.scrollbar_drag = Some(mouse.y - layout.scrollbar_thumb.y);
+                    } else if layout.cheats_max_scroll > 0.0 && layout.scrollbar_hit.contains(mouse) {
+                        let track_span =
+                            (layout.scrollbar_track.h - layout.scrollbar_thumb.h).max(1.0);
+                        let thumb_top = mouse.y - layout.scrollbar_thumb.h * 0.5;
+                        let t = ((thumb_top - layout.scrollbar_track.y) / track_span).clamp(0.0, 1.0);
+                        self.cheats_scroll = t * layout.cheats_max_scroll;
+                        self.scrollbar_drag = Some(layout.scrollbar_thumb.h * 0.5);
+                    } else if layout.cheats_viewport.contains(mouse) {
+                        if layout.give_money_button.contains(mouse) {
+                            if allow_cheats {
+                                cheat_money_grant =
+                                    cheat_money_grant.saturating_add(CHEAT_MONEY_GRANT);
+                            }
+                        } else if layout.rebind_money_key_button.contains(mouse) {
+                            self.listening_for_money_key = true;
+                        } else if layout.loading_minus_button.contains(mouse) {
+                            let stepper = HeldStepper::LoadingSpeed(-1);
+                            apply_stepper(settings, stepper);
+                            self.held_stepper = Some((stepper, 0.0, 0.0));
+                        } else if layout.loading_plus_button.contains(mouse) {
+                            let stepper = HeldStepper::LoadingSpeed(1);
+                            apply_stepper(settings, stepper);
+                            self.held_stepper = Some((stepper, 0.0, 0.0));
+                        } else if layout.loading_slider_hit.contains(mouse) {
+                            self.active_slider = Some(ActiveSlider::LoadingSpeed);
+                            let value = slider_x_to_range(
+                                mouse.x,
+                                layout.loading_slider_track,
+                                MIN_TRANSFER_SPEED,
+                                MAX_TRANSFER_SPEED,
+                            );
+                            settings.set_base_loading_speed(value);
+                        } else if layout.unloading_minus_button.contains(mouse) {
+                            let stepper = HeldStepper::UnloadingSpeed(-1);
+                            apply_stepper(settings, stepper);
+                            self.held_stepper = Some((stepper, 0.0, 0.0));
+                        } else if layout.unloading_plus_button.contains(mouse) {
+                            let stepper = HeldStepper::UnloadingSpeed(1);
+                            apply_stepper(settings, stepper);
+                            self.held_stepper = Some((stepper, 0.0, 0.0));
+                        } else if layout.unloading_slider_hit.contains(mouse) {
+                            self.active_slider = Some(ActiveSlider::UnloadingSpeed);
+                            let value = slider_x_to_range(
+                                mouse.x,
+                                layout.unloading_slider_track,
+                                MIN_TRANSFER_SPEED,
+                                MAX_TRANSFER_SPEED,
+                            );
+                            settings.set_base_unloading_speed(value);
+                        } else {
+                            let mut handled = false;
+                            for (level_idx, row) in layout.storage_levels.iter().enumerate() {
+                                let delta = if row.sub5_button.contains(mouse) {
+                                    Some(-5)
+                                } else if row.sub1_button.contains(mouse) {
+                                    Some(-1)
+                                } else if row.add1_button.contains(mouse) {
+                                    Some(1)
+                                } else if row.add5_button.contains(mouse) {
+                                    Some(5)
+                                } else {
+                                    None
                                 };
-                                apply_stepper(settings, stepper);
-                                self.held_stepper = Some((stepper, 0.0, 0.0));
-                                break;
+                                if let Some(d) = delta {
+                                    let stepper = HeldStepper::Storage {
+                                        level_idx,
+                                        delta: d,
+                                    };
+                                    apply_stepper(settings, stepper);
+                                    self.held_stepper = Some((stepper, 0.0, 0.0));
+                                    handled = true;
+                                    break;
+                                }
+                            }
+                            if !handled {
+                                for (level_idx, row) in layout.production_levels.iter().enumerate() {
+                                    let step_hundredths = if row.sub_half_button.contains(mouse) {
+                                        Some(-50)
+                                    } else if row.sub_step_button.contains(mouse) {
+                                        Some(-5)
+                                    } else if row.add_step_button.contains(mouse) {
+                                        Some(5)
+                                    } else if row.add_half_button.contains(mouse) {
+                                        Some(50)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(step) = step_hundredths {
+                                        let stepper = HeldStepper::Production {
+                                            level_idx,
+                                            step_hundredths: step,
+                                        };
+                                        apply_stepper(settings, stepper);
+                                        self.held_stepper = Some((stepper, 0.0, 0.0));
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -590,7 +727,7 @@ impl SettingsMenu {
     ) {
         let sw = screen_width();
         let sh = screen_height();
-        let layout = compute_layout(sw, sh);
+        let layout = compute_layout(sw, sh, self.cheats_scroll);
         let mouse = Vec2::from(mouse_position());
 
         if show_hud_button {
@@ -1105,6 +1242,30 @@ impl SettingsMenu {
     ) {
         let emerald = Color::new(0.30, 0.96, 0.58, 1.0);
         let amber = Color::new(0.98, 0.76, 0.24, 1.0);
+        let content_mouse =
+            if layout.cheats_viewport.contains(mouse) && self.scrollbar_drag.is_none() {
+                mouse
+            } else {
+                Vec2::new(-10000.0, -10000.0)
+            };
+
+        let vp = layout.cheats_viewport;
+        {
+            let gl = unsafe { get_internal_gl() };
+            let (screen_w_px, screen_h_px) = miniquad::window::screen_size();
+            let scale_x = screen_w_px / screen_width().max(1.0);
+            let scale_y = screen_h_px / screen_height().max(1.0);
+            let sx0 = ((vp.x - 1.0) * scale_x).round().clamp(0.0, screen_w_px) as i32;
+            let sx1 = ((vp.x + vp.w + 1.0) * scale_x)
+                .round()
+                .clamp(0.0, screen_w_px) as i32;
+            let sy0 = (vp.y * scale_y).round().clamp(0.0, screen_h_px) as i32;
+            let sy1 = ((vp.y + vp.h) * scale_y)
+                .round()
+                .clamp(0.0, screen_h_px) as i32;
+            gl.quad_gl
+                .scissor(Some((sx0, sy0, (sx1 - sx0).max(0), (sy1 - sy0).max(0))));
+        }
 
         // --- Card 1: Give Money ---
         let money_card = layout.money_card;
@@ -1156,7 +1317,7 @@ impl SettingsMenu {
         );
 
         let gm = layout.give_money_button;
-        let gm_hovered = gm.contains(mouse);
+        let gm_hovered = gm.contains(content_mouse);
         draw_rectangle(
             gm.x,
             gm.y,
@@ -1188,7 +1349,7 @@ impl SettingsMenu {
         );
 
         let rb = layout.rebind_money_key_button;
-        let rb_hovered = rb.contains(mouse);
+        let rb_hovered = rb.contains(content_mouse);
         draw_text(
             "Hotkey:",
             rb.x - 56.0,
@@ -1278,7 +1439,7 @@ impl SettingsMenu {
         for (idx, row) in layout.storage_levels.iter().enumerate() {
             let cap = settings.storage_capacities[idx];
             let is_modified = cap != DEFAULT_STORAGE_CAPACITIES[idx];
-            let cell_hovered = row.cell.contains(mouse);
+            let cell_hovered = row.cell.contains(content_mouse);
 
             draw_rectangle(
                 row.cell.x,
@@ -1318,7 +1479,7 @@ impl SettingsMenu {
                 row.sub5_button,
                 "-5",
                 can_dec,
-                mouse,
+                content_mouse,
                 accent_color,
                 muted_color,
             );
@@ -1326,7 +1487,7 @@ impl SettingsMenu {
                 row.sub1_button,
                 "-",
                 can_dec,
-                mouse,
+                content_mouse,
                 accent_color,
                 muted_color,
             );
@@ -1361,7 +1522,7 @@ impl SettingsMenu {
                 row.add1_button,
                 "+",
                 can_inc,
-                mouse,
+                content_mouse,
                 accent_color,
                 muted_color,
             );
@@ -1369,13 +1530,153 @@ impl SettingsMenu {
                 row.add5_button,
                 "+5",
                 can_inc,
-                mouse,
+                content_mouse,
                 accent_color,
                 muted_color,
             );
         }
 
-        // --- Card 3: Bay Loading & Unloading Speed ---
+        // --- Card 3: Item Generation Speed (Levels 1-4) ---
+        let production_card = layout.production_card;
+        draw_card_box(production_card);
+        draw_text(
+            "Item Generation Speed",
+            production_card.x + 16.0,
+            production_card.y + 23.0,
+            18.0,
+            title_color,
+        );
+
+        let prod_summary = format!(
+            "{:.2} / {:.2} / {:.2} / {:.2}",
+            settings.production_speeds[0],
+            settings.production_speeds[1],
+            settings.production_speeds[2],
+            settings.production_speeds[3]
+        );
+        let prod_dims = measure_text(&prod_summary, None, 13, 1.0);
+        let prod_w = (prod_dims.width + 16.0).max(120.0);
+        let prod_badge = Rect::new(
+            production_card.x + production_card.w - prod_w - 16.0,
+            production_card.y + 8.0,
+            prod_w,
+            22.0,
+        );
+        draw_value_badge(prod_badge, &prod_summary, accent_color, 13.0);
+
+        draw_text(
+            "Configure generation speed (/s) for each Farm level (0.10-10.00).",
+            production_card.x + 16.0,
+            production_card.y + 41.0,
+            13.5,
+            muted_color,
+        );
+
+        for (idx, row) in layout.production_levels.iter().enumerate() {
+            let spd = settings.production_speeds[idx];
+            let is_modified = (spd - DEFAULT_PRODUCTION_SPEEDS[idx]).abs() >= 0.005;
+            let cell_hovered = row.cell.contains(content_mouse);
+
+            draw_rectangle(
+                row.cell.x,
+                row.cell.y,
+                row.cell.w,
+                row.cell.h,
+                if cell_hovered {
+                    Color::new(0.075, 0.105, 0.155, 0.95)
+                } else {
+                    Color::new(0.055, 0.08, 0.12, 0.90)
+                },
+            );
+            draw_rectangle_lines(
+                row.cell.x,
+                row.cell.y,
+                row.cell.w,
+                row.cell.h,
+                1.0,
+                if is_modified {
+                    Color::new(0.30, 0.80, 0.56, 0.55)
+                } else {
+                    Color::new(0.19, 0.28, 0.40, 0.72)
+                },
+            );
+
+            draw_text(
+                format!("Level {}", idx + 1),
+                row.cell.x + 8.0,
+                row.cell.y + 21.0,
+                14.0,
+                title_color,
+            );
+
+            let can_dec = spd > MIN_PRODUCTION_SPEED + 0.005;
+            let can_inc = spd < MAX_PRODUCTION_SPEED - 0.005;
+            draw_text_button_sized(
+                row.sub_half_button,
+                "-0.5",
+                11.5,
+                can_dec,
+                content_mouse,
+                accent_color,
+                muted_color,
+            );
+            draw_text_button_sized(
+                row.sub_step_button,
+                "-",
+                13.5,
+                can_dec,
+                content_mouse,
+                accent_color,
+                muted_color,
+            );
+
+            draw_rectangle(
+                row.value_box.x,
+                row.value_box.y,
+                row.value_box.w,
+                row.value_box.h,
+                Color::new(0.035, 0.052, 0.082, 0.96),
+            );
+            draw_rectangle_lines(
+                row.value_box.x,
+                row.value_box.y,
+                row.value_box.w,
+                row.value_box.h,
+                1.0,
+                if is_modified {
+                    Color::new(0.30, 0.90, 0.56, 0.65)
+                } else {
+                    Color::new(0.24, 0.34, 0.46, 0.80)
+                },
+            );
+            draw_centered_text(
+                &format!("{:.2}", spd),
+                row.value_box,
+                14.0,
+                if is_modified { emerald } else { title_color },
+            );
+
+            draw_text_button_sized(
+                row.add_step_button,
+                "+",
+                13.5,
+                can_inc,
+                content_mouse,
+                accent_color,
+                muted_color,
+            );
+            draw_text_button_sized(
+                row.add_half_button,
+                "+0.5",
+                11.5,
+                can_inc,
+                content_mouse,
+                accent_color,
+                muted_color,
+            );
+        }
+
+        // --- Card 4: Bay Loading & Unloading Speed ---
         let speed_card = layout.speed_card;
         draw_card_box(speed_card);
         draw_text(
@@ -1425,7 +1726,7 @@ impl SettingsMenu {
             layout.loading_minus_button,
             false,
             settings.base_loading_speed > MIN_TRANSFER_SPEED + 0.005,
-            mouse,
+            content_mouse,
             emerald,
             muted_color,
         );
@@ -1433,7 +1734,7 @@ impl SettingsMenu {
             layout.loading_plus_button,
             true,
             settings.base_loading_speed < MAX_TRANSFER_SPEED - 0.005,
-            mouse,
+            content_mouse,
             emerald,
             muted_color,
         );
@@ -1451,7 +1752,7 @@ impl SettingsMenu {
                 MAX_TRANSFER_SPEED,
             ),
             self.active_slider == Some(ActiveSlider::LoadingSpeed),
-            mouse,
+            content_mouse,
             emerald,
         );
 
@@ -1487,7 +1788,7 @@ impl SettingsMenu {
             layout.unloading_minus_button,
             false,
             settings.base_unloading_speed > MIN_TRANSFER_SPEED + 0.005,
-            mouse,
+            content_mouse,
             amber,
             muted_color,
         );
@@ -1495,7 +1796,7 @@ impl SettingsMenu {
             layout.unloading_plus_button,
             true,
             settings.base_unloading_speed < MAX_TRANSFER_SPEED - 0.005,
-            mouse,
+            content_mouse,
             amber,
             muted_color,
         );
@@ -1513,9 +1814,65 @@ impl SettingsMenu {
                 MAX_TRANSFER_SPEED,
             ),
             self.active_slider == Some(ActiveSlider::UnloadingSpeed),
-            mouse,
+            content_mouse,
             amber,
         );
+
+        {
+            let gl = unsafe { get_internal_gl() };
+            gl.quad_gl.scissor(None);
+        }
+
+        // Vertical scrollbar on the right edge of the Cheats content area.
+        if layout.cheats_max_scroll > 0.0 {
+            let track = layout.scrollbar_track;
+            let thumb = layout.scrollbar_thumb;
+            let thumb_hit = Rect::new(thumb.x - 4.0, thumb.y, thumb.w + 8.0, thumb.h);
+            let hovered = thumb_hit.contains(mouse) || layout.scrollbar_hit.contains(mouse);
+            let dragging = self.scrollbar_drag.is_some();
+
+            draw_rectangle(
+                track.x,
+                track.y,
+                track.w,
+                track.h,
+                Color::new(0.045, 0.065, 0.098, 0.90),
+            );
+            draw_rectangle_lines(
+                track.x,
+                track.y,
+                track.w,
+                track.h,
+                1.0,
+                Color::new(0.18, 0.26, 0.36, 0.65),
+            );
+            draw_rectangle(
+                thumb.x + 1.0,
+                thumb.y + 1.0,
+                (thumb.w - 2.0).max(2.0),
+                (thumb.h - 2.0).max(6.0),
+                if dragging {
+                    Color::new(0.46, 0.84, 1.0, 0.96)
+                } else if hovered {
+                    Color::new(0.36, 0.66, 0.86, 0.90)
+                } else {
+                    Color::new(0.24, 0.38, 0.52, 0.85)
+                },
+            );
+        }
+    }
+}
+
+#[inline]
+const fn cheats_wheel_platform_divisor() -> f32 {
+    if cfg!(target_arch = "wasm32") {
+        100.0
+    } else if cfg!(target_os = "windows") {
+        120.0
+    } else if cfg!(target_os = "macos") {
+        25.0
+    } else {
+        1.0
     }
 }
 
@@ -1526,6 +1883,18 @@ fn apply_stepper(settings: &mut GameSettings, stepper: HeldStepper) {
         }
         HeldStepper::Storage { level_idx, delta } => {
             settings.adjust_storage_capacity(level_idx, delta);
+        }
+        HeldStepper::Production {
+            level_idx,
+            step_hundredths,
+        } => {
+            let delta = match step_hundredths {
+                s if s <= -50 => -PRODUCTION_SPEED_COARSE_STEP,
+                s if s >= 50 => PRODUCTION_SPEED_COARSE_STEP,
+                s if s < 0 => -PRODUCTION_SPEED_FINE_STEP,
+                _ => PRODUCTION_SPEED_FINE_STEP,
+            };
+            settings.adjust_production_speed(level_idx, delta);
         }
         HeldStepper::LoadingSpeed(dir) => {
             settings.adjust_base_loading_speed(dir as f32 * TRANSFER_SPEED_STEP);
@@ -1552,6 +1921,18 @@ fn stepper_rect(layout: &PopupLayout, stepper: HeldStepper) -> Rect {
                 d if d < 0 => row.sub1_button,
                 d if d >= 5 => row.add5_button,
                 _ => row.add1_button,
+            }
+        }
+        HeldStepper::Production {
+            level_idx,
+            step_hundredths,
+        } => {
+            let row = layout.production_levels[level_idx];
+            match step_hundredths {
+                s if s <= -50 => row.sub_half_button,
+                s if s < 0 => row.sub_step_button,
+                s if s >= 50 => row.add_half_button,
+                _ => row.add_step_button,
             }
         }
         HeldStepper::LoadingSpeed(dir) => {
@@ -1684,6 +2065,18 @@ fn draw_text_button(
     accent_color: Color,
     muted_color: Color,
 ) {
+    draw_text_button_sized(rect, label, 13.0, enabled, mouse, accent_color, muted_color);
+}
+
+fn draw_text_button_sized(
+    rect: Rect,
+    label: &str,
+    font_size: f32,
+    enabled: bool,
+    mouse: Vec2,
+    accent_color: Color,
+    muted_color: Color,
+) {
     let hovered = enabled && rect.contains(mouse);
     draw_rectangle(
         rect.x,
@@ -1715,7 +2108,7 @@ fn draw_text_button(
     draw_centered_text(
         label,
         rect,
-        13.0,
+        font_size,
         if !enabled {
             Color::new(0.42, 0.48, 0.58, 0.55)
         } else if hovered {
@@ -1910,7 +2303,7 @@ fn draw_centered_text(text: &str, rect: Rect, font_size: f32, color: Color) {
     draw_text(text, x, baseline_y, font_size, color);
 }
 
-fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
+fn compute_layout(sw: f32, sh: f32, cheats_scroll: f32) -> PopupLayout {
     let btn_w = HUD_BUTTON_WIDTH;
     let btn_h = 28.0;
     let hud_button = Rect::new(
@@ -1968,8 +2361,53 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
     );
     let slider_hit = Rect::new(track_x - 8.0, row_y - 4.0, track_w + 16.0, btn_size + 8.0);
 
+    // Cheats tab scrollable viewport & right-side scrollbar
+    let scrollbar_w = 8.0;
+    let scrollbar_gap = 8.0;
+    let cheats_viewport = Rect::new(
+        content.x,
+        content.y,
+        (content.w - scrollbar_w - scrollbar_gap).max(200.0),
+        content.h,
+    );
+    let card_gap = 8.0;
+    let money_h = 100.0;
+    let storage_h = 130.0;
+    let production_h = 130.0;
+    let speed_h = 172.0;
+    let cheats_total_h =
+        money_h + card_gap + storage_h + card_gap + production_h + card_gap + speed_h;
+    let cheats_max_scroll = (cheats_total_h - cheats_viewport.h).max(0.0);
+    let clamped_scroll = cheats_scroll.clamp(0.0, cheats_max_scroll);
+
+    let scrollbar_track = Rect::new(
+        content.x + content.w - scrollbar_w,
+        content.y + 2.0,
+        scrollbar_w,
+        (content.h - 4.0).max(24.0),
+    );
+    let scrollbar_hit = Rect::new(
+        scrollbar_track.x - 4.0,
+        scrollbar_track.y,
+        scrollbar_track.w + 8.0,
+        scrollbar_track.h,
+    );
+    let visible_ratio = (cheats_viewport.h / cheats_total_h.max(1.0)).clamp(0.08, 1.0);
+    let thumb_h = (scrollbar_track.h * visible_ratio).clamp(28.0, scrollbar_track.h);
+    let scroll_t = if cheats_max_scroll > 0.0 {
+        (clamped_scroll / cheats_max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_y = scrollbar_track.y + scroll_t * (scrollbar_track.h - thumb_h);
+    let scrollbar_thumb = Rect::new(scrollbar_track.x, thumb_y, scrollbar_track.w, thumb_h);
+
+    let card_x = cheats_viewport.x;
+    let card_w = cheats_viewport.w;
+    let scroll_y0 = cheats_viewport.y - clamped_scroll;
+
     // Cheats tab Card 1: Give Money
-    let money_card = Rect::new(content.x, content.y, content.w, 100.0);
+    let money_card = Rect::new(card_x, scroll_y0, card_w, money_h);
     let cheat_row_y = money_card.y + 57.0;
     let cheat_btn_h = 32.0;
     let give_money_button = Rect::new(money_card.x + 16.0, cheat_row_y, 168.0, cheat_btn_h);
@@ -1982,7 +2420,12 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
     );
 
     // Cheats tab Card 2: Farm Storage Capacity (Levels 1-4 in 2x2 grid)
-    let storage_card = Rect::new(content.x, money_card.y + money_card.h + 8.0, content.w, 130.0);
+    let storage_card = Rect::new(
+        card_x,
+        money_card.y + money_card.h + card_gap,
+        card_w,
+        storage_h,
+    );
     let grid_y = storage_card.y + 50.0;
     let cell_gap_x = 10.0;
     let cell_gap_y = 6.0;
@@ -2028,12 +2471,59 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
         };
     }
 
-    // Cheats tab Card 3: Bay Loading & Unloading Speed
+    // Cheats tab Card 3: Item Generation Speed (Levels 1-4 in 2x2 grid)
+    let production_card = Rect::new(
+        card_x,
+        storage_card.y + storage_card.h + card_gap,
+        card_w,
+        production_h,
+    );
+    let prod_grid_y = production_card.y + 50.0;
+    let mut production_levels = [ProductionLevelLayout {
+        cell: Rect::default(),
+        sub_half_button: Rect::default(),
+        sub_step_button: Rect::default(),
+        value_box: Rect::default(),
+        add_step_button: Rect::default(),
+        add_half_button: Rect::default(),
+    }; 4];
+
+    for (idx, slot) in production_levels.iter_mut().enumerate() {
+        let col = (idx % 2) as f32;
+        let row = (idx / 2) as f32;
+        let cell = Rect::new(
+            production_card.x + 16.0 + col * (cell_w + cell_gap_x),
+            prod_grid_y + row * (cell_h + cell_gap_y),
+            cell_w,
+            cell_h,
+        );
+        let btn_h = 22.0;
+        let btn_y = cell.y + (cell.h - btn_h) * 0.5;
+        let w_half = 31.0;
+        let w_step = 20.0;
+        let wv = 44.0;
+        let gap = 3.0;
+        let add_half_x = cell.x + cell.w - 6.0 - w_half;
+        let add_step_x = add_half_x - gap - w_step;
+        let val_x = add_step_x - gap - wv;
+        let sub_step_x = val_x - gap - w_step;
+        let sub_half_x = sub_step_x - gap - w_half;
+        *slot = ProductionLevelLayout {
+            cell,
+            sub_half_button: Rect::new(sub_half_x, btn_y, w_half, btn_h),
+            sub_step_button: Rect::new(sub_step_x, btn_y, w_step, btn_h),
+            value_box: Rect::new(val_x, btn_y, wv, btn_h),
+            add_step_button: Rect::new(add_step_x, btn_y, w_step, btn_h),
+            add_half_button: Rect::new(add_half_x, btn_y, w_half, btn_h),
+        };
+    }
+
+    // Cheats tab Card 4: Bay Loading & Unloading Speed
     let speed_card = Rect::new(
-        content.x,
-        storage_card.y + storage_card.h + 8.0,
-        content.w,
-        (content.y + content.h - (storage_card.y + storage_card.h + 8.0)).max(152.0),
+        card_x,
+        production_card.y + production_card.h + card_gap,
+        card_w,
+        speed_h,
     );
     let speed_btn_size = 24.0;
     let load_row_y = speed_card.y + 75.0;
@@ -2100,11 +2590,18 @@ fn compute_layout(sw: f32, sh: f32) -> PopupLayout {
         plus_button,
         slider_track,
         slider_hit,
+        cheats_viewport,
+        cheats_max_scroll,
+        scrollbar_track,
+        scrollbar_hit,
+        scrollbar_thumb,
         money_card,
         give_money_button,
         rebind_money_key_button,
         storage_card,
         storage_levels,
+        production_card,
+        production_levels,
         speed_card,
         loading_minus_button,
         loading_plus_button,
@@ -2188,6 +2685,7 @@ mod tests {
         assert_eq!(settings.cheat_money_key, KeyCode::M);
         assert_eq!(key_label(settings.cheat_money_key), "M");
         assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
+        assert_eq!(settings.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
         assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
         assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
         assert!(settings.is_cheats_default());
@@ -2203,6 +2701,16 @@ mod tests {
         settings.set_storage_capacity(1, 20);
         assert_eq!(settings.storage_capacities[1], 20);
 
+        settings.adjust_production_speed(0, -5.0);
+        assert!((settings.production_speeds[0] - MIN_PRODUCTION_SPEED).abs() < 1e-6);
+        settings.adjust_production_speed(3, 50.0);
+        assert!((settings.production_speeds[3] - MAX_PRODUCTION_SPEED).abs() < 1e-6);
+        settings.set_production_speed(1, 3.00);
+        settings.adjust_production_speed(1, -0.05);
+        assert!((settings.production_speeds[1] - 2.95).abs() < 1e-5);
+        settings.adjust_production_speed(1, 0.50);
+        assert!((settings.production_speeds[1] - 3.45).abs() < 1e-5);
+
         settings.set_base_loading_speed(0.01);
         assert!((settings.base_loading_speed - MIN_TRANSFER_SPEED).abs() < 1e-6);
         settings.set_base_unloading_speed(20.0);
@@ -2211,6 +2719,7 @@ mod tests {
         settings.reset_cheats();
         assert_eq!(settings.cheat_money_key, KeyCode::M);
         assert_eq!(settings.storage_capacities, [4, 8, 12, 16]);
+        assert_eq!(settings.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
         assert!((settings.base_loading_speed - 1.10).abs() < 1e-6);
         assert!((settings.base_unloading_speed - 1.25).abs() < 1e-6);
         assert!(settings.is_cheats_default());
@@ -2247,7 +2756,7 @@ mod tests {
 
     #[test]
     fn slider_and_cheats_layout_fit_cleanly_inside_popup() {
-        let layout = compute_layout(1280.0, 800.0);
+        let layout = compute_layout(1280.0, 800.0, 0.0);
         let track = layout.slider_track;
 
         assert!((slider_x_to_value(track.x - 50.0, track) - MIN_SCROLL_SENSITIVITY).abs() < 1e-5);
@@ -2283,10 +2792,15 @@ mod tests {
         assert!(layout.popup.contains(tabs[0].1.point()));
         assert!(layout.popup.contains(tabs[1].1.point()));
 
-        // Verify Give Money, 4 Storage Level cells, and Speed sliders fit cleanly inside content.
-        assert!(layout.content.contains(layout.give_money_button.point()));
+        // Verify Give Money, 4 Storage Level cells, and 4 Production Level cells fit cleanly at scroll=0.
+        assert!(layout.cheats_max_scroll > 0.0);
+        assert!(layout.content.contains(layout.scrollbar_track.point()));
+        assert!(layout.scrollbar_track.contains(layout.scrollbar_thumb.point()));
         assert!(layout
-            .content
+            .cheats_viewport
+            .contains(layout.give_money_button.point()));
+        assert!(layout
+            .cheats_viewport
             .contains(layout.rebind_money_key_button.point()));
         assert!(
             layout.give_money_button.x + layout.give_money_button.w
@@ -2303,12 +2817,43 @@ mod tests {
             assert!(row.add1_button.x + row.add1_button.w < row.add5_button.x);
         }
 
-        assert!(layout.speed_card.contains(layout.loading_minus_button.point()));
-        assert!(layout.speed_card.contains(layout.loading_plus_button.point()));
-        assert!(layout.speed_card.contains(layout.unloading_minus_button.point()));
-        assert!(layout.speed_card.contains(layout.unloading_plus_button.point()));
         assert!(
-            layout.speed_card.y + layout.speed_card.h <= layout.content.y + layout.content.h + 0.5
+            layout.production_card.y + layout.production_card.h
+                <= layout.cheats_viewport.y + layout.cheats_viewport.h + 0.5
+        );
+        for row in &layout.production_levels {
+            assert!(layout.production_card.contains(row.cell.point()));
+            assert!(row.sub_half_button.x > row.cell.x + 58.0);
+            assert!(row.cell.contains(row.sub_half_button.point()));
+            assert!(row.cell.contains(row.add_half_button.point()));
+            assert!(row.sub_half_button.x + row.sub_half_button.w < row.sub_step_button.x);
+            assert!(row.sub_step_button.x + row.sub_step_button.w < row.value_box.x);
+            assert!(row.value_box.x + row.value_box.w < row.add_step_button.x);
+            assert!(row.add_step_button.x + row.add_step_button.w < row.add_half_button.x);
+        }
+
+        // Scrolling to max reveals Bay Loading & Unloading Speed cleanly inside the viewport.
+        let scrolled = compute_layout(1280.0, 800.0, layout.cheats_max_scroll);
+        assert!(scrolled.speed_card.y >= scrolled.cheats_viewport.y - 0.5);
+        assert!(
+            scrolled.speed_card.y + scrolled.speed_card.h
+                <= scrolled.cheats_viewport.y + scrolled.cheats_viewport.h + 0.5
+        );
+        assert!(scrolled
+            .speed_card
+            .contains(scrolled.loading_minus_button.point()));
+        assert!(scrolled
+            .speed_card
+            .contains(scrolled.loading_plus_button.point()));
+        assert!(scrolled
+            .speed_card
+            .contains(scrolled.unloading_minus_button.point()));
+        assert!(scrolled
+            .speed_card
+            .contains(scrolled.unloading_plus_button.point()));
+        assert!(
+            scrolled.scrollbar_thumb.y + scrolled.scrollbar_thumb.h
+                <= scrolled.scrollbar_track.y + scrolled.scrollbar_track.h + 0.5
         );
     }
 }

@@ -1039,6 +1039,27 @@ struct StartupSession {
     save_summary: Option<SaveSummary>,
 }
 
+fn apply_settings_to_logistics(
+    logistics: &mut LogisticsWorld,
+    settings: &GameSettings,
+    paused_farm_rates: &mut [(FacilityId, f32)],
+) {
+    logistics.apply_cheats_tuning(
+        settings.storage_capacities,
+        settings.production_speeds,
+        settings.base_loading_speed,
+        settings.base_unloading_speed,
+    );
+    for (fac_id, saved_rate) in paused_farm_rates {
+        if let Some(farm) = logistics.facilities.get_mut(*fac_id) {
+            if farm.kind == FacilityKind::Source {
+                *saved_rate = farm.production_rate;
+                farm.production_rate = 0.0;
+            }
+        }
+    }
+}
+
 fn restore_saved_session(
     store: &dyn Storage,
     settings: &GameSettings,
@@ -1050,11 +1071,8 @@ fn restore_saved_session(
     let restored = save.restore_world(LANES_PER_DIRECTION)?;
 
     let mut logistics = restored.logistics;
-    logistics.apply_cheats_tuning(
-        settings.storage_capacities,
-        settings.base_loading_speed,
-        settings.base_unloading_speed,
-    );
+    let mut paused_farm_rates = restored.paused_farm_rates;
+    apply_settings_to_logistics(&mut logistics, settings, &mut paused_farm_rates);
 
     let mut camera_rig = CameraRig::fit_graph_for_viewport(&restored.graph, &logistics, sw, sh);
     camera_rig.target = restored.camera_target;
@@ -1067,7 +1085,7 @@ fn restore_saved_session(
         logistics,
         sim: restored.sim,
         camera_rig,
-        paused_farm_rates: restored.paused_farm_rates,
+        paused_farm_rates,
         user_paused: restored.user_paused,
         time_scale: restored.time_scale,
         save_summary: Some(summary.clone()),
@@ -1309,6 +1327,7 @@ async fn main() {
                         let (new_graph, mut new_logistics, new_sim) = generate_world(&active_seed);
                         new_logistics.apply_cheats_tuning(
                             settings.storage_capacities,
+                            settings.production_speeds,
                             settings.base_loading_speed,
                             settings.base_unloading_speed,
                         );
@@ -1493,16 +1512,22 @@ async fn main() {
                     save_settings_to(&store, &settings);
                 }
 
+                let production_speeds_changed = settings
+                    .production_speeds
+                    .iter()
+                    .zip(prev_settings.production_speeds.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-5);
                 if settings.storage_capacities != prev_settings.storage_capacities
+                    || production_speeds_changed
                     || (settings.base_loading_speed - prev_settings.base_loading_speed).abs()
                         > 1e-5
                     || (settings.base_unloading_speed - prev_settings.base_unloading_speed).abs()
                         > 1e-5
                 {
-                    logistics.apply_cheats_tuning(
-                        settings.storage_capacities,
-                        settings.base_loading_speed,
-                        settings.base_unloading_speed,
+                    apply_settings_to_logistics(
+                        &mut logistics,
+                        &settings,
+                        &mut paused_farm_rates,
                     );
                 }
 
@@ -1586,9 +1611,12 @@ async fn main() {
                                 }
                             }
                         } else {
-                            for (idx, saved_rate) in paused_farm_rates.drain(..) {
+                            for (idx, _saved_rate) in paused_farm_rates.drain(..) {
                                 if let Some(farm) = logistics.facilities.get_mut(idx) {
-                                    farm.production_rate += saved_rate;
+                                    if farm.kind == FacilityKind::Source {
+                                        let lvl = (farm.upgrades.production_level as usize).min(3);
+                                        farm.production_rate = logistics.production_speeds[lvl];
+                                    }
                                 }
                             }
                         }
@@ -2039,5 +2067,58 @@ mod tests {
             sim.update(&mut graph, &mut logistics, FIXED_DT);
         }
         assert!(logistics.destination().total_delivered > 0);
+    }
+
+    #[test]
+    fn cheats_production_speeds_apply_live_and_preserve_paused_farms() {
+        let store = storage::MemoryStorage::new();
+        let (mut graph, mut logistics, sim) = generate_world(DEFAULT_SEED);
+        let cam = CameraRig::fit_graph_for_viewport(&graph, &logistics, 1280.0, 800.0);
+        logistics.credits = 500;
+        let circle_id = logistics.source_id;
+        let square_id = logistics.square_source_id.unwrap();
+
+        assert!(logistics.buy_upgrade(
+            circle_id,
+            logistics::NodeUpgradeKind::ProductionSpeed,
+            &mut graph
+        ));
+        assert!((logistics.facilities[circle_id].production_rate - 1.65).abs() < 1e-5);
+        assert!((logistics.facilities[square_id].production_rate - 1.15).abs() < 1e-5);
+
+        let mut paused = vec![
+            (circle_id, logistics.facilities[circle_id].production_rate),
+            (square_id, logistics.facilities[square_id].production_rate),
+        ];
+        logistics.facilities[circle_id].production_rate = 0.0;
+        logistics.facilities[square_id].production_rate = 0.0;
+
+        let mut settings = GameSettings::default();
+        settings.set_production_speed(0, 0.90);
+        settings.set_production_speed(1, 2.80);
+
+        apply_settings_to_logistics(&mut logistics, &settings, &mut paused);
+        assert_eq!(logistics.facilities[circle_id].production_rate, 0.0);
+        assert_eq!(logistics.facilities[square_id].production_rate, 0.0);
+        assert!((paused[0].1 - 2.80).abs() < 1e-5);
+        assert!((paused[1].1 - 0.90).abs() < 1e-5);
+
+        save_current_game(
+            &store,
+            DEFAULT_SEED,
+            &cam,
+            false,
+            1.0,
+            &paused,
+            &graph,
+            &logistics,
+            &sim,
+        );
+        let (restored, _) =
+            restore_saved_session(&store, &settings, 1280.0, 800.0).expect("restored");
+        assert_eq!(restored.logistics.facilities[circle_id].production_rate, 0.0);
+        assert_eq!(restored.logistics.facilities[square_id].production_rate, 0.0);
+        assert!((restored.paused_farm_rates[0].1 - 2.80).abs() < 1e-5);
+        assert!((restored.paused_farm_rates[1].1 - 0.90).abs() < 1e-5);
     }
 }

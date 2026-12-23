@@ -11,8 +11,8 @@ use macroquad::math::Vec2;
 
 use crate::logistics::{
     BayActivity, BaySlot, CommodityKind, DeliveryRateTracker, FacilityUpgrades, LogisticsWorld,
-    MAX_FACILITY_BAYS, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_STORAGE_CAPACITY,
-    MIN_TRANSFER_SPEED,
+    DEFAULT_PRODUCTION_SPEEDS, MAX_FACILITY_BAYS, MAX_PRODUCTION_SPEED, MAX_STORAGE_CAPACITY,
+    MAX_TRANSFER_SPEED, MIN_PRODUCTION_SPEED, MIN_STORAGE_CAPACITY, MIN_TRANSFER_SPEED,
 };
 use crate::road_graph::{
     hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, SignalAxis, TrafficLightState,
@@ -85,6 +85,7 @@ pub struct SavedLogisticsState {
     pub payout_per_circle: u64,
     pub payout_per_square: u64,
     pub storage_capacities: [u32; 4],
+    pub production_speeds: [f32; 4],
     pub base_loading_speed: f32,
     pub base_unloading_speed: f32,
     pub delivery_rate: DeliveryRateTracker,
@@ -186,6 +187,7 @@ impl GameSave {
                 payout_per_circle: logistics.payout_per_circle,
                 payout_per_square: logistics.payout_per_square,
                 storage_capacities: logistics.storage_capacities,
+                production_speeds: logistics.production_speeds,
                 base_loading_speed: logistics.base_loading_speed,
                 base_unloading_speed: logistics.base_unloading_speed,
                 delivery_rate: logistics.delivery_rate,
@@ -291,6 +293,11 @@ impl GameSave {
         }
         if !self.logistics.base_loading_speed.is_finite()
             || !self.logistics.base_unloading_speed.is_finite()
+            || self
+                .logistics
+                .production_speeds
+                .iter()
+                .any(|s| !s.is_finite())
         {
             return None;
         }
@@ -302,6 +309,10 @@ impl GameSave {
             .logistics
             .storage_capacities
             .map(|c| c.clamp(MIN_STORAGE_CAPACITY, MAX_STORAGE_CAPACITY));
+        logistics.production_speeds = self
+            .logistics
+            .production_speeds
+            .map(|s| s.clamp(MIN_PRODUCTION_SPEED, MAX_PRODUCTION_SPEED));
         logistics.base_loading_speed = self
             .logistics
             .base_loading_speed
@@ -529,6 +540,12 @@ pub fn settings_to_json(settings: &GameSettings) -> String {
         w.u64(cap as u64);
     }
     w.end_array();
+    w.field_key("production_speeds");
+    w.begin_array();
+    for spd in settings.production_speeds {
+        w.f32(spd);
+    }
+    w.end_array();
     w.field_f32("base_loading_speed", settings.base_loading_speed);
     w.field_f32("base_unloading_speed", settings.base_unloading_speed);
     w.end_object();
@@ -560,6 +577,20 @@ pub fn settings_from_json(raw: &str) -> Option<GameSettings> {
     }
     for (idx, item) in caps.iter().enumerate() {
         settings.set_storage_capacity(idx, item.as_u32()?);
+    }
+
+    if let Some(prod_val) = obj.get("production_speeds") {
+        let prods = prod_val.as_array()?;
+        if prods.len() != 4 {
+            return None;
+        }
+        for (idx, item) in prods.iter().enumerate() {
+            let spd = item.as_f32()?;
+            if !spd.is_finite() {
+                return None;
+            }
+            settings.set_production_speed(idx, spd);
+        }
     }
 
     let load_spd = obj.get("base_loading_speed")?.as_f32()?;
@@ -958,6 +989,13 @@ fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
     }
     w.end_array();
 
+    w.field_key("production_speeds");
+    w.begin_array();
+    for spd in log.production_speeds {
+        w.f32(spd);
+    }
+    w.end_array();
+
     w.field_f32("base_loading_speed", log.base_loading_speed);
     w.field_f32("base_unloading_speed", log.base_unloading_speed);
 
@@ -1030,6 +1068,21 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         caps_arr[3].as_u32()?,
     ];
 
+    let production_speeds = if let Some(prod_val) = obj.get("production_speeds") {
+        let prod_arr = prod_val.as_array()?;
+        if prod_arr.len() != 4 {
+            return None;
+        }
+        [
+            prod_arr[0].as_f32()?,
+            prod_arr[1].as_f32()?,
+            prod_arr[2].as_f32()?,
+            prod_arr[3].as_f32()?,
+        ]
+    } else {
+        DEFAULT_PRODUCTION_SPEEDS
+    };
+
     let base_loading_speed = obj.get("base_loading_speed")?.as_f32()?;
     let base_unloading_speed = obj.get("base_unloading_speed")?.as_f32()?;
 
@@ -1085,6 +1138,7 @@ fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
         payout_per_circle,
         payout_per_square,
         storage_capacities,
+        production_speeds,
         base_loading_speed,
         base_unloading_speed,
         delivery_rate,
@@ -2091,6 +2145,8 @@ mod tests {
         settings.set_cheat_money_key(KeyCode::G);
         settings.set_storage_capacity(0, 10);
         settings.set_storage_capacity(3, 48);
+        settings.set_production_speed(0, 0.75);
+        settings.set_production_speed(3, 4.50);
         settings.set_base_loading_speed(2.40);
         settings.set_base_unloading_speed(3.15);
 
@@ -2099,8 +2155,20 @@ mod tests {
         assert!((loaded.scroll_sensitivity - 2.15).abs() < 1e-5);
         assert_eq!(loaded.cheat_money_key, KeyCode::G);
         assert_eq!(loaded.storage_capacities, [10, 8, 12, 48]);
+        assert!((loaded.production_speeds[0] - 0.75).abs() < 1e-5);
+        assert!((loaded.production_speeds[1] - 1.65).abs() < 1e-5);
+        assert!((loaded.production_speeds[2] - 2.15).abs() < 1e-5);
+        assert!((loaded.production_speeds[3] - 4.50).abs() < 1e-5);
         assert!((loaded.base_loading_speed - 2.40).abs() < 1e-5);
         assert!((loaded.base_unloading_speed - 3.15).abs() < 1e-5);
+
+        // Older v1 settings without `production_speeds` fall back cleanly to defaults.
+        store.set(
+            SETTINGS_SAVE_KEY,
+            "{\"version\":1,\"scroll_sensitivity\":1.5,\"cheat_money_key\":\"M\",\"storage_capacities\":[4,8,12,16],\"base_loading_speed\":1.1,\"base_unloading_speed\":1.25}",
+        );
+        let legacy = load_settings_from(&store).expect("legacy v1 settings loaded");
+        assert_eq!(legacy.production_speeds, DEFAULT_PRODUCTION_SPEEDS);
 
         store.set(SETTINGS_SAVE_KEY, "{\"version\":2}");
         assert!(load_settings_from(&store).is_none());
