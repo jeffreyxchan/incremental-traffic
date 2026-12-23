@@ -1838,4 +1838,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn single_truck_completes_multiple_round_trips_between_farm_and_market() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(0x5452_4146_4649_4331);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        assert_eq!(sim.vehicles.len(), 1);
+
+        let dt = 1.0 / 60.0;
+        // 180 simulated seconds -> enough for at least 2 full Farm <-> Market round trips.
+        for _ in 0..(180 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+        }
+
+        let truck = sim.vehicles[0].as_truck().unwrap();
+        assert!(
+            truck.round_trips_completed >= 2,
+            "Expected at least 2 full round trips, got {}",
+            truck.round_trips_completed
+        );
+        assert!(
+            logistics.destination().total_delivered >= 10,
+            "Expected at least 10 circles delivered across round trips, got {}",
+            logistics.destination().total_delivered
+        );
+    }
 }

@@ -20,7 +20,7 @@ use logistics::{FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS};
 use renderer::InstancedWorldRenderer;
 use road_graph::{NodeId, RoadGraph};
 use settings::{GameSettings, SettingsMenu, HUD_BUTTON_WIDTH};
-use vehicle::{TrafficSimulation, TRUCK_MAX_LOAD};
+use vehicle::{TrafficSimulation, TruckPhase, TRUCK_MAX_LOAD};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
 const FIXED_DT: f32 = 1.0 / 60.0;
@@ -29,8 +29,8 @@ const GRID_COLS: usize = 4;
 const GRID_ROWS: usize = 4;
 const BLOCK_SPACING_METERS: f32 = 95.0;
 const LANES_PER_DIRECTION: usize = 1;
-const DELIVERY_TRUCK_COUNT: usize = 12;
-const AMBIENT_VEHICLE_COUNT: usize = 88;
+const DELIVERY_TRUCK_COUNT: usize = 1;
+const AMBIENT_VEHICLE_COUNT: usize = 0;
 const SIMULATION_SEED: u64 = 0x5452_4146_4649_4331;
 /// Base exponential zoom multiplier per normalized scroll notch at 1.0x sensitivity.
 const WHEEL_ZOOM_BASE: f32 = 1.08;
@@ -503,7 +503,7 @@ fn draw_hud(
             muted_color,
         );
 
-        // Truck Fleet Status
+        // Truck Fleet & Live Single-Truck Inspector
         draw_text(
             &format!(
                 "TRUCKS: {}  (Max {} | {:.0}s Timeout)",
@@ -514,34 +514,95 @@ fn draw_hud(
             16.0,
             accent_color,
         );
-        draw_text(
-            &format!(
-                "To Farm: {}  Loading: {}  To Mkt: {}",
-                trucks.to_source, trucks.loading, trucks.to_dest
-            ),
-            log_x + 12.0,
-            log_y + 164.0,
-            15.0,
-            muted_color,
-        );
-        draw_text(
-            &format!(
-                "Unloading: {}  Empty 10s Wait: {}  Cargo: {}",
-                trucks.unloading, trucks.waiting_empty, trucks.cargo_in_transit
-            ),
-            log_x + 12.0,
-            log_y + 184.0,
-            15.0,
-            if trucks.waiting_empty > 0 {
-                wait_color
-            } else {
-                muted_color
-            },
-        );
+        if let Some(truck) = sim.vehicles.iter().find_map(|v| v.as_truck()) {
+            let (phase_label, timer_label, status_color) = match truck.phase {
+                TruckPhase::HeadingToSource => (
+                    "Driving -> Farm",
+                    format!("Cargo: {}/{}", truck.cargo, truck.max_load),
+                    muted_color,
+                ),
+                TruckPhase::LoadingAtSource {
+                    bay_index,
+                    wait_timer,
+                    ..
+                } => (
+                    "Loading at Farm",
+                    format!(
+                        "Bay #{} | {:.1}s/{:.0}s | Load {}/{}",
+                        bay_index + 1,
+                        wait_timer,
+                        BAY_TIMEOUT_SECONDS,
+                        truck.cargo,
+                        truck.max_load
+                    ),
+                    farm_color,
+                ),
+                TruckPhase::HeadingToDestination => (
+                    "Driving -> Market",
+                    format!("Cargo: {}/{}", truck.cargo, truck.max_load),
+                    market_color,
+                ),
+                TruckPhase::UnloadingAtDestination {
+                    bay_index,
+                    wait_timer,
+                    arrived_empty,
+                    ..
+                } => {
+                    if arrived_empty {
+                        (
+                            "Empty Wait at Market",
+                            format!(
+                                "Bay #{} | {:.1}s/{:.0}s | Empty",
+                                bay_index + 1,
+                                wait_timer,
+                                BAY_TIMEOUT_SECONDS
+                            ),
+                            wait_color,
+                        )
+                    } else {
+                        (
+                            "Unloading at Market",
+                            format!(
+                                "Bay #{} | Cargo Left: {}/{}",
+                                bay_index + 1,
+                                truck.cargo,
+                                truck.max_load
+                            ),
+                            market_color,
+                        )
+                    }
+                }
+                TruckPhase::WaitingToDispatch {
+                    next_phase_to_dest, ..
+                } => (
+                    if next_phase_to_dest {
+                        "Dispatching -> Market"
+                    } else {
+                        "Dispatching -> Farm"
+                    },
+                    format!("Cargo: {}/{}", truck.cargo, truck.max_load),
+                    accent_color,
+                ),
+            };
+            draw_text(
+                &format!("Truck #1: {}", phase_label),
+                log_x + 12.0,
+                log_y + 164.0,
+                15.0,
+                status_color,
+            );
+            draw_text(
+                &timer_label,
+                log_x + 12.0,
+                log_y + 184.0,
+                15.0,
+                muted_color,
+            );
+        }
     }
 
     // --- Bottom Compact Controls Bar ---
-    let controls_text = "WASD / Drag: Pan   |   Wheel / Q,E: Zoom   |   Click Node: Cycle Rule   |   Space: Pause   |   1-3: Speed   |   R: Reset   |   Esc: Settings";
+    let controls_text = "WASD/Drag: Pan | Wheel: Zoom | Click Node: Rule | Space: Pause | 1-3: Speed | P: Farm | X: Clear | R: Reset | Esc: Settings";
     let text_dims = measure_text(controls_text, None, 15, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
@@ -561,7 +622,7 @@ fn draw_hud(
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    // 1. Initialize the 4x4 directional road network, Farm/Market logistics hubs, and 100 vehicles.
+    // 1. Initialize the 4x4 directional road network, Farm/Market logistics hubs, and single test truck.
     let mut graph = RoadGraph::new_grid(
         GRID_COLS,
         GRID_ROWS,
@@ -569,6 +630,7 @@ async fn main() {
         LANES_PER_DIRECTION,
     );
     let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+    let default_farm_rate = logistics.source().production_rate;
     let mut sim = TrafficSimulation::new(SIMULATION_SEED);
     sim.spawn_mixed_fleet(
         &graph,
@@ -605,7 +667,7 @@ async fn main() {
         let mut hovered_node = None;
 
         if !settings_outcome.consumes_world_input {
-            // Simulation playback hotkeys
+            // Simulation playback & logistics verification hotkeys
             if is_key_pressed(KeyCode::Space) {
                 user_paused = !user_paused;
             }
@@ -620,6 +682,20 @@ async fn main() {
             if is_key_pressed(KeyCode::Key3) {
                 time_scale = 4.0;
                 user_paused = false;
+            }
+            if is_key_pressed(KeyCode::P) {
+                let src = logistics.source_id;
+                let farm = &mut logistics.facilities[src];
+                farm.production_rate = if farm.production_rate > 0.0 {
+                    0.0
+                } else {
+                    default_farm_rate
+                };
+            }
+            if is_key_pressed(KeyCode::X) {
+                let src = logistics.source_id;
+                logistics.facilities[src].inventory = 0;
+                logistics.facilities[src].production_accum = 0.0;
             }
 
             // Camera pan/zoom & intersection rule click-to-cycle
