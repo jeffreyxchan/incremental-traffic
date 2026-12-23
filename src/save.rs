@@ -28,7 +28,7 @@ use crate::vehicle::{
 
 /// Schema version for the single active-game save slot.
 /// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
-pub const SAVE_FORMAT_VERSION: u32 = 9;
+pub const SAVE_FORMAT_VERSION: u32 = 10;
 /// Schema version for persisted user settings.
 pub const SETTINGS_FORMAT_VERSION: u32 = 2;
 

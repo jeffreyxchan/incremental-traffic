@@ -6084,7 +6084,8 @@ mod tests {
         assert_eq!(sim.truck_summary_for_commodity(CommodityKind::Block).total_trucks, 1);
 
         let dt = 1.0 / 60.0;
-        for _ in 0..(480 * 60) {
+        assert_eq!(logistics.processor_for(CommodityKind::Block).unwrap().inventory, 0);
+        for _ in 0..(900 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
         }
 
@@ -6112,12 +6113,13 @@ mod tests {
         // Expansion 2 (Level 3): adds Core Plant (Block + Circle -> Core -> Spaceport).
         let routes_before_lv3 = logistics.routes.len();
         assert!(logistics.expand_for_region(&mut graph));
-        assert_eq!(logistics.routes.len(), routes_before_lv3 + 3);
+        assert_eq!(logistics.routes.len(), routes_before_lv3 + 6);
+        assert_eq!(logistics.processor_for(CommodityKind::Core).unwrap().inventory, 0);
         for rid in routes_before_lv3..logistics.routes.len() {
             assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, rid));
         }
 
-        for _ in 0..(320 * 60) {
+        for _ in 0..(900 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
         }
 

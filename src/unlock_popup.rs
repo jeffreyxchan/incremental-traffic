@@ -152,12 +152,18 @@ impl LevelUnlockPopupLayout {
             None
         };
 
-        let resources_card = Rect::new(inner_x, cursor_y, inner_w, resources_h);
-        cursor_y += resources_h + gap;
+        let min_goals_h = if compact { 76.0 } else { 90.0 };
+        let min_resources_h = if compact { 68.0 } else { 84.0 };
+        let max_resources_h =
+            (modal.y + modal.h - bot_pad - footer_h - gap - min_goals_h - gap - cursor_y)
+                .max(min_resources_h);
+        let actual_resources_h = resources_h.min(max_resources_h);
+        let resources_card = Rect::new(inner_x, cursor_y, inner_w, actual_resources_h);
+        cursor_y += actual_resources_h + gap;
 
         // Clamp goals_h slightly if a tiny custom viewport constrains max_h.
         let remaining_before_footer =
-            (modal.y + modal.h - bot_pad - footer_h - gap - cursor_y).max(76.0);
+            (modal.y + modal.h - bot_pad - footer_h - gap - cursor_y).max(min_goals_h);
         let actual_goals_h = goals_h.min(remaining_before_footer);
         let goals_card = Rect::new(inner_x, cursor_y, inner_w, actual_goals_h);
 
@@ -521,15 +527,45 @@ impl LevelUnlockPopup {
             ry += if compact { 15.5 } else { 18.0 };
         }
 
-        for route_label in &summary.added_routes {
+        let route_step = if compact { 14.5 } else { 16.5 };
+        let route_font = if compact { 11.5 } else { 12.5 };
+        let max_ry = rc.y + rc.h - 4.0;
+        let max_route_lines = if max_ry >= ry {
+            ((max_ry - ry) / route_step).floor() as usize + 1
+        } else {
+            0
+        };
+        if summary.added_routes.len() <= max_route_lines {
+            for route_label in &summary.added_routes {
+                draw_text(
+                    &format!("Route: {route_label}"),
+                    rc.x + 14.0,
+                    ry,
+                    route_font,
+                    muted_color,
+                );
+                ry += route_step;
+            }
+        } else if max_route_lines > 0 {
+            let shown = max_route_lines - 1;
+            for route_label in &summary.added_routes[..shown] {
+                draw_text(
+                    &format!("Route: {route_label}"),
+                    rc.x + 14.0,
+                    ry,
+                    route_font,
+                    muted_color,
+                );
+                ry += route_step;
+            }
+            let remaining = summary.added_routes.len() - shown;
             draw_text(
-                &format!("Route: {route_label}"),
+                &format!("... +{remaining} more routes"),
                 rc.x + 14.0,
                 ry,
-                if compact { 11.5 } else { 12.5 },
+                route_font,
                 muted_color,
             );
-            ry += if compact { 14.5 } else { 16.5 };
         }
 
         // Delivery Goals Updated card
@@ -909,6 +945,58 @@ mod tests {
         popup.dismiss();
         assert!(!popup.is_open());
         assert!(popup.current_summary().is_none());
+    }
+
+    #[test]
+    fn unlock_popup_layout_handles_many_added_routes_without_overflow() {
+        let mut summary = sample_summaries().pop().unwrap();
+        summary.unlocked_intersections = true;
+        summary.added_routes = vec![
+            "Triangle Farm 1 -> Triangle Bazaar".to_owned(),
+            "Triangle Farm 2 -> Triangle Bazaar".to_owned(),
+            "Triangle Farm 3 -> Triangle Bazaar".to_owned(),
+            "Triangle Farm 1 -> Prism Forge".to_owned(),
+            "Triangle Farm 2 -> Prism Forge".to_owned(),
+            "Triangle Farm 3 -> Prism Forge".to_owned(),
+            "Prism Forge -> Observatory".to_owned(),
+        ];
+
+        for (sw, sh) in [(1280.0, 800.0), (800.0, 600.0), (640.0, 480.0)] {
+            let layout = LevelUnlockPopupLayout::compute(sw, sh, &summary);
+            assert!(
+                layout.backdrop.contains(Vec2::new(layout.modal.x + 1.0, layout.modal.y + 1.0))
+                    && layout.backdrop.contains(Vec2::new(
+                        layout.modal.x + layout.modal.w - 1.0,
+                        layout.modal.y + layout.modal.h - 1.0
+                    )),
+                "modal out of screen bounds at {sw}x{sh}"
+            );
+            assert!(layout.resources_card.bottom() < layout.goals_card.y);
+            assert!(layout.goals_card.bottom() < layout.footer.y);
+            assert!(layout.footer.bottom() <= layout.modal.bottom() + 0.5);
+            assert!(layout.footer.contains(Vec2::new(
+                layout.continue_button.x + 1.0,
+                layout.continue_button.y + 1.0
+            )));
+            let cards = [
+                layout.header,
+                layout.region_banner,
+                layout.intersections_card.unwrap(),
+                layout.resources_card,
+                layout.goals_card,
+                layout.footer,
+            ];
+            for (i, a) in cards.iter().enumerate() {
+                assert!(
+                    layout.modal.contains(Vec2::new(a.x + 1.0, a.y + 1.0))
+                        && layout.modal.contains(Vec2::new(a.right() - 1.0, a.bottom() - 1.0)),
+                    "card {i} outside modal at {sw}x{sh}"
+                );
+                for b in &cards[(i + 1)..] {
+                    assert!(!rects_overlap(*a, *b), "cards overlap at {sw}x{sh}");
+                }
+            }
+        }
     }
 
     #[test]

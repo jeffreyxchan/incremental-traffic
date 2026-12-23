@@ -2778,7 +2778,6 @@ impl LogisticsWorld {
 
         let mut added_facilities: Vec<(String, FacilityKind, CommodityKind)> = Vec::new();
         let mut added_routes: Vec<String> = Vec::new();
-        let mut slot_to_fid: Vec<FacilityId> = Vec::with_capacity(k);
 
         let initial_cap = self.storage_capacities[0];
         let initial_prod = self.production_speeds[0];
@@ -2801,7 +2800,7 @@ impl LogisticsWorld {
                 }
                 FacilityKind::Processor => (
                     processor_facility_name(slot.commodity).to_string(),
-                    initial_cap.min(2),
+                    0,
                     initial_cap,
                     initial_cap * PROCESSOR_INPUT_BUFFER_MULT,
                     initial_prod,
@@ -2853,41 +2852,61 @@ impl LogisticsWorld {
             fac.relayout_bays();
             self.facilities.push(fac);
             added_facilities.push((name, slot.kind, slot.commodity));
-            slot_to_fid.push(fac_id);
         }
 
-        // Create routes for all external input links and internal links.
-        let mut push_route = |src_id: FacilityId, dst_id: FacilityId, commodity: CommodityKind| {
-            let route_id = self.routes.len();
-            let route_name = format!(
-                "{} -> {}",
-                self.facilities[src_id].name, self.facilities[dst_id].name
-            );
-            let s_host = self.facilities[src_id].host_node;
-            let d_host = self.facilities[dst_id].host_node;
-            let (fwd, rev) = compute_canonical_route_paths(graph, s_host, d_host);
-            self.routes.push(LogisticsRoute {
-                id: route_id,
-                name: route_name.clone(),
-                source_id: src_id,
-                dest_id: dst_id,
-                commodity,
-                base_truck_cost: commodity.base_truck_cost(),
-                trucks_purchased: 0,
-                truck_type: TruckType::DEFAULT,
-                to_dest_path: fwd,
-                to_source_path: rev,
-                to_dest_custom: false,
-                to_source_custom: false,
-            });
-            added_routes.push(route_name);
-        };
-
-        for (exist_fid, p_slot, commodity) in external_input_links {
-            push_route(exist_fid, slot_to_fid[p_slot], commodity);
-        }
-        for (sa, sb, commodity) in internal_links {
-            push_route(slot_to_fid[sa], slot_to_fid[sb], commodity);
+        // Connect every producer (Source/Processor) to every compatible consumer
+        // (Destination of the same commodity, or Processor accepting that commodity)
+        // so identical sources and destinations are never segregated.
+        let fac_count = self.facilities.len();
+        for src_id in 0..fac_count {
+            if !matches!(
+                self.facilities[src_id].kind,
+                FacilityKind::Source | FacilityKind::Processor
+            ) {
+                continue;
+            }
+            let commodity = self.facilities[src_id].commodity;
+            for dst_id in 0..fac_count {
+                if src_id == dst_id {
+                    continue;
+                }
+                let accepts = {
+                    let dst = &self.facilities[dst_id];
+                    (dst.kind == FacilityKind::Destination && dst.commodity == commodity)
+                        || dst.input_slot_for(commodity).is_some()
+                };
+                if !accepts
+                    || self
+                        .routes
+                        .iter()
+                        .any(|r| r.source_id == src_id && r.dest_id == dst_id)
+                {
+                    continue;
+                }
+                let route_id = self.routes.len();
+                let route_name = format!(
+                    "{} -> {}",
+                    self.facilities[src_id].name, self.facilities[dst_id].name
+                );
+                let s_host = self.facilities[src_id].host_node;
+                let d_host = self.facilities[dst_id].host_node;
+                let (fwd, rev) = compute_canonical_route_paths(graph, s_host, d_host);
+                self.routes.push(LogisticsRoute {
+                    id: route_id,
+                    name: route_name.clone(),
+                    source_id: src_id,
+                    dest_id: dst_id,
+                    commodity,
+                    base_truck_cost: commodity.base_truck_cost(),
+                    trucks_purchased: 0,
+                    truck_type: TruckType::DEFAULT,
+                    to_dest_path: fwd,
+                    to_source_path: rev,
+                    to_dest_custom: false,
+                    to_source_custom: false,
+                });
+                added_routes.push(route_name);
+            }
         }
 
         let new_nodes_count = graph.nodes.len().saturating_sub(old_node_count);
@@ -4508,8 +4527,10 @@ mod tests {
         assert_eq!(world.facilities[press_id].max_input_inventory, 8);
         assert_eq!(world.facilities[press_id].bays.len(), INITIAL_PROCESSOR_BAYS);
 
-        // Drain initial output so we observe exact craft counts, then test finite input capacity (8 max).
-        world.facilities[press_id].inventory = 0;
+        // Intermediary processors must start with zero output and input buffers; test finite input capacity (8 max).
+        assert_eq!(world.facilities[press_id].inventory, 0);
+        assert_eq!(world.facilities[press_id].total_produced, 0);
+        assert_eq!(world.facilities[press_id].input_inventories, [0, 0]);
         let credits_before = world.credits;
         for _ in 0..8 {
             assert!(world.deliver_input_to_processor(press_id, CommodityKind::Square));
@@ -4545,7 +4566,9 @@ mod tests {
         assert_eq!(sum3.new_commodity, Some(CommodityKind::Core));
         let core_plant_id = world.processor_for(CommodityKind::Core).unwrap().id;
         assert_eq!(world.facilities[core_plant_id].name, "Core Plant");
-        world.facilities[core_plant_id].inventory = 0;
+        assert_eq!(world.facilities[core_plant_id].inventory, 0);
+        assert_eq!(world.facilities[core_plant_id].total_produced, 0);
+        assert_eq!(world.facilities[core_plant_id].input_inventories, [0, 0]);
 
         // Only supplying Circle (missing Block) must NOT craft Core yet.
         assert!(world.deliver_input_to_processor(core_plant_id, CommodityKind::Circle));
@@ -4740,7 +4763,28 @@ mod tests {
             for (i, fi) in world.facilities.iter().enumerate() {
                 assert!(!hosts.contains(&fi.host_node));
                 hosts.push(fi.host_node);
-                if fi.kind == FacilityKind::Processor {
+                if fi.kind == FacilityKind::Source {
+                    assert!(
+                        fi.inventory > 0,
+                        "Source {} should start with initial inventory on seed {seed_name}",
+                        fi.name
+                    );
+                } else if fi.kind == FacilityKind::Processor {
+                    assert_eq!(
+                        fi.inventory, 0,
+                        "Processor {} must start with 0 output inventory on seed {seed_name}",
+                        fi.name
+                    );
+                    assert_eq!(
+                        fi.total_produced, 0,
+                        "Processor {} must start with 0 total_produced on seed {seed_name}",
+                        fi.name
+                    );
+                    assert_eq!(
+                        fi.input_inventories, [0, 0],
+                        "Processor {} must start with 0 input inventory on seed {seed_name}",
+                        fi.name
+                    );
                     let rec = fi.recipe.expect("Processor missing recipe");
                     for req in rec.inputs.iter().flatten() {
                         assert!(
@@ -4761,6 +4805,31 @@ mod tests {
                         "Processor {} missing outbound route on seed {seed_name}",
                         fi.name
                     );
+                }
+                if matches!(fi.kind, FacilityKind::Source | FacilityKind::Processor) {
+                    for fj in &world.facilities {
+                        let compatible = (fj.kind == FacilityKind::Destination
+                            && fj.commodity == fi.commodity)
+                            || fj.input_slot_for(fi.commodity).is_some();
+                        if compatible {
+                            let route_count = world
+                                .routes
+                                .iter()
+                                .filter(|r| {
+                                    r.source_id == fi.id
+                                        && r.dest_id == fj.id
+                                        && r.commodity == fi.commodity
+                                })
+                                .count();
+                            assert_eq!(
+                                route_count, 1,
+                                "Expected exactly 1 route {} -> {} ({}) on seed {seed_name}, found {route_count}",
+                                fi.name,
+                                fj.name,
+                                fi.commodity.label()
+                            );
+                        }
+                    }
                 }
                 for (j, fj) in world.facilities.iter().enumerate() {
                     if i < j {
@@ -4853,6 +4922,64 @@ mod tests {
                 }
             }
 
+            // Verify leaf Sources start with inventory, intermediary Processors start empty,
+            // and every producer connects to every compatible consumer without segregation.
+            for fac in &world.facilities {
+                match fac.kind {
+                    FacilityKind::Source => assert!(
+                        fac.inventory > 0,
+                        "Source {} should start with initial inventory on seed {i}",
+                        fac.name
+                    ),
+                    FacilityKind::Processor => {
+                        assert_eq!(
+                            fac.inventory, 0,
+                            "Processor {} must start with 0 output inventory on seed {i}",
+                            fac.name
+                        );
+                        assert_eq!(
+                            fac.total_produced, 0,
+                            "Processor {} must start with 0 total_produced on seed {i}",
+                            fac.name
+                        );
+                        assert_eq!(
+                            fac.input_inventories, [0, 0],
+                            "Processor {} must start with 0 input inventory on seed {i}",
+                            fac.name
+                        );
+                    }
+                    FacilityKind::Destination => {}
+                }
+            }
+            for src in &world.facilities {
+                if !matches!(src.kind, FacilityKind::Source | FacilityKind::Processor) {
+                    continue;
+                }
+                for dst in &world.facilities {
+                    let compatible =
+                        (dst.kind == FacilityKind::Destination && dst.commodity == src.commodity)
+                            || dst.input_slot_for(src.commodity).is_some();
+                    if compatible {
+                        let count = world
+                            .routes
+                            .iter()
+                            .filter(|r| {
+                                r.source_id == src.id
+                                    && r.dest_id == dst.id
+                                    && r.commodity == src.commodity
+                            })
+                            .count();
+                        assert_eq!(
+                            count, 1,
+                            "Seed {i}: expected 1 route {} -> {} ({}), got {count}",
+                            src.name,
+                            dst.name,
+                            src.commodity.label()
+                        );
+                    }
+                }
+            }
+
             // Every route has valid bidirectional paths and connects valid matching facility endpoints.
             for route in &world.routes {
                 let src = &world.facilities[route.source_id];
@@ -4880,6 +5007,157 @@ mod tests {
             distinct_plans.len() >= 15,
             "Expected high procedural variety of 4-level commodity trees, got {}",
             distinct_plans.len()
+        );
+    }
+
+    #[test]
+    fn triangle_farms_all_connect_to_both_bazaar_and_prism_forge_and_forge_starts_empty() {
+        let seed = hash_seed("prism-route-mesh-test");
+        let mut graph = RoadGraph::new_organic(seed, 1);
+        let mut world = LogisticsWorld::new_city_with_commodity(&graph, CommodityKind::Triangle);
+        world.world_plan = WorldTreePlan {
+            starting_commodity: CommodityKind::Triangle,
+            expansions: [
+                ExpansionBlueprint {
+                    style: WorldBranchStyle::NewMultiTierChain,
+                    new_destination: CommodityKind::Prism,
+                    new_sources: vec![CommodityKind::Triangle],
+                    new_processor: Some(CommodityKind::Prism),
+                    reuse_existing_inputs: Vec::new(),
+                },
+                ExpansionBlueprint {
+                    style: WorldBranchStyle::CombineUnlockedToTier3,
+                    new_destination: CommodityKind::Core,
+                    new_sources: vec![CommodityKind::Circle, CommodityKind::Square],
+                    new_processor: Some(CommodityKind::Core),
+                    reuse_existing_inputs: Vec::new(),
+                },
+                ExpansionBlueprint {
+                    style: WorldBranchStyle::CombineUnlockedToTier3,
+                    new_destination: CommodityKind::Beacon,
+                    new_sources: vec![CommodityKind::Circle],
+                    new_processor: Some(CommodityKind::Beacon),
+                    reuse_existing_inputs: vec![CommodityKind::Triangle],
+                },
+            ],
+        };
+
+        assert!(world.expand_for_region(&mut graph));
+
+        let farms: Vec<FacilityId> = world
+            .facilities
+            .iter()
+            .filter(|f| f.kind == FacilityKind::Source && f.commodity == CommodityKind::Triangle)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(farms.len(), 3);
+        for &fid in &farms {
+            assert!(
+                world.facilities[fid].inventory > 0,
+                "Leaf source {} should start with inventory",
+                world.facilities[fid].name
+            );
+        }
+
+        let bazaar_id = world.destination_for(CommodityKind::Triangle).unwrap().id;
+        let forge_id = world.processor_for(CommodityKind::Prism).unwrap().id;
+        let observatory_id = world.destination_for(CommodityKind::Prism).unwrap().id;
+
+        // Prism Forge (intermediary processor) must start with 0 inventory and inputs.
+        assert_eq!(world.facilities[forge_id].inventory, 0);
+        assert_eq!(world.facilities[forge_id].total_produced, 0);
+        assert_eq!(world.facilities[forge_id].total_delivered, 0);
+        assert_eq!(world.facilities[forge_id].input_inventories, [0, 0]);
+
+        // All 3 Triangle Farms must have routes to both Triangle Bazaar and Prism Forge (no segregation).
+        for &fid in &farms {
+            assert_eq!(
+                world
+                    .routes
+                    .iter()
+                    .filter(|r| {
+                        r.source_id == fid
+                            && r.dest_id == bazaar_id
+                            && r.commodity == CommodityKind::Triangle
+                    })
+                    .count(),
+                1,
+                "Missing route {} -> Triangle Bazaar",
+                world.facilities[fid].name
+            );
+            assert_eq!(
+                world
+                    .routes
+                    .iter()
+                    .filter(|r| {
+                        r.source_id == fid
+                            && r.dest_id == forge_id
+                            && r.commodity == CommodityKind::Triangle
+                    })
+                    .count(),
+                1,
+                "Missing route {} -> Prism Forge",
+                world.facilities[fid].name
+            );
+        }
+        assert_eq!(
+            world
+                .routes
+                .iter()
+                .filter(|r| {
+                    r.source_id == forge_id
+                        && r.dest_id == observatory_id
+                        && r.commodity == CommodityKind::Prism
+                })
+                .count(),
+            1
+        );
+
+        let find_route = |src: FacilityId, dst: FacilityId| -> RouteId {
+            world
+                .routes
+                .iter()
+                .position(|r| r.source_id == src && r.dest_id == dst)
+                .expect("route should exist")
+        };
+        let r_f1_forge = find_route(farms[0], forge_id);
+        let r_f2_forge = find_route(farms[1], forge_id);
+        let r_f3_bazaar = find_route(farms[2], bazaar_id);
+        let r_forge_obs = find_route(forge_id, observatory_id);
+
+        // Purchase trucks crossing the previously segregated routes:
+        // Triangle Farm 1 & 2 -> Prism Forge, Triangle Farm 3 -> Triangle Bazaar, and Prism Forge -> Observatory.
+        let mut sim = crate::vehicle::TrafficSimulation::new(seed ^ 0x5052_4953_4d31);
+        world.credits = 10_000;
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut world, r_f1_forge));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut world, r_f2_forge));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut world, r_f3_bazaar));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut world, r_forge_obs));
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..(540 * 60) {
+            sim.update(&mut graph, &mut world, dt);
+        }
+
+        assert!(
+            world.facilities[bazaar_id].total_delivered >= 2,
+            "Triangle Farm 3 should deliver Triangles to Triangle Bazaar, got {}",
+            world.facilities[bazaar_id].total_delivered
+        );
+        assert!(
+            world.facilities[forge_id].total_delivered >= 4,
+            "Triangle Farms 1 & 2 should deliver Triangles to Prism Forge, got {}",
+            world.facilities[forge_id].total_delivered
+        );
+        assert!(
+            world.facilities[forge_id].total_produced >= 1,
+            "Prism Forge should craft Prisms once supplied, got {}",
+            world.facilities[forge_id].total_produced
+        );
+        assert!(
+            world.facilities[observatory_id].total_delivered >= 1,
+            "Prism Forge should deliver crafted Prisms to Observatory, got {}",
+            world.facilities[observatory_id].total_delivered
         );
     }
 

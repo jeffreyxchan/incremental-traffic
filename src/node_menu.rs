@@ -54,6 +54,11 @@ struct NodePopupLayout {
     upgrade_rows: Vec<(NodeUpgradeKind, Rect, Rect)>, // (kind, row_rect, buy_button_rect)
     routes_divider_y: f32,
     routes_title_y: f32,
+    routes_viewport: Rect,
+    routes_max_scroll: f32,
+    scrollbar_track: Rect,
+    scrollbar_hit: Rect,
+    scrollbar_thumb: Rect,
     route_rows: Vec<RouteRowLayout>,
     footer: Rect,
 }
@@ -63,6 +68,8 @@ struct NodePopupLayout {
 pub struct NodeMenu {
     pub open_facility: Option<FacilityId>,
     selected_route_types: Vec<(RouteId, TruckType)>,
+    routes_scroll: f32,
+    scrollbar_drag: Option<f32>,
     /// Brief status feedback message displayed in the footer (e.g. "Added Truck #2").
     feedback_text: Option<String>,
     feedback_timer: f32,
@@ -81,6 +88,8 @@ impl NodeMenu {
     pub fn open(&mut self, facility_id: FacilityId) {
         self.open_facility = Some(facility_id);
         self.selected_route_types.clear();
+        self.routes_scroll = 0.0;
+        self.scrollbar_drag = None;
         self.feedback_text = None;
         self.feedback_timer = 0.0;
     }
@@ -88,6 +97,8 @@ impl NodeMenu {
     pub fn dismiss(&mut self) {
         self.open_facility = None;
         self.selected_route_types.clear();
+        self.routes_scroll = 0.0;
+        self.scrollbar_drag = None;
         self.feedback_text = None;
         self.feedback_timer = 0.0;
     }
@@ -168,16 +179,86 @@ impl NodeMenu {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        let layout = compute_layout(
-            screen_width(),
-            screen_height(),
+        let sw = screen_width();
+        let sh = screen_height();
+        let mut layout = compute_layout(
+            sw,
+            sh,
             &offers,
             &route_ids,
             logistics,
             facility_id,
+            self.routes_scroll,
         );
+        self.routes_scroll = if layout.routes_max_scroll > 0.5 {
+            self.routes_scroll.clamp(0.0, layout.routes_max_scroll)
+        } else {
+            0.0
+        };
         let mouse = Vec2::from(mouse_position());
         let left_pressed = is_mouse_button_pressed(MouseButton::Left);
+        let left_down = is_mouse_button_down(MouseButton::Left);
+
+        if layout.routes_max_scroll <= 0.5 || !left_down {
+            self.scrollbar_drag = None;
+        }
+        if left_down {
+            if let Some(grab_offset) = self.scrollbar_drag {
+                if layout.routes_max_scroll > 0.5 {
+                    let travel = (layout.scrollbar_track.h - layout.scrollbar_thumb.h).max(1.0);
+                    let target_thumb_y = mouse.y - grab_offset;
+                    let t =
+                        ((target_thumb_y - layout.scrollbar_track.y) / travel).clamp(0.0, 1.0);
+                    self.routes_scroll = t * layout.routes_max_scroll;
+                    layout = compute_layout(
+                        sw,
+                        sh,
+                        &offers,
+                        &route_ids,
+                        logistics,
+                        facility_id,
+                        self.routes_scroll,
+                    );
+                }
+            }
+        }
+
+        if self.scrollbar_drag.is_none()
+            && layout.routes_max_scroll > 0.5
+            && layout.popup.contains(mouse)
+        {
+            let (_, wheel_y) = mouse_wheel();
+            if wheel_y.abs() > 0.01 {
+                #[cfg(target_arch = "wasm32")]
+                let divisor = 100.0;
+                #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+                let divisor = 120.0;
+                #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+                let divisor = 25.0;
+                #[cfg(all(
+                    not(target_arch = "wasm32"),
+                    not(target_os = "windows"),
+                    not(target_os = "macos")
+                ))]
+                let divisor = 1.0;
+
+                let notches = wheel_y / divisor;
+                let prev_scroll = self.routes_scroll;
+                self.routes_scroll =
+                    (self.routes_scroll - notches * 36.0).clamp(0.0, layout.routes_max_scroll);
+                if (self.routes_scroll - prev_scroll).abs() > f32::EPSILON {
+                    layout = compute_layout(
+                        sw,
+                        sh,
+                        &offers,
+                        &route_ids,
+                        logistics,
+                        facility_id,
+                        self.routes_scroll,
+                    );
+                }
+            }
+        }
 
         if left_pressed {
             // Dismiss via [X], Close button, or clicking outside the popup rectangle.
@@ -192,6 +273,38 @@ impl NodeMenu {
                     consumed_escape: false,
                     edit_request: None,
                 };
+            }
+
+            // Handle route scrollbar clicks before node/route item clicks.
+            if layout.routes_max_scroll > 0.5 {
+                let thumb_hit = Rect::new(
+                    layout.scrollbar_thumb.x - 4.0,
+                    layout.scrollbar_thumb.y,
+                    layout.scrollbar_thumb.w + 8.0,
+                    layout.scrollbar_thumb.h,
+                );
+                if thumb_hit.contains(mouse) {
+                    self.scrollbar_drag = Some(mouse.y - layout.scrollbar_thumb.y);
+                    return NodeMenuOutcome {
+                        is_open: true,
+                        consumes_world_input: true,
+                        consumed_escape: false,
+                        edit_request: None,
+                    };
+                } else if layout.scrollbar_hit.contains(mouse) {
+                    let travel = (layout.scrollbar_track.h - layout.scrollbar_thumb.h).max(1.0);
+                    let target_thumb_y = mouse.y - layout.scrollbar_thumb.h * 0.5;
+                    let t =
+                        ((target_thumb_y - layout.scrollbar_track.y) / travel).clamp(0.0, 1.0);
+                    self.routes_scroll = t * layout.routes_max_scroll;
+                    self.scrollbar_drag = Some(layout.scrollbar_thumb.h * 0.5);
+                    return NodeMenuOutcome {
+                        is_open: true,
+                        consumes_world_input: true,
+                        consumed_escape: false,
+                        edit_request: None,
+                    };
+                }
             }
 
             // Check Node Upgrade Buy buttons.
@@ -229,7 +342,8 @@ impl NodeMenu {
             }
 
             // Check Route truck type selector, "Upgrade All Trucks", "+ Add Truck", "[Edit]", and "[Reset]".
-            for row in &layout.route_rows {
+            if layout.routes_viewport.contains(mouse) {
+                for row in &layout.route_rows {
                 for &(kind, type_btn) in &row.type_buttons {
                     if type_btn.contains(mouse) {
                         if let Some(route) = logistics.routes.get(row.route_id).cloned() {
@@ -426,6 +540,7 @@ impl NodeMenu {
                         };
                     }
                 }
+                }
             }
         }
 
@@ -455,7 +570,15 @@ impl NodeMenu {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        let layout = compute_layout(sw, sh, &offers, &route_ids, logistics, facility_id);
+        let layout = compute_layout(
+            sw,
+            sh,
+            &offers,
+            &route_ids,
+            logistics,
+            facility_id,
+            self.routes_scroll,
+        );
         let mouse = Vec2::from(mouse_position());
 
         let title_color = Color::new(0.92, 0.95, 1.0, 1.0);
@@ -772,15 +895,54 @@ impl NodeMenu {
             1.0,
             Color::new(0.20, 0.30, 0.42, 0.75),
         );
+        let routes_heading = if layout.route_rows.len() > 1 {
+            format!("ROUTES & TRUCKS ({})", layout.route_rows.len())
+        } else {
+            "ROUTES & TRUCKS".to_string()
+        };
         draw_text(
-            "ROUTES & TRUCKS",
+            &routes_heading,
             p.x + 18.0,
             layout.routes_title_y,
             14.0,
             accent_color,
         );
+        if layout.routes_max_scroll > 0.5 {
+            let hint = "Scroll";
+            let hint_dims = measure_text(hint, None, 12, 1.0);
+            draw_text(
+                hint,
+                p.x + p.w - 18.0 - hint_dims.width,
+                layout.routes_title_y,
+                12.0,
+                Color::new(0.60, 0.73, 0.86, 0.88),
+            );
+        }
 
-        for row in &layout.route_rows {
+        let vp = layout.routes_viewport;
+        let routes_mouse = if vp.contains(mouse) && self.scrollbar_drag.is_none() {
+            mouse
+        } else {
+            Vec2::new(-10_000.0, -10_000.0)
+        };
+        {
+            let gl = unsafe { get_internal_gl() };
+            let (screen_w_px, screen_h_px) = macroquad::miniquad::window::screen_size();
+            let scale_x = screen_w_px / sw.max(1.0);
+            let scale_y = screen_h_px / sh.max(1.0);
+            let sx0 = ((vp.x - 1.0) * scale_x).round().clamp(0.0, screen_w_px) as i32;
+            let sx1 = ((vp.x + vp.w + 1.0) * scale_x).round().clamp(0.0, screen_w_px) as i32;
+            let sy0 = (vp.y * scale_y).round().clamp(0.0, screen_h_px) as i32;
+            let sy1 = ((vp.y + vp.h) * scale_y).round().clamp(0.0, screen_h_px) as i32;
+            gl.quad_gl
+                .scissor(Some((sx0, sy0, (sx1 - sx0).max(0), (sy1 - sy0).max(0))));
+        }
+        {
+            let mouse = routes_mouse;
+            for row in &layout.route_rows {
+                if row.card_rect.bottom() < vp.y || row.card_rect.y > vp.bottom() {
+                    continue;
+                }
             let Some(route) = logistics.routes.get(row.route_id) else {
                 continue;
             };
@@ -1189,6 +1351,42 @@ impl NodeMenu {
                 draw_centered_text("Edit", leg.edit_button, 12.0, title_color);
             }
         }
+        }
+        {
+            let gl = unsafe { get_internal_gl() };
+            gl.quad_gl.scissor(None);
+        }
+
+        if layout.routes_max_scroll > 0.5 {
+            let tr = layout.scrollbar_track;
+            draw_rectangle(tr.x, tr.y, tr.w, tr.h, Color::new(0.06, 0.09, 0.14, 0.90));
+            draw_rectangle_lines(
+                tr.x,
+                tr.y,
+                tr.w,
+                tr.h,
+                1.0,
+                Color::new(0.18, 0.27, 0.38, 0.75),
+            );
+            let th = layout.scrollbar_thumb;
+            let thumb_hovered = layout.scrollbar_hit.contains(mouse)
+                && th.y - 2.0 <= mouse.y
+                && mouse.y <= th.bottom() + 2.0;
+            let thumb_color = if self.scrollbar_drag.is_some() {
+                Color::new(0.46, 0.75, 0.97, 0.95)
+            } else if thumb_hovered {
+                Color::new(0.35, 0.60, 0.82, 0.90)
+            } else {
+                Color::new(0.24, 0.42, 0.58, 0.82)
+            };
+            draw_rectangle(
+                th.x + 1.0,
+                th.y + 1.0,
+                (th.w - 2.0).max(2.0),
+                (th.h - 2.0).max(4.0),
+                thumb_color,
+            );
+        }
 
         // 7. Footer bar with status feedback & Close button.
         let ft = layout.footer;
@@ -1242,22 +1440,17 @@ fn compute_layout(
     route_ids: &[RouteId],
     logistics: &LogisticsWorld,
     facility_id: FacilityId,
+    routes_scroll: f32,
 ) -> NodePopupLayout {
     let max_h = (sh - 28.0).max(280.0);
-    let calc_desired = |header_h: f32,
-                        stats_h: f32,
-                        row_h: f32,
-                        row_gap: f32,
-                        route_h: f32,
-                        footer_h: f32,
-                        gaps: (f32, f32, f32, f32, f32, f32, f32)| {
+    let calc_fixed = |header_h: f32,
+                      stats_h: f32,
+                      row_h: f32,
+                      row_gap: f32,
+                      footer_h: f32,
+                      gaps: (f32, f32, f32, f32, f32, f32, f32)| {
         let (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad) = gaps;
         let up_span = offers.len() as f32 * (row_h + row_gap);
-        let rt_span = if route_ids.is_empty() {
-            0.0
-        } else {
-            route_ids.len() as f32 * route_h + (route_ids.len() - 1) as f32 * row_gap
-        };
         header_h
             + stats_top
             + stats_h
@@ -1267,75 +1460,52 @@ fn compute_layout(
             + rt_div
             + rt_title
             + rt_list
-            + rt_span
             + bot_pad
             + footer_h
     };
+    let calc_rt_span = |route_h: f32, row_gap: f32| {
+        if route_ids.is_empty() {
+            0.0
+        } else {
+            route_ids.len() as f32 * route_h + (route_ids.len() - 1) as f32 * row_gap
+        }
+    };
 
     let full_gaps = (8.0, 20.0, 6.0, 4.0, 18.0, 6.0, 10.0);
-    let full_desired = calc_desired(44.0, 28.0, 40.0, 6.0, 148.0, 42.0, full_gaps);
+    let full_desired =
+        calc_fixed(44.0, 28.0, 40.0, 6.0, 42.0, full_gaps) + calc_rt_span(148.0, 6.0);
     let compact_gaps = (6.0, 16.0, 4.0, 4.0, 15.0, 4.0, 8.0);
-    let compact_desired = calc_desired(38.0, 25.0, 34.0, 5.0, 124.0, 38.0, compact_gaps);
+    let compact_desired =
+        calc_fixed(38.0, 25.0, 34.0, 5.0, 38.0, compact_gaps) + calc_rt_span(124.0, 5.0);
     let tight_gaps = (4.0, 14.0, 3.0, 2.0, 12.0, 3.0, 5.0);
-    let tight_desired = calc_desired(34.0, 22.0, 30.0, 3.0, 110.0, 32.0, tight_gaps);
+    let tight_desired =
+        calc_fixed(34.0, 22.0, 30.0, 3.0, 32.0, tight_gaps) + calc_rt_span(110.0, 3.0);
 
-    let compact = full_desired > max_h;
-    let tight = compact_desired > max_h;
+    let needs_scroll = tight_desired > max_h;
+    let use_compact_scroll = needs_scroll && sh >= 700.0;
+    let compact = full_desired > max_h && (use_compact_scroll || compact_desired <= max_h);
+    let tight = !compact && full_desired > max_h;
 
-    let (
-        mut header_h,
-        mut stats_h,
-        mut row_h,
-        mut row_gap,
-        mut route_h,
-        mut footer_h,
-        gaps,
-    ) = if tight {
+    let (header_h, stats_h, mut row_h, row_gap, route_h, footer_h, gaps) = if tight {
         (34.0, 22.0, 30.0, 3.0, 110.0, 32.0, tight_gaps)
     } else if compact {
         (38.0, 25.0, 34.0, 5.0, 124.0, 38.0, compact_gaps)
     } else {
         (44.0, 28.0, 40.0, 6.0, 148.0, 42.0, full_gaps)
     };
-
-    // If a Processor/Combiner has >=3 routes on an 800x600 screen, scale down upgrade & route heights
-    // uniformly so every route card and leg control stays comfortably inside the modal footer.
-    if tight_desired > max_h {
-        let mut overflow = tight_desired - max_h;
-        if !offers.is_empty() {
-            let max_up_shrink = ((row_h - 26.0) * offers.len() as f32).max(0.0);
-            let take_up = overflow.min(max_up_shrink);
-            row_h -= take_up / offers.len() as f32;
-            overflow -= take_up;
-        }
-        if overflow > 0.0 && !route_ids.is_empty() {
-            let max_rt_shrink = ((route_h - 88.0) * route_ids.len() as f32).max(0.0);
-            let take_rt = overflow.min(max_rt_shrink);
-            route_h -= take_rt / route_ids.len() as f32;
-            overflow -= take_rt;
-        }
-        if overflow > 0.0 {
-            let gap_budget = (row_gap - 2.0_f32).max(0.0_f32);
-            let take_gap = overflow.min(gap_budget * (offers.len() + route_ids.len()) as f32);
-            if offers.len() + route_ids.len() > 0 {
-                row_gap -= take_gap / (offers.len() + route_ids.len()) as f32;
-            }
-            header_h = 34.0;
-            stats_h = 22.0;
-            footer_h = 32.0;
-        }
-    }
     let (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad) = gaps;
 
-    let desired_h = calc_desired(
-        header_h,
-        stats_h,
-        row_h,
-        row_gap,
-        route_h,
-        footer_h,
-        (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad),
-    );
+    // On ultra-short viewports ensure at least one full route card fits cleanly inside routes_viewport.
+    let min_viewport_h = if route_ids.is_empty() { 0.0 } else { route_h };
+    let fixed_h = calc_fixed(header_h, stats_h, row_h, row_gap, footer_h, gaps);
+    if fixed_h + min_viewport_h > max_h && !offers.is_empty() {
+        let overflow = (fixed_h + min_viewport_h) - max_h;
+        let max_up_shrink = ((row_h - 26.0) * offers.len() as f32).max(0.0);
+        row_h -= overflow.min(max_up_shrink) / offers.len() as f32;
+    }
+
+    let routes_total_h = calc_rt_span(route_h, row_gap);
+    let desired_h = calc_fixed(header_h, stats_h, row_h, row_gap, footer_h, gaps) + routes_total_h;
     let popup_w = 572.0f32.min((sw - 28.0).max(320.0));
     let popup_h = desired_h.min(max_h);
 
@@ -1381,23 +1551,65 @@ fn compute_layout(
         y += row_h + row_gap;
     }
 
+    let footer = Rect::new(popup.x, popup.y + popup.h - footer_h, popup.w, footer_h);
+    let done_h = if tight { 24.0 } else { 28.0 };
+    let done_button = Rect::new(
+        footer.x + footer.w - 94.0,
+        footer.y + ((footer_h - done_h) * 0.5).round(),
+        78.0,
+        done_h,
+    );
+
     let routes_divider_y = y + rt_div;
     let routes_title_y = routes_divider_y + rt_title;
-    let mut ry = routes_title_y + rt_list;
+    let routes_start_y = routes_title_y + rt_list;
+    let routes_viewport_h = (footer.y - bot_pad - routes_start_y).max(0.0);
+    let routes_max_scroll = (routes_total_h - routes_viewport_h).max(0.0);
+    let clamped_scroll = routes_scroll.clamp(0.0, routes_max_scroll);
+    let needs_scrollbar = routes_max_scroll > 0.5;
+    let scrollbar_w = 8.0;
+    let scrollbar_gap = 6.0;
+    let card_w = if needs_scrollbar {
+        (popup.w - 32.0 - scrollbar_w - scrollbar_gap).max(260.0)
+    } else {
+        popup.w - 32.0
+    };
+    let routes_viewport = Rect::new(popup.x + 16.0, routes_start_y, card_w, routes_viewport_h);
+
+    let scrollbar_track = Rect::new(
+        routes_viewport.right() + scrollbar_gap,
+        routes_viewport.y + 1.0,
+        scrollbar_w,
+        (routes_viewport.h - 2.0).max(20.0),
+    );
+    let scrollbar_hit = Rect::new(
+        scrollbar_track.x - 4.0,
+        scrollbar_track.y,
+        scrollbar_track.w + 8.0,
+        scrollbar_track.h,
+    );
+    let visible_ratio = (routes_viewport.h / routes_total_h.max(1.0)).clamp(0.10, 1.0);
+    let thumb_h = (scrollbar_track.h * visible_ratio).clamp(24.0, scrollbar_track.h);
+    let scroll_t = if routes_max_scroll > 0.0 {
+        (clamped_scroll / routes_max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_y = scrollbar_track.y + scroll_t * (scrollbar_track.h - thumb_h);
+    let scrollbar_thumb = Rect::new(scrollbar_track.x, thumb_y, scrollbar_w, thumb_h);
+
+    let mut ry = routes_start_y - clamped_scroll;
     let add_w = 160.0;
     let edit_w = 52.0;
     let reset_w = 58.0;
     let leg_btn_gap = 6.0;
     let mut route_rows = Vec::with_capacity(route_ids.len());
     for &route_id in route_ids {
-        let card_rect = Rect::new(popup.x + 16.0, ry, popup.w - 32.0, route_h);
-        let ultra_tight = route_h < 103.0;
+        let card_rect = Rect::new(routes_viewport.x, ry, card_w, route_h);
         let add_truck_button = Rect::new(
             card_rect.x + card_rect.w - add_w - 10.0,
             card_rect.y
-                + if ultra_tight {
-                    3.0
-                } else if tight {
+                + if tight {
                     4.0
                 } else if compact {
                     5.0
@@ -1405,9 +1617,7 @@ fn compute_layout(
                     10.0
                 },
             add_w,
-            if ultra_tight {
-                22.0
-            } else if tight {
+            if tight {
                 25.0
             } else if compact {
                 28.0
@@ -1416,9 +1626,7 @@ fn compute_layout(
             },
         );
 
-        let (strip_y, strip_h, pill_w, up_w) = if ultra_tight {
-            (card_rect.y + 29.0, 18.0, 74.0, 190.0)
-        } else if tight {
+        let (strip_y, strip_h, pill_w, up_w) = if tight {
             (card_rect.y + 33.0, 21.0, 76.0, 194.0)
         } else if compact {
             (card_rect.y + 38.0, 22.0, 78.0, 198.0)
@@ -1443,9 +1651,7 @@ fn compute_layout(
         };
 
         let make_leg = |idx: usize, direction: RouteDirection| {
-            let (leg_start, leg_step, leg_h, btn_h, btn_y_off) = if ultra_tight {
-                (50.0, 18.0, 17.0, 15.0, 1.0)
-            } else if tight {
+            let (leg_start, leg_step, leg_h, btn_h, btn_y_off) = if tight {
                 (61.0, 22.0, 20.0, 18.0, 1.0)
             } else if compact {
                 (69.0, 25.0, 23.0, 19.0, 2.0)
@@ -1475,16 +1681,6 @@ fn compute_layout(
         ry += route_h + row_gap;
     }
 
-    let footer = Rect::new(popup.x, popup.y + popup.h - footer_h, popup.w, footer_h);
-    let done_h = if tight { 24.0 } else { 28.0 };
-    let done_button = Rect::new(
-        footer.x + footer.w - 94.0,
-        footer.y + ((footer_h - done_h) * 0.5).round(),
-        78.0,
-        done_h,
-    );
-    let _ = bot_pad;
-
     NodePopupLayout {
         popup,
         header_h,
@@ -1495,6 +1691,11 @@ fn compute_layout(
         upgrade_rows,
         routes_divider_y,
         routes_title_y,
+        routes_viewport,
+        routes_max_scroll,
+        scrollbar_track,
+        scrollbar_hit,
+        scrollbar_thumb,
         route_rows,
         footer,
     }
@@ -1533,19 +1734,44 @@ mod tests {
                         .collect();
                     assert!(!offers.is_empty());
 
-                    let layout = compute_layout(sw, sh, &offers, &route_ids, &logistics, fid);
+                    let layout = compute_layout(sw, sh, &offers, &route_ids, &logistics, fid, 0.0);
                     assert!(layout.popup.x >= 0.0 && layout.popup.y >= 0.0);
+                    assert!(layout.routes_viewport.y > layout.routes_title_y);
+                    assert!(layout.routes_viewport.bottom() <= layout.footer.y);
                     for (_, row, btn) in &layout.upgrade_rows {
                         assert!(layout.popup.contains(Vec2::new(row.x + 1.0, row.y + 1.0)));
                         assert!(row.contains(Vec2::new(btn.x + 1.0, btn.y + 1.0)));
+                        assert!(row.bottom() < layout.routes_divider_y);
                     }
-                    for row in &layout.route_rows {
+                    if layout.routes_max_scroll > 0.5 {
+                        assert!(layout.popup.contains(Vec2::new(
+                            layout.scrollbar_track.x + 1.0,
+                            layout.scrollbar_track.y + 1.0
+                        )));
+                        assert!(layout.scrollbar_track.x > layout.routes_viewport.right());
                         assert!(
-                            row.card_rect.y + row.card_rect.h <= layout.footer.y + 1.0,
+                            layout.scrollbar_thumb.bottom() <= layout.scrollbar_track.bottom() + 0.5
+                        );
+                        let scrolled_end = compute_layout(
+                            sw,
+                            sh,
+                            &offers,
+                            &route_ids,
+                            &logistics,
+                            fid,
+                            layout.routes_max_scroll,
+                        );
+                        let last = scrolled_end.route_rows.last().unwrap();
+                        assert!(last.card_rect.bottom() <= scrolled_end.routes_viewport.bottom() + 1.0);
+                    } else if let Some(last) = layout.route_rows.last() {
+                        assert!(
+                            last.card_rect.bottom() <= layout.footer.y + 1.0,
                             "route card overflowed footer for fac {fid} (exp {step}) at {sw}x{sh}: {} vs {}",
-                            row.card_rect.y + row.card_rect.h,
+                            last.card_rect.bottom(),
                             layout.footer.y
                         );
+                    }
+                    for row in &layout.route_rows {
                         assert!(row.card_rect.contains(Vec2::new(
                             row.add_truck_button.x + 1.0,
                             row.add_truck_button.y + 1.0
