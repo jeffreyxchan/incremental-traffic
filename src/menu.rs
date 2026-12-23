@@ -5,6 +5,7 @@ use macroquad::prelude::*;
 
 use crate::logistics::{FacilityKind, LogisticsWorld, STARTING_CREDITS};
 use crate::road_graph::{DeterministicRng, RoadGraph, TrafficRule};
+use crate::save::SaveSummary;
 
 pub const DEFAULT_SEED: &str = "harbor-7";
 pub const MAX_SEED_CHARS: usize = 32;
@@ -427,6 +428,7 @@ pub enum FrontPageAction {
     #[default]
     None,
     NewGame,
+    Continue,
     OpenSettings,
 }
 
@@ -458,8 +460,8 @@ impl FrontPageLayout {
         let start_y = card_y + 178.0;
 
         let new_game_button = Rect::new(btn_x, start_y, btn_w, 50.0);
-        let continue_button = Rect::new(btn_x, start_y + 62.0, btn_w, 46.0);
-        let settings_button = Rect::new(btn_x, start_y + 120.0, btn_w, 42.0);
+        let continue_button = Rect::new(btn_x, start_y + 62.0, btn_w, 52.0);
+        let settings_button = Rect::new(btn_x, start_y + 126.0, btn_w, 42.0);
 
         Self {
             card,
@@ -473,11 +475,21 @@ impl FrontPageLayout {
 #[derive(Default)]
 pub struct FrontPageUi {
     pressed: Option<FrontButtonId>,
+    save_summary: Option<SaveSummary>,
 }
 
 impl FrontPageUi {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_save_summary(&mut self, summary: Option<SaveSummary>) {
+        self.save_summary = summary;
+    }
+
+    #[cfg(test)]
+    pub fn has_save(&self) -> bool {
+        self.save_summary.is_some()
     }
 
     pub fn clear_transient_state(&mut self) {
@@ -495,11 +507,12 @@ impl FrontPageUi {
 
         let layout = FrontPageLayout::compute(screen_width(), screen_height());
         let mouse = Vec2::from(mouse_position());
+        let can_continue = self.save_summary.is_some();
 
         if is_mouse_button_pressed(MouseButton::Left) {
             self.pressed = if layout.new_game_button.contains(mouse) {
                 Some(FrontButtonId::NewGame)
-            } else if layout.continue_button.contains(mouse) {
+            } else if can_continue && layout.continue_button.contains(mouse) {
                 Some(FrontButtonId::Continue)
             } else if layout.settings_button.contains(mouse) {
                 Some(FrontButtonId::Settings)
@@ -515,8 +528,10 @@ impl FrontPageUi {
                     FrontButtonId::NewGame if layout.new_game_button.contains(mouse) => {
                         action = FrontPageAction::NewGame;
                     }
-                    FrontButtonId::Continue => {
-                        // Intentionally does nothing for now.
+                    FrontButtonId::Continue
+                        if can_continue && layout.continue_button.contains(mouse) =>
+                    {
+                        action = FrontPageAction::Continue;
                     }
                     FrontButtonId::Settings if layout.settings_button.contains(mouse) => {
                         action = FrontPageAction::OpenSettings;
@@ -550,6 +565,7 @@ impl FrontPageUi {
         let title_color = Color::new(0.94, 0.96, 1.0, 1.0);
         let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
         let muted_color = Color::new(0.68, 0.76, 0.86, 1.0);
+        let farm_color = Color::new(0.30, 0.96, 0.58, 1.0);
 
         // Drop shadow + card container
         draw_rectangle(
@@ -629,29 +645,65 @@ impl FrontPageUi {
         draw_rectangle_lines(ng.x, ng.y, ng.w, ng.h, 1.6, ng_border);
         draw_centered_text("New Game", ng, 20.0, title_color);
 
-        // Button 2: Continue (Currently does nothing; muted inactive appearance)
+        // Button 2: Continue (Active when a valid save exists; muted inactive otherwise)
         let cont = layout.continue_button;
-        let cont_hovered = cont.contains(mouse);
-        let cont_fill = if cont_hovered {
-            Color::new(0.08, 0.11, 0.16, 0.78)
+        if let Some(summary) = &self.save_summary {
+            let cont_hovered = cont.contains(mouse);
+            let cont_pressed = self.pressed == Some(FrontButtonId::Continue) && cont_hovered;
+            let cont_fill = if cont_pressed {
+                Color::new(0.10, 0.34, 0.22, 1.0)
+            } else if cont_hovered {
+                Color::new(0.15, 0.48, 0.31, 1.0)
+            } else {
+                Color::new(0.11, 0.36, 0.24, 0.95)
+            };
+            let cont_border = if cont_hovered {
+                Color::new(0.45, 1.0, 0.70, 1.0)
+            } else {
+                farm_color
+            };
+            draw_rectangle(cont.x, cont.y, cont.w, cont.h, cont_fill);
+            draw_rectangle_lines(cont.x, cont.y, cont.w, cont.h, 1.5, cont_border);
+
+            let top_half = Rect::new(cont.x, cont.y + 4.0, cont.w, 24.0);
+            draw_centered_text("Continue", top_half, 19.0, title_color);
+
+            let seed_display = if summary.seed.is_empty() {
+                "(empty)".to_owned()
+            } else if summary.seed.chars().count() > 12 {
+                let short: String = summary.seed.chars().take(11).collect();
+                format!("\"{short}...\"")
+            } else {
+                format!("\"{}\"", summary.seed)
+            };
+            let truck_word = if summary.truck_count == 1 {
+                "truck"
+            } else {
+                "trucks"
+            };
+            let meta = format!(
+                "{seed_display}  |  ${}  |  {} deliv  |  {} {truck_word}",
+                summary.credits, summary.total_delivered, summary.truck_count
+            );
+            let bottom_half = Rect::new(cont.x + 8.0, cont.y + 27.0, cont.w - 16.0, 19.0);
+            draw_centered_text(&meta, bottom_half, 12.0, Color::new(0.76, 0.96, 0.85, 0.95));
         } else {
-            Color::new(0.07, 0.095, 0.14, 0.72)
-        };
-        draw_rectangle(cont.x, cont.y, cont.w, cont.h, cont_fill);
-        draw_rectangle_lines(
-            cont.x,
-            cont.y,
-            cont.w,
-            cont.h,
-            1.2,
-            Color::new(0.20, 0.27, 0.36, 0.60),
-        );
-        draw_centered_text(
-            "Continue",
-            cont,
-            18.0,
-            Color::new(0.48, 0.55, 0.66, 0.85),
-        );
+            draw_rectangle(cont.x, cont.y, cont.w, cont.h, Color::new(0.07, 0.095, 0.14, 0.72));
+            draw_rectangle_lines(
+                cont.x,
+                cont.y,
+                cont.w,
+                cont.h,
+                1.2,
+                Color::new(0.20, 0.27, 0.36, 0.60),
+            );
+            draw_centered_text(
+                "Continue",
+                cont,
+                18.0,
+                Color::new(0.48, 0.55, 0.66, 0.85),
+            );
+        }
 
         // Button 3: Settings
         let set_btn = layout.settings_button;
@@ -1468,6 +1520,358 @@ pub fn draw_preview_world_labels(
     }
 }
 
+// ============================================================================
+// In-Game Escape Menu (Main Menu / Settings)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EscapeMenuAction {
+    #[default]
+    None,
+    MainMenu,
+    OpenSettings,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EscapeMenuOutcome {
+    pub is_open: bool,
+    pub just_opened: bool,
+    pub consumes_world_input: bool,
+    pub action: EscapeMenuAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeButtonId {
+    MainMenu,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EscapeMenuLayout {
+    pub popup: Rect,
+    pub close_button: Rect,
+    pub main_menu_button: Rect,
+    pub settings_button: Rect,
+}
+
+impl EscapeMenuLayout {
+    pub fn compute(sw: f32, sh: f32) -> Self {
+        let popup_w = 344.0f32.min((sw - 32.0).max(260.0));
+        let popup_h = 236.0f32.min((sh - 32.0).max(220.0));
+        let popup_x = ((sw - popup_w) * 0.5).round();
+        let popup_y = ((sh - popup_h) * 0.5).round();
+        let popup = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+        let close_button = Rect::new(popup_x + popup_w - 36.0, popup_y + 9.0, 26.0, 26.0);
+        let btn_w = popup_w - 48.0;
+        let btn_x = popup_x + 24.0;
+        let start_y = popup_y + 66.0;
+
+        let main_menu_button = Rect::new(btn_x, start_y, btn_w, 48.0);
+        let settings_button = Rect::new(btn_x, start_y + 60.0, btn_w, 48.0);
+
+        Self {
+            popup,
+            close_button,
+            main_menu_button,
+            settings_button,
+        }
+    }
+}
+
+/// In-game Escape pause menu offering (1) Main Menu and (2) Settings.
+#[derive(Clone, Debug, Default)]
+pub struct EscapeMenu {
+    pub is_open: bool,
+    pressed: Option<EscapeButtonId>,
+}
+
+impl EscapeMenu {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open(&mut self) {
+        self.is_open = true;
+        self.pressed = None;
+    }
+
+    pub fn dismiss(&mut self) {
+        self.is_open = false;
+        self.pressed = None;
+    }
+
+    pub fn update(&mut self) -> EscapeMenuOutcome {
+        if is_key_pressed(KeyCode::Escape) {
+            if self.is_open {
+                self.dismiss();
+                return EscapeMenuOutcome {
+                    is_open: false,
+                    just_opened: false,
+                    consumes_world_input: true,
+                    action: EscapeMenuAction::Closed,
+                };
+            } else {
+                self.open();
+                return EscapeMenuOutcome {
+                    is_open: true,
+                    just_opened: true,
+                    consumes_world_input: true,
+                    action: EscapeMenuAction::None,
+                };
+            }
+        }
+
+        if !self.is_open {
+            return EscapeMenuOutcome::default();
+        }
+
+        let layout = EscapeMenuLayout::compute(screen_width(), screen_height());
+        let mouse = Vec2::from(mouse_position());
+
+        if is_mouse_button_pressed(MouseButton::Left) {
+            if layout.close_button.contains(mouse) || !layout.popup.contains(mouse) {
+                self.dismiss();
+                return EscapeMenuOutcome {
+                    is_open: false,
+                    just_opened: false,
+                    consumes_world_input: true,
+                    action: EscapeMenuAction::Closed,
+                };
+            }
+
+            self.pressed = if layout.main_menu_button.contains(mouse) {
+                Some(EscapeButtonId::MainMenu)
+            } else if layout.settings_button.contains(mouse) {
+                Some(EscapeButtonId::Settings)
+            } else {
+                None
+            };
+        }
+
+        let mut action = EscapeMenuAction::None;
+        if is_mouse_button_released(MouseButton::Left) {
+            if let Some(pressed_id) = self.pressed.take() {
+                match pressed_id {
+                    EscapeButtonId::MainMenu if layout.main_menu_button.contains(mouse) => {
+                        self.dismiss();
+                        action = EscapeMenuAction::MainMenu;
+                    }
+                    EscapeButtonId::Settings if layout.settings_button.contains(mouse) => {
+                        self.dismiss();
+                        action = EscapeMenuAction::OpenSettings;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !is_mouse_button_down(MouseButton::Left) && !is_mouse_button_released(MouseButton::Left) {
+            self.pressed = None;
+        }
+
+        EscapeMenuOutcome {
+            is_open: self.is_open,
+            just_opened: false,
+            consumes_world_input: true,
+            action,
+        }
+    }
+
+    pub fn draw(&self) {
+        if !self.is_open {
+            return;
+        }
+
+        let sw = screen_width();
+        let sh = screen_height();
+        let layout = EscapeMenuLayout::compute(sw, sh);
+        let mouse = Vec2::from(mouse_position());
+
+        let title_color = Color::new(0.92, 0.95, 1.0, 1.0);
+        let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
+        let muted_color = Color::new(0.72, 0.79, 0.88, 1.0);
+        let border_color = Color::new(0.28, 0.42, 0.58, 0.95);
+
+        // Dimmed modal backdrop over the paused game world.
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.02, 0.03, 0.05, 0.58));
+
+        let p = layout.popup;
+        draw_rectangle(
+            p.x + 5.0,
+            p.y + 7.0,
+            p.w,
+            p.h,
+            Color::new(0.0, 0.0, 0.0, 0.48),
+        );
+        draw_rectangle(p.x, p.y, p.w, p.h, Color::new(0.06, 0.085, 0.125, 0.97));
+        draw_rectangle_lines(p.x, p.y, p.w, p.h, 2.0, border_color);
+
+        // Header bar
+        let header_h = 44.0;
+        draw_rectangle(
+            p.x + 1.0,
+            p.y + 1.0,
+            p.w - 2.0,
+            header_h - 1.0,
+            Color::new(0.08, 0.115, 0.17, 1.0),
+        );
+        draw_line(
+            p.x,
+            p.y + header_h,
+            p.x + p.w,
+            p.y + header_h,
+            1.0,
+            Color::new(0.22, 0.32, 0.44, 0.85),
+        );
+        draw_text("GAME MENU", p.x + 18.0, p.y + 29.0, 20.0, title_color);
+
+        let badge_rect = Rect::new(p.x + 136.0, p.y + 11.0, 70.0, 22.0);
+        draw_rectangle(
+            badge_rect.x,
+            badge_rect.y,
+            badge_rect.w,
+            badge_rect.h,
+            Color::new(0.96, 0.78, 0.30, 0.14),
+        );
+        draw_rectangle_lines(
+            badge_rect.x,
+            badge_rect.y,
+            badge_rect.w,
+            badge_rect.h,
+            1.0,
+            Color::new(0.96, 0.78, 0.30, 0.65),
+        );
+        draw_centered_text(
+            "PAUSED",
+            badge_rect,
+            13.0,
+            Color::new(0.96, 0.78, 0.30, 1.0),
+        );
+
+        // Close [X] button
+        let cb = layout.close_button;
+        let close_hovered = cb.contains(mouse);
+        draw_rectangle(
+            cb.x,
+            cb.y,
+            cb.w,
+            cb.h,
+            if close_hovered {
+                Color::new(0.86, 0.28, 0.30, 0.30)
+            } else {
+                Color::new(0.11, 0.15, 0.22, 0.80)
+            },
+        );
+        draw_rectangle_lines(
+            cb.x,
+            cb.y,
+            cb.w,
+            cb.h,
+            1.0,
+            if close_hovered {
+                Color::new(0.94, 0.42, 0.42, 0.90)
+            } else {
+                Color::new(0.24, 0.34, 0.46, 0.75)
+            },
+        );
+        let pad = 7.5;
+        let x_col = if close_hovered {
+            Color::new(1.0, 0.82, 0.82, 1.0)
+        } else {
+            muted_color
+        };
+        draw_line(
+            cb.x + pad,
+            cb.y + pad,
+            cb.x + cb.w - pad,
+            cb.y + cb.h - pad,
+            1.8,
+            x_col,
+        );
+        draw_line(
+            cb.x + cb.w - pad,
+            cb.y + pad,
+            cb.x + pad,
+            cb.y + cb.h - pad,
+            1.8,
+            x_col,
+        );
+
+        // Option 1: Main Menu
+        let mm = layout.main_menu_button;
+        let mm_hovered = mm.contains(mouse);
+        let mm_pressed = self.pressed == Some(EscapeButtonId::MainMenu) && mm_hovered;
+        draw_rectangle(
+            mm.x,
+            mm.y,
+            mm.w,
+            mm.h,
+            if mm_pressed {
+                Color::new(0.12, 0.34, 0.52, 1.0)
+            } else if mm_hovered {
+                Color::new(0.20, 0.50, 0.74, 1.0)
+            } else {
+                Color::new(0.14, 0.38, 0.58, 0.96)
+            },
+        );
+        draw_rectangle_lines(
+            mm.x,
+            mm.y,
+            mm.w,
+            mm.h,
+            1.5,
+            if mm_hovered {
+                Color::new(0.55, 0.88, 1.0, 1.0)
+            } else {
+                accent_color
+            },
+        );
+        draw_centered_text("Main Menu", mm, 19.0, title_color);
+
+        // Option 2: Settings
+        let st = layout.settings_button;
+        let st_hovered = st.contains(mouse);
+        let st_pressed = self.pressed == Some(EscapeButtonId::Settings) && st_hovered;
+        draw_rectangle(
+            st.x,
+            st.y,
+            st.w,
+            st.h,
+            if st_pressed {
+                Color::new(0.08, 0.13, 0.20, 0.98)
+            } else if st_hovered {
+                Color::new(0.13, 0.19, 0.28, 0.95)
+            } else {
+                Color::new(0.09, 0.13, 0.19, 0.90)
+            },
+        );
+        draw_rectangle_lines(
+            st.x,
+            st.y,
+            st.w,
+            st.h,
+            1.2,
+            if st_hovered { accent_color } else { border_color },
+        );
+        draw_centered_text(
+            "Settings",
+            st,
+            18.0,
+            if st_hovered { title_color } else { muted_color },
+        );
+
+        let footer_rect = Rect::new(p.x + 16.0, p.y + p.h - 32.0, p.w - 32.0, 20.0);
+        draw_centered_text(
+            "Esc or click outside to resume",
+            footer_rect,
+            13.5,
+            Color::new(0.54, 0.62, 0.72, 0.90),
+        );
+    }
+}
+
 fn draw_centered_text(text: &str, rect: Rect, font_size: f32, color: Color) {
     let dims = measure_text(text, None, font_size as u16, 1.0);
     let x = rect.x + (rect.w - dims.width) * 0.5;
@@ -1499,6 +1903,29 @@ mod tests {
             assert!(!rects_overlap(layout.continue_button, layout.settings_button));
             assert!(!rects_overlap(layout.new_game_button, layout.settings_button));
         }
+    }
+
+    #[test]
+    fn escape_menu_layout_contains_and_separates_two_options() {
+        for (sw, sh) in [(1280.0, 800.0), (800.0, 600.0), (420.0, 460.0)] {
+            let layout = EscapeMenuLayout::compute(sw, sh);
+            assert!(layout.popup.x >= 0.0 && layout.popup.y >= 0.0);
+            assert!(layout.popup.x + layout.popup.w <= sw + 0.5);
+            assert!(layout.popup.y + layout.popup.h <= sh + 0.5);
+
+            assert!(layout.popup.contains(layout.close_button.point()));
+            assert!(layout.popup.contains(layout.main_menu_button.point()));
+            assert!(layout.popup.contains(layout.settings_button.point()));
+            assert!(!rects_overlap(layout.main_menu_button, layout.settings_button));
+            assert!(!rects_overlap(layout.close_button, layout.main_menu_button));
+        }
+
+        let mut menu = EscapeMenu::new();
+        assert!(!menu.is_open);
+        menu.open();
+        assert!(menu.is_open);
+        menu.dismiss();
+        assert!(!menu.is_open);
     }
 
     #[test]
@@ -1570,5 +1997,22 @@ mod tests {
         let expected_y = layout.map_viewport.y + layout.map_viewport.h * 0.5;
         assert!((center_screen.x - expected_x).abs() < 1e-3);
         assert!((center_screen.y - expected_y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn front_page_tracks_save_summary_availability() {
+        let mut ui = FrontPageUi::new();
+        assert!(!ui.has_save());
+
+        ui.set_save_summary(Some(SaveSummary {
+            seed: "harbor-7".to_owned(),
+            credits: 340,
+            total_delivered: 12,
+            truck_count: 2,
+        }));
+        assert!(ui.has_save());
+
+        ui.set_save_summary(None);
+        assert!(!ui.has_save());
     }
 }

@@ -13,7 +13,9 @@ mod menu;
 mod node_menu;
 mod renderer;
 mod road_graph;
+mod save;
 mod settings;
+mod storage;
 mod vehicle;
 
 use macroquad::prelude::*;
@@ -22,18 +24,24 @@ use logistics::{
     FacilityId, FacilityKind, LogisticsWorld, BAY_TIMEOUT_SECONDS, DELIVERY_RATE_WINDOW_SECONDS,
 };
 use menu::{
-    draw_preview_world_labels, preview_camera_for_bounds, AppScreen, FrontPageAction, FrontPageUi,
-    NewGameAction, NewGameLayout, NewGameUi, DEFAULT_SEED,
+    draw_preview_world_labels, preview_camera_for_bounds, AppScreen, EscapeMenu, EscapeMenuAction,
+    EscapeMenuOutcome, FrontPageAction, FrontPageUi, NewGameAction, NewGameLayout, NewGameUi,
+    DEFAULT_SEED,
 };
 use node_menu::{NodeMenu, NodeMenuOutcome};
 use renderer::InstancedWorldRenderer;
 use road_graph::{hash_seed, NodeId, RoadGraph};
+use save::{
+    load_settings_from, load_valid_save_from, save_game_to, save_settings_to, GameSave, SaveSummary,
+};
 use settings::{GameSettings, SettingsFrameOutcome, SettingsMenu, HUD_BUTTON_WIDTH};
+use storage::{default_storage, Storage};
 use vehicle::{TrafficSimulation, TruckPhase, TRUCK_MAX_LOAD};
 
 /// Deterministic fixed simulation step (60 Hz) decoupled from frame rate.
 const FIXED_DT: f32 = 1.0 / 60.0;
 const MAX_FRAME_DT: f32 = 0.1;
+const AUTOSAVE_INTERVAL_SECONDS: f32 = 10.0;
 const LANES_PER_DIRECTION: usize = 1;
 const DELIVERY_TRUCK_COUNT: usize = 1;
 const AMBIENT_VEHICLE_COUNT: usize = 0;
@@ -120,13 +128,22 @@ struct CameraRig {
 
 impl CameraRig {
     fn fit_graph(graph: &RoadGraph, logistics: &LogisticsWorld) -> Self {
+        Self::fit_graph_for_viewport(graph, logistics, screen_width(), screen_height())
+    }
+
+    fn fit_graph_for_viewport(
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        sw: f32,
+        sh: f32,
+    ) -> Self {
         let (g_min, g_max) = graph.world_bounds();
         let (l_min, l_max) = logistics.world_bounds();
         let min_b = g_min.min(l_min);
         let max_b = g_max.max(l_max);
         let span = max_b - min_b;
-        let fit_w = (screen_width() * 0.76) / span.x.max(1.0);
-        let fit_h = (screen_height() * 0.66) / span.y.max(1.0);
+        let fit_w = (sw * 0.76) / span.x.max(1.0);
+        let fit_h = (sh * 0.66) / span.y.max(1.0);
         let ppm = fit_w.min(fit_h).clamp(0.75, 5.0);
 
         Self {
@@ -302,7 +319,7 @@ fn top_right_hud_rect(top_left: Rect) -> Option<Rect> {
 }
 
 fn bottom_controls_bar_rect() -> (Rect, &'static str) {
-    let controls_text = "Click Farm/Market: Node Menu | Click Road Node: Rule | WASD/Drag: Pan | 1-3: Speed | P: Farm | X: Clear | Esc: Settings";
+    let controls_text = "Click Farm/Market: Node Menu | Click Road Node: Rule | WASD/Drag: Pan | 1-3: Speed | P: Farm | X: Clear | Esc: Menu";
     let text_dims = measure_text(controls_text, None, 14, 1.0);
     let bar_h = 28.0;
     let bar_y = screen_height() - bar_h - 10.0;
@@ -812,13 +829,135 @@ fn draw_hud(
     draw_text(controls_text, bar.x + 11.0, bar.y + 19.0, 14.0, muted_color);
 }
 
+struct StartupSession {
+    screen: AppScreen,
+    active_seed: String,
+    graph: RoadGraph,
+    logistics: LogisticsWorld,
+    sim: TrafficSimulation,
+    camera_rig: CameraRig,
+    paused_farm_rate: Option<f32>,
+    user_paused: bool,
+    time_scale: f32,
+    save_summary: Option<SaveSummary>,
+}
+
+fn restore_saved_session(
+    store: &dyn Storage,
+    settings: &GameSettings,
+    sw: f32,
+    sh: f32,
+) -> Option<(StartupSession, SaveSummary)> {
+    let save = load_valid_save_from(store, LANES_PER_DIRECTION)?;
+    let summary = save.summary();
+    let restored = save.restore_world(LANES_PER_DIRECTION)?;
+
+    let mut logistics = restored.logistics;
+    logistics.apply_cheats_tuning(
+        settings.storage_capacities,
+        settings.base_loading_speed,
+        settings.base_unloading_speed,
+    );
+
+    let mut camera_rig = CameraRig::fit_graph_for_viewport(&restored.graph, &logistics, sw, sh);
+    camera_rig.target = restored.camera_target;
+    camera_rig.pixels_per_meter = restored.camera_ppm;
+
+    let session = StartupSession {
+        screen: AppScreen::InGame,
+        active_seed: restored.active_seed,
+        graph: restored.graph,
+        logistics,
+        sim: restored.sim,
+        camera_rig,
+        paused_farm_rate: restored.paused_farm_rate,
+        user_paused: restored.user_paused,
+        time_scale: restored.time_scale,
+        save_summary: Some(summary.clone()),
+    };
+    Some((session, summary))
+}
+
+fn resolve_startup_session(
+    store: &dyn Storage,
+    settings: &GameSettings,
+    default_seed: &str,
+    sw: f32,
+    sh: f32,
+) -> StartupSession {
+    if let Some((session, _)) = restore_saved_session(store, settings, sw, sh) {
+        return session;
+    }
+
+    let (graph, logistics, sim) = generate_world(default_seed);
+    let camera_rig = CameraRig::fit_graph_for_viewport(&graph, &logistics, sw, sh);
+    StartupSession {
+        screen: AppScreen::FrontPage,
+        active_seed: default_seed.to_owned(),
+        graph,
+        logistics,
+        sim,
+        camera_rig,
+        paused_farm_rate: None,
+        user_paused: false,
+        time_scale: 1.0,
+        save_summary: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_current_game(
+    store: &dyn Storage,
+    active_seed: &str,
+    camera_rig: &CameraRig,
+    user_paused: bool,
+    time_scale: f32,
+    paused_farm_rate: Option<f32>,
+    graph: &RoadGraph,
+    logistics: &LogisticsWorld,
+    sim: &TrafficSimulation,
+) -> SaveSummary {
+    let save = GameSave::capture(
+        active_seed,
+        macroquad::miniquad::date::now(),
+        camera_rig.target,
+        camera_rig.pixels_per_meter,
+        user_paused,
+        time_scale,
+        paused_farm_rate,
+        graph,
+        logistics,
+        sim,
+    );
+    let summary = save.summary();
+    save_game_to(store, &save);
+    summary
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
-    // 1. Initialize world instances for both the menu/preview and active gameplay.
-    let mut active_seed = DEFAULT_SEED.to_owned();
+    // 1. Initialize storage, saved settings, and auto-load existing autosave straight into game.
+    let store = default_storage();
+    let mut settings = load_settings_from(&store).unwrap_or_default();
+
     let (mut preview_graph, mut preview_logistics, mut preview_sim) = generate_world(DEFAULT_SEED);
-    let (mut graph, mut logistics, mut sim) = generate_world(&active_seed);
-    let mut paused_farm_rate: Option<f32> = None;
+    let startup = resolve_startup_session(
+        &store,
+        &settings,
+        DEFAULT_SEED,
+        screen_width(),
+        screen_height(),
+    );
+
+    let mut screen = startup.screen;
+    let mut active_seed = startup.active_seed;
+    let mut graph = startup.graph;
+    let mut logistics = startup.logistics;
+    let mut sim = startup.sim;
+    let mut camera_rig = startup.camera_rig;
+    let mut paused_farm_rate = startup.paused_farm_rate;
+    let mut user_paused = startup.user_paused;
+    let mut time_scale = startup.time_scale;
 
     // 2. Initialize GPU instanced renderer directly against Macroquad's miniquad backend.
     let mut renderer = {
@@ -828,19 +967,17 @@ async fn main() {
         InstancedWorldRenderer::new(ctx)
     };
 
-    // 3. Configure screens, camera, popups, settings, & fixed-timestep state.
-    let mut screen = AppScreen::FrontPage;
+    // 3. Configure screens, popups, & fixed-timestep state.
     let mut front_page = FrontPageUi::new();
+    front_page.set_save_summary(startup.save_summary);
     let mut new_game_ui = NewGameUi::new(DEFAULT_SEED);
 
-    let mut camera_rig = CameraRig::fit_graph(&graph, &logistics);
-    let mut settings = GameSettings::default();
+    let mut escape_menu = EscapeMenu::new();
     let mut settings_menu = SettingsMenu::new();
     let mut node_menu = NodeMenu::new();
     let mut accumulator = 0.0f32;
     let mut preview_accum = 0.0f32;
-    let mut user_paused = false;
-    let mut time_scale = 1.0f32;
+    let mut autosave_timer = 0.0f32;
     let mut prev_has_hover_hint = false;
     let mut hud_mouse_captured = false;
 
@@ -849,8 +986,12 @@ async fn main() {
 
         match screen {
             AppScreen::FrontPage => {
+                let prev_settings = settings;
                 let settings_outcome =
-                    settings_menu.update_with_options(&mut settings, false, false, false);
+                    settings_menu.update_with_options(&mut settings, false, false, false, false);
+                if settings != prev_settings {
+                    save_settings_to(&store, &settings);
+                }
                 let action = front_page.update(settings_outcome.is_open);
 
                 match action {
@@ -863,6 +1004,35 @@ async fn main() {
                         new_game_ui.clear_transient_state();
                         renderer.invalidate_static_cache();
                         screen = AppScreen::NewGame;
+                    }
+                    FrontPageAction::Continue => {
+                        if let Some((session, summary)) = restore_saved_session(
+                            &store,
+                            &settings,
+                            screen_width(),
+                            screen_height(),
+                        ) {
+                            active_seed = session.active_seed;
+                            graph = session.graph;
+                            logistics = session.logistics;
+                            sim = session.sim;
+                            paused_farm_rate = session.paused_farm_rate;
+                            user_paused = session.user_paused;
+                            time_scale = session.time_scale;
+                            camera_rig = session.camera_rig;
+                            front_page.set_save_summary(Some(summary));
+                            node_menu.dismiss();
+                            escape_menu.dismiss();
+                            settings_menu.dismiss();
+                            accumulator = 0.0;
+                            autosave_timer = 0.0;
+                            prev_has_hover_hint = false;
+                            hud_mouse_captured = false;
+                            renderer.invalidate_static_cache();
+                            screen = AppScreen::InGame;
+                        } else {
+                            front_page.set_save_summary(None);
+                        }
                     }
                     FrontPageAction::OpenSettings => {
                         settings_menu.open();
@@ -906,13 +1076,17 @@ async fn main() {
             }
 
             AppScreen::NewGame => {
+                let prev_settings = settings;
                 let settings_was_open = settings_menu.is_open;
                 let ng_action = new_game_ui.update(frame_dt, settings_was_open);
                 let settings_outcome = if settings_was_open {
-                    settings_menu.update_with_options(&mut settings, false, false, false)
+                    settings_menu.update_with_options(&mut settings, false, false, false, false)
                 } else {
                     SettingsFrameOutcome::default()
                 };
+                if settings != prev_settings {
+                    save_settings_to(&store, &settings);
+                }
 
                 match ng_action {
                     NewGameAction::BackToFrontPage => {
@@ -943,14 +1117,30 @@ async fn main() {
                         sim = new_sim;
                         paused_farm_rate = None;
                         node_menu.dismiss();
+                        escape_menu.dismiss();
                         settings_menu.dismiss();
                         accumulator = 0.0;
+                        autosave_timer = 0.0;
                         user_paused = false;
                         time_scale = 1.0;
                         prev_has_hover_hint = false;
                         hud_mouse_captured = false;
                         renderer.invalidate_static_cache();
                         camera_rig.reset(&graph, &logistics);
+
+                        // Overwrite the single save slot immediately on New Game.
+                        let summary = save_current_game(
+                            &store,
+                            &active_seed,
+                            &camera_rig,
+                            user_paused,
+                            time_scale,
+                            paused_farm_rate,
+                            &graph,
+                            &logistics,
+                            &sim,
+                        );
+                        front_page.set_save_summary(Some(summary));
                         screen = AppScreen::InGame;
                     }
                     NewGameAction::None => {}
@@ -1025,25 +1215,65 @@ async fn main() {
                     hud_mouse_captured = false;
                 }
 
-                // Coordinate Settings modal (top priority, pauses sim) vs Source/Destination Node Menu.
+                // Coordinate Settings modal, Escape Menu (1: Main Menu, 2: Settings), and Node Menu.
                 let prev_settings = settings;
                 let mut node_outcome = NodeMenuOutcome::default();
-                let settings_outcome = if settings_menu.is_open {
-                    settings_menu.update_with_options(&mut settings, true, true, true)
+                let mut escape_outcome = EscapeMenuOutcome::default();
+                let mut settings_outcome = SettingsFrameOutcome::default();
+
+                if settings_menu.is_open {
+                    settings_outcome =
+                        settings_menu.update_with_options(&mut settings, true, true, true, false);
+                } else if escape_menu.is_open {
+                    escape_outcome = escape_menu.update();
+                    match escape_outcome.action {
+                        EscapeMenuAction::MainMenu => {
+                            settings_outcome.return_to_menu = true;
+                        }
+                        EscapeMenuAction::OpenSettings => {
+                            settings_menu.open();
+                            settings_outcome.is_open = true;
+                            settings_outcome.just_opened = true;
+                            settings_outcome.consumes_world_input = true;
+                        }
+                        EscapeMenuAction::None | EscapeMenuAction::Closed => {}
+                    }
                 } else if node_menu.is_open() {
                     node_outcome = node_menu.update(frame_dt, &mut graph, &mut logistics, &mut sim);
                     if node_outcome.consumed_escape || node_outcome.is_open {
-                        SettingsFrameOutcome {
+                        settings_outcome = SettingsFrameOutcome {
                             cheat_money_grant: settings_menu.poll_cheat_hotkeys(&settings),
                             ..Default::default()
-                        }
+                        };
                     } else {
-                        // Node popup just closed via outside click; check if that click hit the Settings button.
-                        settings_menu.update_with_options(&mut settings, true, true, true)
+                        // Node popup just closed via outside click; check Escape or HUD Settings button.
+                        escape_outcome = escape_menu.update();
+                        if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
+                            settings_outcome = settings_menu.update_with_options(
+                                &mut settings,
+                                true,
+                                true,
+                                true,
+                                false,
+                            );
+                        }
                     }
                 } else {
-                    settings_menu.update_with_options(&mut settings, true, true, true)
-                };
+                    escape_outcome = escape_menu.update();
+                    if !escape_outcome.is_open && !escape_outcome.consumes_world_input {
+                        settings_outcome = settings_menu.update_with_options(
+                            &mut settings,
+                            true,
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                }
+
+                if settings != prev_settings {
+                    save_settings_to(&store, &settings);
+                }
 
                 if settings.storage_capacities != prev_settings.storage_capacities
                     || (settings.base_loading_speed - prev_settings.base_loading_speed).abs()
@@ -1065,11 +1295,25 @@ async fn main() {
                 }
 
                 if settings_outcome.return_to_menu {
+                    let summary = save_current_game(
+                        &store,
+                        &active_seed,
+                        &camera_rig,
+                        user_paused,
+                        time_scale,
+                        paused_farm_rate,
+                        &graph,
+                        &logistics,
+                        &sim,
+                    );
+                    autosave_timer = 0.0;
                     node_menu.dismiss();
+                    escape_menu.dismiss();
                     settings_menu.dismiss();
                     camera_rig.cancel_drag();
                     hud_mouse_captured = false;
                     front_page.clear_transient_state();
+                    front_page.set_save_summary(Some(summary));
                     let (pg, pl, ps) = generate_world(&new_game_ui.preview_seed);
                     preview_graph = pg;
                     preview_logistics = pl;
@@ -1081,14 +1325,15 @@ async fn main() {
                     continue;
                 }
 
-                if settings_outcome.just_opened {
+                if settings_outcome.just_opened || escape_outcome.just_opened {
                     node_menu.dismiss();
                     camera_rig.cancel_drag();
                     hud_mouse_captured = false;
                 }
 
-                let ui_consumes_world =
-                    settings_outcome.consumes_world_input || node_outcome.consumes_world_input;
+                let ui_consumes_world = settings_outcome.consumes_world_input
+                    || escape_outcome.consumes_world_input
+                    || node_outcome.consumes_world_input;
 
                 let mut hovered_node = None;
                 let mut hovered_facility = None;
@@ -1161,7 +1406,8 @@ async fn main() {
                 }
                 prev_has_hover_hint = hovered_facility.is_some() || hovered_node.is_some();
 
-                let effective_paused = user_paused || settings_outcome.is_open;
+                let effective_paused =
+                    user_paused || settings_outcome.is_open || escape_outcome.is_open;
                 let camera = camera_rig.to_camera2d();
                 let highlighted_facility = node_menu.open_facility.or(hovered_facility);
 
@@ -1177,6 +1423,24 @@ async fn main() {
                     if substeps == 8 {
                         accumulator = 0.0;
                     }
+                }
+
+                // Periodic 10-second autosave while in active gameplay.
+                autosave_timer += frame_dt;
+                if autosave_timer >= AUTOSAVE_INTERVAL_SECONDS {
+                    autosave_timer = 0.0;
+                    let summary = save_current_game(
+                        &store,
+                        &active_seed,
+                        &camera_rig,
+                        user_paused,
+                        time_scale,
+                        paused_farm_rate,
+                        &graph,
+                        &logistics,
+                        &sim,
+                    );
+                    front_page.set_save_summary(Some(summary));
                 }
 
                 // Render pass: clear backdrop, flush Macroquad state, run <= 3 GPU instanced draws.
@@ -1195,7 +1459,7 @@ async fn main() {
                     );
                 }
 
-                // Screen-space facility badges, HUD telemetry, node popup, & settings modal.
+                // Screen-space facility badges, HUD telemetry, node popup, Escape menu, & settings modal.
                 set_default_camera();
                 draw_world_labels(&camera, &logistics);
                 draw_hud(
@@ -1210,7 +1474,13 @@ async fn main() {
                     hovered_facility,
                 );
                 node_menu.draw(&logistics, &sim);
-                settings_menu.draw_with_options(&settings, logistics.credits, true, true);
+                if settings_menu.is_open {
+                    escape_menu.draw();
+                    settings_menu.draw_with_options(&settings, logistics.credits, true, true);
+                } else {
+                    settings_menu.draw_with_options(&settings, logistics.credits, true, true);
+                    escape_menu.draw();
+                }
             }
         }
 
@@ -1221,6 +1491,8 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use save::load_save_summary_from;
+    use storage::GAME_SAVE_KEY;
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
@@ -1290,5 +1562,76 @@ mod tests {
 
         let top_right_narrow = top_right_hud_rect_for_width(900.0, top_left).unwrap();
         assert!(!rects_overlap(top_left, top_right_narrow));
+    }
+
+    #[test]
+    fn save_current_game_persists_and_overwrites_single_slot_for_continue() {
+        let store = storage::MemoryStorage::new();
+        let (mut g1, mut l1, mut s1) = generate_world("harbor-7");
+        let cam1 = CameraRig::fit_graph_for_viewport(&g1, &l1, 1280.0, 800.0);
+        l1.credits = 555;
+        for _ in 0..120 {
+            s1.update(&mut g1, &mut l1, FIXED_DT);
+        }
+
+        let sum1 = save_current_game(&store, "harbor-7", &cam1, false, 1.0, None, &g1, &l1, &s1);
+        assert_eq!(sum1.seed, "harbor-7");
+        assert_eq!(sum1.credits, 555);
+        assert_eq!(
+            load_save_summary_from(&store, LANES_PER_DIRECTION).as_ref(),
+            Some(&sum1)
+        );
+
+        // Starting a new game overwrites the single save slot completely.
+        let (g2, l2, s2) = generate_world("river-19");
+        let cam2 = CameraRig::fit_graph_for_viewport(&g2, &l2, 1280.0, 800.0);
+        let sum2 = save_current_game(&store, "river-19", &cam2, false, 1.0, None, &g2, &l2, &s2);
+        assert_eq!(sum2.seed, "river-19");
+        let loaded = load_valid_save_from(&store, LANES_PER_DIRECTION)
+            .and_then(|s| s.restore_world(LANES_PER_DIRECTION))
+            .unwrap();
+        assert_eq!(loaded.active_seed, "river-19");
+        assert_eq!(loaded.logistics.credits, l2.credits);
+    }
+
+    #[test]
+    fn startup_skips_menus_when_autosave_exists_and_shows_front_page_otherwise() {
+        let store = storage::MemoryStorage::new();
+        let settings = GameSettings::default();
+
+        // 1. No autosave -> starts on FrontPage.
+        let no_save = resolve_startup_session(&store, &settings, DEFAULT_SEED, 1280.0, 800.0);
+        assert_eq!(no_save.screen, AppScreen::FrontPage);
+        assert!(no_save.save_summary.is_none());
+
+        // 2. Corrupt/outdated autosave -> falls back to FrontPage.
+        store.set(GAME_SAVE_KEY, "{\"version\":999}");
+        let bad_save = resolve_startup_session(&store, &settings, DEFAULT_SEED, 1280.0, 800.0);
+        assert_eq!(bad_save.screen, AppScreen::FrontPage);
+        assert!(bad_save.save_summary.is_none());
+
+        // 3. Valid autosave -> skips FrontPage and NewGame straight into InGame.
+        let (mut g, mut l, mut s) = generate_world("cedar-42");
+        let mut cam = CameraRig::fit_graph_for_viewport(&g, &l, 1280.0, 800.0);
+        cam.target = Vec2::new(18.0, -9.0);
+        cam.pixels_per_meter = 2.5;
+        l.credits = 777;
+        for _ in 0..90 {
+            s.update(&mut g, &mut l, FIXED_DT);
+        }
+        save_current_game(&store, "cedar-42", &cam, true, 2.0, None, &g, &l, &s);
+
+        let auto_loaded = resolve_startup_session(&store, &settings, DEFAULT_SEED, 1280.0, 800.0);
+        assert_eq!(auto_loaded.screen, AppScreen::InGame);
+        assert_eq!(auto_loaded.active_seed, "cedar-42");
+        assert_eq!(auto_loaded.logistics.credits, 777);
+        assert_eq!(auto_loaded.camera_rig.target, Vec2::new(18.0, -9.0));
+        assert!((auto_loaded.camera_rig.pixels_per_meter - 2.5).abs() < 1e-6);
+        assert!(auto_loaded.user_paused);
+        assert!((auto_loaded.time_scale - 2.0).abs() < 1e-6);
+        assert_eq!(
+            auto_loaded.save_summary.as_ref().map(|s| s.seed.as_str()),
+            Some("cedar-42")
+        );
     }
 }

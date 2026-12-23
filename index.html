@@ -27,6 +27,91 @@
     <canvas id="glcanvas" tabindex="1"></canvas>
     <script src="mq_js_bundle.js"></script>
     <script>
+        (function () {
+            "use strict";
+            var encoder = new TextEncoder();
+            var decoder = new TextDecoder("utf-8");
+            var pendingReadBytes = null;
+
+            function readWasmUtf8(ptr, len) {
+                if (len <= 0) {
+                    return "";
+                }
+                return decoder.decode(new Uint8Array(wasm_memory.buffer, ptr, len));
+            }
+
+            miniquad_add_plugin({
+                name: "incremental_traffic_storage",
+                version: 1,
+                register_plugin: function (importObject) {
+                    importObject.env.incremental_traffic_storage_set = function (
+                        keyPtr,
+                        keyLen,
+                        valPtr,
+                        valLen
+                    ) {
+                        try {
+                            var key = readWasmUtf8(keyPtr, keyLen);
+                            var val = readWasmUtf8(valPtr, valLen);
+                            window.localStorage.setItem(key, val);
+                            return 1;
+                        } catch (_err) {
+                            return 0;
+                        }
+                    };
+
+                    importObject.env.incremental_traffic_storage_get_len = function (
+                        keyPtr,
+                        keyLen
+                    ) {
+                        pendingReadBytes = null;
+                        try {
+                            var key = readWasmUtf8(keyPtr, keyLen);
+                            var raw = window.localStorage.getItem(key);
+                            if (raw === null) {
+                                return -1;
+                            }
+                            pendingReadBytes = encoder.encode(raw);
+                            return pendingReadBytes.length;
+                        } catch (_err) {
+                            pendingReadBytes = null;
+                            return -1;
+                        }
+                    };
+
+                    importObject.env.incremental_traffic_storage_get_copy = function (
+                        dstPtr,
+                        dstLen
+                    ) {
+                        try {
+                            if (pendingReadBytes && dstLen > 0) {
+                                var count = Math.min(dstLen, pendingReadBytes.length);
+                                new Uint8Array(wasm_memory.buffer, dstPtr, count).set(
+                                    pendingReadBytes.subarray(0, count)
+                                );
+                            }
+                        } finally {
+                            pendingReadBytes = null;
+                        }
+                    };
+
+                    importObject.env.incremental_traffic_storage_remove = function (
+                        keyPtr,
+                        keyLen
+                    ) {
+                        try {
+                            var key = readWasmUtf8(keyPtr, keyLen);
+                            window.localStorage.removeItem(key);
+                            return 1;
+                        } catch (_err) {
+                            return 0;
+                        }
+                    };
+                }
+            });
+        })();
+    </script>
+    <script>
         load("incremental-traffic.wasm");
     </script>
 </body>

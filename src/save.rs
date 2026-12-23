@@ -1,0 +1,2062 @@
+//! Zero-dependency versioned JSON save/load serialization for the single active
+//! game autosave slot and persistent user settings.
+//!
+//! Static world geometry (`RoadGraph` curves/splines, facility pad positions,
+//! and shortest-path distance fields) is deterministically regenerated from
+//! `active_seed` on load, keeping the serialized save compact and fast.
+
+use std::fmt::Write as _;
+
+use macroquad::math::Vec2;
+
+use crate::logistics::{
+    BayActivity, BaySlot, CommodityKind, DeliveryRateTracker, FacilityUpgrades, LogisticsWorld,
+    MAX_FACILITY_BAYS, MAX_STORAGE_CAPACITY, MAX_TRANSFER_SPEED, MIN_STORAGE_CAPACITY,
+    MIN_TRANSFER_SPEED,
+};
+use crate::road_graph::{
+    hash_seed, IntersectionOccupancy, LightPhase, RoadGraph, SignalAxis, TrafficLightState,
+    TrafficRule,
+};
+use crate::settings::{key_from_label, key_label, GameSettings};
+use crate::storage::{Storage, GAME_SAVE_KEY, SETTINGS_SAVE_KEY};
+use crate::vehicle::{
+    FacilityDrive, TrafficSimulation, TruckPhase, TruckState, Vehicle, VehicleRole,
+};
+
+/// Schema version for the single active-game save slot.
+/// Incompatible or corrupted saves are ignored and overwritten on the next New Game.
+pub const SAVE_FORMAT_VERSION: u32 = 1;
+/// Schema version for persisted user settings.
+pub const SETTINGS_FORMAT_VERSION: u32 = 1;
+
+/// Lightweight summary displayed on the Front Page "Continue" button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveSummary {
+    pub seed: String,
+    pub credits: u64,
+    pub total_delivered: u64,
+    pub truck_count: usize,
+}
+
+/// Complete restored world and session state ready to resume in `AppScreen::InGame`.
+pub struct RestoredWorld {
+    pub active_seed: String,
+    pub graph: RoadGraph,
+    pub logistics: LogisticsWorld,
+    pub sim: TrafficSimulation,
+    pub camera_target: Vec2,
+    pub camera_ppm: f32,
+    pub user_paused: bool,
+    pub time_scale: f32,
+    pub paused_farm_rate: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedNodeState {
+    pub rule: TrafficRule,
+    pub occupancy: IntersectionOccupancy,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedBayState {
+    pub occupant: Option<usize>,
+    pub activity: BayActivity,
+    pub progress: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedFacilityState {
+    pub inventory: u32,
+    pub max_inventory: u32,
+    pub production_rate: f32,
+    pub production_accum: f32,
+    pub transfer_rate: f32,
+    pub total_produced: u64,
+    pub total_delivered: u64,
+    pub activity_pulse: f32,
+    pub upgrades: FacilityUpgrades,
+    pub bays: Vec<SavedBayState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedLogisticsState {
+    pub credits: u64,
+    pub payout_per_circle: u64,
+    pub storage_capacities: [u32; 4],
+    pub base_loading_speed: f32,
+    pub base_unloading_speed: f32,
+    pub delivery_rate: DeliveryRateTracker,
+    pub facilities: Vec<SavedFacilityState>,
+    pub routes_trucks_purchased: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedSimulationState {
+    pub tick_count: u64,
+    pub total_trips_completed: u64,
+    pub rng_state: u64,
+    pub vehicles: Vec<Vehicle>,
+}
+
+/// Serializable snapshot of the active game's seed and mutable simulation state.
+#[derive(Clone, Debug)]
+pub struct GameSave {
+    pub version: u32,
+    pub active_seed: String,
+    pub saved_at_secs: f64,
+    pub camera_target: [f32; 2],
+    pub camera_ppm: f32,
+    pub user_paused: bool,
+    pub time_scale: f32,
+    pub paused_farm_rate: Option<f32>,
+    pub nodes: Vec<SavedNodeState>,
+    pub logistics: SavedLogisticsState,
+    pub sim: SavedSimulationState,
+}
+
+impl GameSave {
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture(
+        active_seed: &str,
+        saved_at_secs: f64,
+        camera_target: Vec2,
+        camera_ppm: f32,
+        user_paused: bool,
+        time_scale: f32,
+        paused_farm_rate: Option<f32>,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        sim: &TrafficSimulation,
+    ) -> Self {
+        let nodes = graph
+            .nodes
+            .iter()
+            .map(|n| SavedNodeState {
+                rule: n.rule,
+                occupancy: n.occupancy,
+            })
+            .collect();
+
+        let facilities = logistics
+            .facilities
+            .iter()
+            .map(|f| SavedFacilityState {
+                inventory: f.inventory,
+                max_inventory: f.max_inventory,
+                production_rate: f.production_rate,
+                production_accum: f.production_accum,
+                transfer_rate: f.transfer_rate,
+                total_produced: f.total_produced,
+                total_delivered: f.total_delivered,
+                activity_pulse: f.activity_pulse,
+                upgrades: f.upgrades,
+                bays: f
+                    .bays
+                    .iter()
+                    .map(|b| SavedBayState {
+                        occupant: b.occupant,
+                        activity: b.activity,
+                        progress: b.progress,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let routes_trucks_purchased = logistics
+            .routes
+            .iter()
+            .map(|r| r.trucks_purchased)
+            .collect();
+
+        Self {
+            version: SAVE_FORMAT_VERSION,
+            active_seed: active_seed.to_owned(),
+            saved_at_secs,
+            camera_target: [camera_target.x, camera_target.y],
+            camera_ppm,
+            user_paused,
+            time_scale,
+            paused_farm_rate,
+            nodes,
+            logistics: SavedLogisticsState {
+                credits: logistics.credits,
+                payout_per_circle: logistics.payout_per_circle,
+                storage_capacities: logistics.storage_capacities,
+                base_loading_speed: logistics.base_loading_speed,
+                base_unloading_speed: logistics.base_unloading_speed,
+                delivery_rate: logistics.delivery_rate,
+                facilities,
+                routes_trucks_purchased,
+            },
+            sim: SavedSimulationState {
+                tick_count: sim.tick_count,
+                total_trips_completed: sim.total_trips_completed,
+                rng_state: sim.rng_state(),
+                vehicles: sim.vehicles.clone(),
+            },
+        }
+    }
+
+    pub fn summary(&self) -> SaveSummary {
+        let total_delivered = self
+            .logistics
+            .facilities
+            .iter()
+            .map(|f| f.total_delivered)
+            .sum();
+        let truck_count = self
+            .sim
+            .vehicles
+            .iter()
+            .filter(|v| v.as_truck().is_some())
+            .count();
+
+        SaveSummary {
+            seed: self.active_seed.clone(),
+            credits: self.logistics.credits,
+            total_delivered,
+            truck_count,
+        }
+    }
+
+    /// Rebuilds the deterministic map from `active_seed` and overlays all saved state.
+    /// Returns `None` if the save is incompatible or contains invalid/corrupted values.
+    pub fn restore_world(&self, lanes_per_direction: usize) -> Option<RestoredWorld> {
+        if self.version != SAVE_FORMAT_VERSION {
+            return None;
+        }
+        if !self.camera_target[0].is_finite()
+            || !self.camera_target[1].is_finite()
+            || !self.camera_ppm.is_finite()
+            || self.camera_ppm <= 0.0
+            || !self.time_scale.is_finite()
+            || self.time_scale <= 0.0
+        {
+            return None;
+        }
+        if let Some(rate) = self.paused_farm_rate {
+            if !rate.is_finite() || rate < 0.0 {
+                return None;
+            }
+        }
+
+        let numeric_seed = hash_seed(&self.active_seed);
+        let mut graph = RoadGraph::new_organic(numeric_seed, lanes_per_direction);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(self.sim.rng_state);
+
+        if self.nodes.len() != graph.nodes.len() {
+            return None;
+        }
+        if self.logistics.facilities.len() != logistics.facilities.len() {
+            return None;
+        }
+        if self.logistics.routes_trucks_purchased.len() != logistics.routes.len() {
+            return None;
+        }
+
+        for (node, saved_node) in graph.nodes.iter_mut().zip(self.nodes.iter()) {
+            if !validate_traffic_rule(&saved_node.rule)
+                || !validate_occupancy(&saved_node.occupancy)
+            {
+                return None;
+            }
+            node.rule = saved_node.rule;
+            node.sync_radius_for_rule();
+            node.occupancy = saved_node.occupancy;
+        }
+        graph.geometry_revision = graph.geometry_revision.wrapping_add(1);
+
+        let dr = &self.logistics.delivery_rate;
+        if !dr.window_seconds.is_finite()
+            || !dr.elapsed.is_finite()
+            || dr.elapsed < 0.0
+            || !dr.circles_per_minute.is_finite()
+            || dr.circles_per_minute < 0.0
+        {
+            return None;
+        }
+        if !self.logistics.base_loading_speed.is_finite()
+            || !self.logistics.base_unloading_speed.is_finite()
+        {
+            return None;
+        }
+
+        logistics.credits = self.logistics.credits;
+        logistics.payout_per_circle = self.logistics.payout_per_circle;
+        logistics.storage_capacities = self
+            .logistics
+            .storage_capacities
+            .map(|c| c.clamp(MIN_STORAGE_CAPACITY, MAX_STORAGE_CAPACITY));
+        logistics.base_loading_speed = self
+            .logistics
+            .base_loading_speed
+            .clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+        logistics.base_unloading_speed = self
+            .logistics
+            .base_unloading_speed
+            .clamp(MIN_TRANSFER_SPEED, MAX_TRANSFER_SPEED);
+        logistics.delivery_rate = DeliveryRateTracker {
+            window_seconds: dr.window_seconds.max(1.0),
+            elapsed: dr.elapsed,
+            current_window_count: dr.current_window_count,
+            last_window_count: dr.last_window_count,
+            circles_per_minute: dr.circles_per_minute,
+            completed_windows: dr.completed_windows,
+        };
+
+        for (fac, saved_fac) in logistics
+            .facilities
+            .iter_mut()
+            .zip(self.logistics.facilities.iter())
+        {
+            if saved_fac.bays.is_empty() || saved_fac.bays.len() > MAX_FACILITY_BAYS {
+                return None;
+            }
+            if !saved_fac.production_rate.is_finite()
+                || saved_fac.production_rate < 0.0
+                || !saved_fac.production_accum.is_finite()
+                || saved_fac.production_accum < 0.0
+                || !saved_fac.transfer_rate.is_finite()
+                || saved_fac.transfer_rate <= 0.0
+                || !saved_fac.activity_pulse.is_finite()
+            {
+                return None;
+            }
+
+            fac.inventory = saved_fac.inventory.min(saved_fac.max_inventory);
+            fac.max_inventory = saved_fac.max_inventory;
+            fac.production_rate = saved_fac.production_rate;
+            fac.production_accum = saved_fac.production_accum;
+            fac.transfer_rate = saved_fac.transfer_rate;
+            fac.total_produced = saved_fac.total_produced;
+            fac.total_delivered = saved_fac.total_delivered;
+            fac.activity_pulse = saved_fac.activity_pulse.clamp(0.0, 1.0);
+            fac.upgrades = saved_fac.upgrades;
+
+            fac.bays.clear();
+            for sb in &saved_fac.bays {
+                if !sb.progress.is_finite() {
+                    return None;
+                }
+                let mut bay = BaySlot::new(fac.block_center, Vec2::Y);
+                bay.occupant = sb.occupant;
+                bay.activity = sb.activity;
+                bay.progress = sb.progress.clamp(0.0, 1.0);
+                fac.bays.push(bay);
+            }
+            fac.relayout_bays();
+        }
+
+        for (route, &purchased) in logistics
+            .routes
+            .iter_mut()
+            .zip(self.logistics.routes_trucks_purchased.iter())
+        {
+            route.trucks_purchased = purchased;
+        }
+        logistics.set_cached_graph_revision(graph.geometry_revision);
+
+        for v in &self.sim.vehicles {
+            if !validate_vehicle(v, &graph, &logistics) {
+                return None;
+            }
+        }
+        sim.tick_count = self.sim.tick_count;
+        sim.total_trips_completed = self.sim.total_trips_completed;
+        sim.vehicles = self.sim.vehicles.clone();
+
+        Some(RestoredWorld {
+            active_seed: self.active_seed.clone(),
+            graph,
+            logistics,
+            sim,
+            camera_target: Vec2::new(self.camera_target[0], self.camera_target[1]),
+            camera_ppm: self.camera_ppm.clamp(0.45, 14.0),
+            user_paused: self.user_paused,
+            time_scale: self.time_scale.clamp(0.25, 16.0),
+            paused_farm_rate: self.paused_farm_rate,
+        })
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut w = json::Writer::with_capacity(4096);
+        w.begin_object();
+        w.field_u64("version", self.version as u64);
+        w.field_str("active_seed", &self.active_seed);
+        w.field_f64("saved_at_secs", self.saved_at_secs);
+        w.field_key("camera_target");
+        w.begin_array();
+        w.f32(self.camera_target[0]);
+        w.f32(self.camera_target[1]);
+        w.end_array();
+        w.field_f32("camera_ppm", self.camera_ppm);
+        w.field_bool("user_paused", self.user_paused);
+        w.field_f32("time_scale", self.time_scale);
+        w.field_opt_f32("paused_farm_rate", self.paused_farm_rate);
+
+        w.field_key("nodes");
+        w.begin_array();
+        for n in &self.nodes {
+            write_saved_node(&mut w, n);
+        }
+        w.end_array();
+
+        w.field_key("logistics");
+        write_saved_logistics(&mut w, &self.logistics);
+
+        w.field_key("sim");
+        write_saved_sim(&mut w, &self.sim);
+
+        w.end_object();
+        w.finish()
+    }
+
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let root = json::parse(raw)?;
+        let obj = root.as_object()?;
+        let version = obj.get("version")?.as_u32()?;
+        if version != SAVE_FORMAT_VERSION {
+            return None;
+        }
+        let active_seed = obj.get("active_seed")?.as_str()?.to_owned();
+        let saved_at_secs = obj.get("saved_at_secs")?.as_f64()?;
+        let cam_arr = obj.get("camera_target")?.as_array()?;
+        if cam_arr.len() != 2 {
+            return None;
+        }
+        let camera_target = [cam_arr[0].as_f32()?, cam_arr[1].as_f32()?];
+        let camera_ppm = obj.get("camera_ppm")?.as_f32()?;
+        let user_paused = obj.get("user_paused")?.as_bool()?;
+        let time_scale = obj.get("time_scale")?.as_f32()?;
+        let paused_farm_rate = obj.get("paused_farm_rate")?.as_opt_f32()?;
+
+        let nodes_arr = obj.get("nodes")?.as_array()?;
+        let mut nodes = Vec::with_capacity(nodes_arr.len());
+        for item in nodes_arr {
+            nodes.push(read_saved_node(item)?);
+        }
+
+        let logistics = read_saved_logistics(obj.get("logistics")?)?;
+        let sim = read_saved_sim(obj.get("sim")?)?;
+
+        Some(Self {
+            version,
+            active_seed,
+            saved_at_secs,
+            camera_target,
+            camera_ppm,
+            user_paused,
+            time_scale,
+            paused_farm_rate,
+            nodes,
+            logistics,
+            sim,
+        })
+    }
+}
+
+/// Persists a [`GameSave`] snapshot into `store`, overwriting any previous save.
+pub fn save_game_to(store: &dyn Storage, save: &GameSave) -> bool {
+    store.set(GAME_SAVE_KEY, &save.to_json())
+}
+
+/// Loads and structurally validates a [`GameSave`] against `lanes_per_direction`.
+pub fn load_valid_save_from(store: &dyn Storage, lanes_per_direction: usize) -> Option<GameSave> {
+    let raw = store.get(GAME_SAVE_KEY)?;
+    let save = GameSave::from_json(&raw)?;
+    save.restore_world(lanes_per_direction)?;
+    Some(save)
+}
+
+/// Loads and validates a [`SaveSummary`] for the Front Page Continue button.
+#[cfg(test)]
+pub fn load_save_summary_from(
+    store: &dyn Storage,
+    lanes_per_direction: usize,
+) -> Option<SaveSummary> {
+    load_valid_save_from(store, lanes_per_direction).map(|s| s.summary())
+}
+
+/// Serializes [`GameSettings`] into compact JSON.
+pub fn settings_to_json(settings: &GameSettings) -> String {
+    let mut w = json::Writer::with_capacity(512);
+    w.begin_object();
+    w.field_u64("version", SETTINGS_FORMAT_VERSION as u64);
+    w.field_f32("scroll_sensitivity", settings.scroll_sensitivity);
+    w.field_str("cheat_money_key", key_label(settings.cheat_money_key));
+    w.field_key("storage_capacities");
+    w.begin_array();
+    for cap in settings.storage_capacities {
+        w.u64(cap as u64);
+    }
+    w.end_array();
+    w.field_f32("base_loading_speed", settings.base_loading_speed);
+    w.field_f32("base_unloading_speed", settings.base_unloading_speed);
+    w.end_object();
+    w.finish()
+}
+
+/// Parses [`GameSettings`] from JSON, returning `None` if outdated or invalid.
+pub fn settings_from_json(raw: &str) -> Option<GameSettings> {
+    let root = json::parse(raw)?;
+    let obj = root.as_object()?;
+    if obj.get("version")?.as_u32()? != SETTINGS_FORMAT_VERSION {
+        return None;
+    }
+
+    let mut settings = GameSettings::default();
+    let scroll = obj.get("scroll_sensitivity")?.as_f32()?;
+    if !scroll.is_finite() {
+        return None;
+    }
+    settings.set_scroll_sensitivity(scroll);
+
+    let key_str = obj.get("cheat_money_key")?.as_str()?;
+    let key = key_from_label(key_str)?;
+    settings.set_cheat_money_key(key);
+
+    let caps = obj.get("storage_capacities")?.as_array()?;
+    if caps.len() != 4 {
+        return None;
+    }
+    for (idx, item) in caps.iter().enumerate() {
+        settings.set_storage_capacity(idx, item.as_u32()?);
+    }
+
+    let load_spd = obj.get("base_loading_speed")?.as_f32()?;
+    let unload_spd = obj.get("base_unloading_speed")?.as_f32()?;
+    if !load_spd.is_finite() || !unload_spd.is_finite() {
+        return None;
+    }
+    settings.set_base_loading_speed(load_spd);
+    settings.set_base_unloading_speed(unload_spd);
+
+    Some(settings)
+}
+
+pub fn save_settings_to(store: &dyn Storage, settings: &GameSettings) -> bool {
+    store.set(SETTINGS_SAVE_KEY, &settings_to_json(settings))
+}
+
+pub fn load_settings_from(store: &dyn Storage) -> Option<GameSettings> {
+    let raw = store.get(SETTINGS_SAVE_KEY)?;
+    settings_from_json(&raw)
+}
+
+fn validate_traffic_rule(rule: &TrafficRule) -> bool {
+    match *rule {
+        TrafficRule::Yield => true,
+        TrafficRule::StopSign { min_stop_time } => {
+            min_stop_time.is_finite() && min_stop_time >= 0.0
+        }
+        TrafficRule::TrafficLight(light) => {
+            light.timer.is_finite()
+                && light.timer >= 0.0
+                && light.green_duration.is_finite()
+                && light.green_duration > 0.0
+                && light.yellow_duration.is_finite()
+                && light.yellow_duration > 0.0
+                && light.all_red_duration.is_finite()
+                && light.all_red_duration > 0.0
+        }
+        TrafficRule::Roundabout { inner_radius } => {
+            inner_radius.is_finite() && inner_radius > 0.0
+        }
+    }
+}
+
+fn validate_occupancy(occ: &IntersectionOccupancy) -> bool {
+    occ.hold_timer.is_finite()
+        && occ.hold_timer >= 0.0
+        && occ
+            .active_approach_dir
+            .is_none_or(|d| d.x.is_finite() && d.y.is_finite())
+}
+
+fn validate_vehicle(v: &Vehicle, graph: &RoadGraph, logistics: &LogisticsWorld) -> bool {
+    if v.road_id >= graph.edges.len() || v.lane_index >= graph.edges[v.road_id].lanes.len() {
+        return false;
+    }
+    if !v.distance_along_road.is_finite()
+        || v.distance_along_road < 0.0
+        || !v.current_speed.is_finite()
+        || v.current_speed < 0.0
+        || !v.length.is_finite()
+        || v.length <= 0.0
+        || !v.width.is_finite()
+        || v.width <= 0.0
+        || !v.target_speed.is_finite()
+        || v.target_speed <= 0.0
+        || !v.brake_intensity.is_finite()
+        || !v.stop_wait_time.is_finite()
+        || v.stop_wait_time < 0.0
+        || v.color.iter().any(|c| !c.is_finite())
+    {
+        return false;
+    }
+    if let Some((nr, nl)) = v.next_route {
+        if nr >= graph.edges.len() || nl >= graph.edges[nr].lanes.len() {
+            return false;
+        }
+    }
+    if let Some((pr, pl)) = v.prev_route {
+        if pr >= graph.edges.len() || pl >= graph.edges[pr].lanes.len() {
+            return false;
+        }
+    }
+    if let Some((fid, bay_idx)) = v.prev_facility_exit {
+        if fid >= logistics.facilities.len() || bay_idx >= logistics.facilities[fid].bays.len() {
+            return false;
+        }
+    }
+    if let Some(drive) = v.facility_drive {
+        match drive {
+            FacilityDrive::Entering {
+                facility_id,
+                bay_index,
+                dist,
+                from_road,
+                from_lane,
+            } => {
+                if facility_id >= logistics.facilities.len()
+                    || bay_index.is_some_and(|b| b >= logistics.facilities[facility_id].bays.len())
+                    || !dist.is_finite()
+                    || dist < 0.0
+                    || from_road >= graph.edges.len()
+                    || from_lane >= graph.edges[from_road].lanes.len()
+                {
+                    return false;
+                }
+            }
+            FacilityDrive::Exiting {
+                facility_id,
+                holding_bay_index,
+                path_bay_index,
+                dist,
+                target_fid,
+                out_route,
+                stop_wait_time,
+                ..
+            } => {
+                if facility_id >= logistics.facilities.len()
+                    || holding_bay_index
+                        .is_some_and(|b| b >= logistics.facilities[facility_id].bays.len())
+                    || path_bay_index >= logistics.facilities[facility_id].bays.len()
+                    || !dist.is_finite()
+                    || dist < 0.0
+                    || target_fid >= logistics.facilities.len()
+                    || out_route.is_some_and(|(r, l)| {
+                        r >= graph.edges.len() || l >= graph.edges[r].lanes.len()
+                    })
+                    || !stop_wait_time.is_finite()
+                    || stop_wait_time < 0.0
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(cn) = v.claimed_node {
+        if cn >= graph.nodes.len() {
+            return false;
+        }
+    }
+
+    match v.role {
+        VehicleRole::Ambient => true,
+        VehicleRole::DeliveryTruck(t) => {
+            if t.source_id >= logistics.facilities.len() || t.dest_id >= logistics.facilities.len()
+            {
+                return false;
+            }
+            match t.phase {
+                TruckPhase::HeadingToSource | TruckPhase::HeadingToDestination => true,
+                TruckPhase::LoadingAtSource {
+                    bay_index,
+                    wait_timer,
+                    transfer_accum,
+                } => {
+                    bay_index < logistics.facilities[t.source_id].bays.len()
+                        && wait_timer.is_finite()
+                        && wait_timer >= 0.0
+                        && transfer_accum.is_finite()
+                        && transfer_accum >= 0.0
+                }
+                TruckPhase::UnloadingAtDestination {
+                    bay_index,
+                    wait_timer,
+                    transfer_accum,
+                    ..
+                } => {
+                    bay_index < logistics.facilities[t.dest_id].bays.len()
+                        && wait_timer.is_finite()
+                        && wait_timer >= 0.0
+                        && transfer_accum.is_finite()
+                        && transfer_accum >= 0.0
+                }
+                TruckPhase::WaitingToDispatch {
+                    facility_id,
+                    bay_index,
+                    ..
+                } => {
+                    facility_id < logistics.facilities.len()
+                        && bay_index < logistics.facilities[facility_id].bays.len()
+                }
+            }
+        }
+    }
+}
+
+fn signal_axis_str(axis: SignalAxis) -> &'static str {
+    match axis {
+        SignalAxis::NorthSouth => "ns",
+        SignalAxis::EastWest => "ew",
+    }
+}
+
+fn parse_signal_axis(s: &str) -> Option<SignalAxis> {
+    match s {
+        "ns" => Some(SignalAxis::NorthSouth),
+        "ew" => Some(SignalAxis::EastWest),
+        _ => None,
+    }
+}
+
+fn light_phase_str(phase: LightPhase) -> &'static str {
+    match phase {
+        LightPhase::Green => "green",
+        LightPhase::Yellow => "yellow",
+        LightPhase::AllRed => "all_red",
+    }
+}
+
+fn parse_light_phase(s: &str) -> Option<LightPhase> {
+    match s {
+        "green" => Some(LightPhase::Green),
+        "yellow" => Some(LightPhase::Yellow),
+        "all_red" => Some(LightPhase::AllRed),
+        _ => None,
+    }
+}
+
+fn bay_activity_str(act: BayActivity) -> &'static str {
+    match act {
+        BayActivity::Empty => "empty",
+        BayActivity::Loading => "loading",
+        BayActivity::Unloading => "unloading",
+        BayActivity::WaitingEmpty => "waiting_empty",
+        BayActivity::ReadyToExit => "ready_to_exit",
+    }
+}
+
+fn parse_bay_activity(s: &str) -> Option<BayActivity> {
+    match s {
+        "empty" => Some(BayActivity::Empty),
+        "loading" => Some(BayActivity::Loading),
+        "unloading" => Some(BayActivity::Unloading),
+        "waiting_empty" => Some(BayActivity::WaitingEmpty),
+        "ready_to_exit" => Some(BayActivity::ReadyToExit),
+        _ => None,
+    }
+}
+
+fn commodity_str(c: CommodityKind) -> &'static str {
+    match c {
+        CommodityKind::Circle => "circle",
+    }
+}
+
+fn parse_commodity(s: &str) -> Option<CommodityKind> {
+    match s {
+        "circle" => Some(CommodityKind::Circle),
+        _ => None,
+    }
+}
+
+fn write_saved_node(w: &mut json::Writer, node: &SavedNodeState) {
+    w.begin_object();
+    w.field_key("rule");
+    w.begin_object();
+    match node.rule {
+        TrafficRule::Yield => {
+            w.field_str("kind", "yield");
+        }
+        TrafficRule::StopSign { min_stop_time } => {
+            w.field_str("kind", "stop_sign");
+            w.field_f32("min_stop_time", min_stop_time);
+        }
+        TrafficRule::TrafficLight(light) => {
+            w.field_str("kind", "traffic_light");
+            w.field_str("active_axis", signal_axis_str(light.active_axis));
+            w.field_str("phase", light_phase_str(light.phase));
+            w.field_f32("timer", light.timer);
+            w.field_f32("green_duration", light.green_duration);
+            w.field_f32("yellow_duration", light.yellow_duration);
+            w.field_f32("all_red_duration", light.all_red_duration);
+        }
+        TrafficRule::Roundabout { inner_radius } => {
+            w.field_str("kind", "roundabout");
+            w.field_f32("inner_radius", inner_radius);
+        }
+    }
+    w.end_object();
+
+    w.field_key("occupancy");
+    w.begin_object();
+    w.field_opt_u64("active_vehicle", node.occupancy.active_vehicle.map(|id| id as u64));
+    w.field_opt_str(
+        "active_axis",
+        node.occupancy.active_axis.map(signal_axis_str),
+    );
+    w.field_key("active_approach_dir");
+    match node.occupancy.active_approach_dir {
+        Some(dir) => {
+            w.begin_array();
+            w.f32(dir.x);
+            w.f32(dir.y);
+            w.end_array();
+        }
+        None => w.null(),
+    }
+    w.field_u64("occupants", node.occupancy.occupants as u64);
+    w.field_f32("hold_timer", node.occupancy.hold_timer);
+    w.end_object();
+
+    w.end_object();
+}
+
+fn read_saved_node(val: &json::Value) -> Option<SavedNodeState> {
+    let obj = val.as_object()?;
+    let rule_obj = obj.get("rule")?.as_object()?;
+    let rule = match rule_obj.get("kind")?.as_str()? {
+        "yield" => TrafficRule::Yield,
+        "stop_sign" => TrafficRule::StopSign {
+            min_stop_time: rule_obj.get("min_stop_time")?.as_f32()?,
+        },
+        "traffic_light" => TrafficRule::TrafficLight(TrafficLightState {
+            active_axis: parse_signal_axis(rule_obj.get("active_axis")?.as_str()?)?,
+            phase: parse_light_phase(rule_obj.get("phase")?.as_str()?)?,
+            timer: rule_obj.get("timer")?.as_f32()?,
+            green_duration: rule_obj.get("green_duration")?.as_f32()?,
+            yellow_duration: rule_obj.get("yellow_duration")?.as_f32()?,
+            all_red_duration: rule_obj.get("all_red_duration")?.as_f32()?,
+        }),
+        "roundabout" => TrafficRule::Roundabout {
+            inner_radius: rule_obj.get("inner_radius")?.as_f32()?,
+        },
+        _ => return None,
+    };
+
+    let occ_obj = obj.get("occupancy")?.as_object()?;
+    let active_vehicle = occ_obj.get("active_vehicle")?.as_opt_usize()?;
+    let active_axis = match occ_obj.get("active_axis")?.as_opt_str()? {
+        Some(s) => Some(parse_signal_axis(s)?),
+        None => None,
+    };
+    let active_approach_dir = match occ_obj.get("active_approach_dir")? {
+        json::Value::Null => None,
+        other => {
+            let arr = other.as_array()?;
+            if arr.len() != 2 {
+                return None;
+            }
+            Some(Vec2::new(arr[0].as_f32()?, arr[1].as_f32()?))
+        }
+    };
+    let occupants = occ_obj.get("occupants")?.as_u32()?;
+    let hold_timer = occ_obj.get("hold_timer")?.as_f32()?;
+
+    Some(SavedNodeState {
+        rule,
+        occupancy: IntersectionOccupancy {
+            active_vehicle,
+            active_axis,
+            active_approach_dir,
+            occupants,
+            hold_timer,
+        },
+    })
+}
+
+fn write_saved_logistics(w: &mut json::Writer, log: &SavedLogisticsState) {
+    w.begin_object();
+    w.field_u64("credits", log.credits);
+    w.field_u64("payout_per_circle", log.payout_per_circle);
+
+    w.field_key("storage_capacities");
+    w.begin_array();
+    for cap in log.storage_capacities {
+        w.u64(cap as u64);
+    }
+    w.end_array();
+
+    w.field_f32("base_loading_speed", log.base_loading_speed);
+    w.field_f32("base_unloading_speed", log.base_unloading_speed);
+
+    w.field_key("delivery_rate");
+    w.begin_object();
+    w.field_f32("window_seconds", log.delivery_rate.window_seconds);
+    w.field_f32("elapsed", log.delivery_rate.elapsed);
+    w.field_u64(
+        "current_window_count",
+        log.delivery_rate.current_window_count as u64,
+    );
+    w.field_u64(
+        "last_window_count",
+        log.delivery_rate.last_window_count as u64,
+    );
+    w.field_f32("circles_per_minute", log.delivery_rate.circles_per_minute);
+    w.field_u64("completed_windows", log.delivery_rate.completed_windows);
+    w.end_object();
+
+    w.field_key("facilities");
+    w.begin_array();
+    for f in &log.facilities {
+        w.begin_object();
+        w.field_u64("inventory", f.inventory as u64);
+        w.field_u64("max_inventory", f.max_inventory as u64);
+        w.field_f32("production_rate", f.production_rate);
+        w.field_f32("production_accum", f.production_accum);
+        w.field_f32("transfer_rate", f.transfer_rate);
+        w.field_u64("total_produced", f.total_produced);
+        w.field_u64("total_delivered", f.total_delivered);
+        w.field_f32("activity_pulse", f.activity_pulse);
+
+        w.field_key("upgrades");
+        w.begin_object();
+        w.field_u64("production_level", f.upgrades.production_level as u64);
+        w.field_u64("storage_level", f.upgrades.storage_level as u64);
+        w.field_u64("transfer_level", f.upgrades.transfer_level as u64);
+        w.field_u64("bay_upgrades", f.upgrades.bay_upgrades as u64);
+        w.field_u64("payout_level", f.upgrades.payout_level as u64);
+        w.end_object();
+
+        w.field_key("bays");
+        w.begin_array();
+        for b in &f.bays {
+            w.begin_object();
+            w.field_opt_u64("occupant", b.occupant.map(|o| o as u64));
+            w.field_str("activity", bay_activity_str(b.activity));
+            w.field_f32("progress", b.progress);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+
+    w.field_key("routes_trucks_purchased");
+    w.begin_array();
+    for &count in &log.routes_trucks_purchased {
+        w.u64(count as u64);
+    }
+    w.end_array();
+
+    w.end_object();
+}
+
+fn read_saved_logistics(val: &json::Value) -> Option<SavedLogisticsState> {
+    let obj = val.as_object()?;
+    let credits = obj.get("credits")?.as_u64()?;
+    let payout_per_circle = obj.get("payout_per_circle")?.as_u64()?;
+
+    let caps_arr = obj.get("storage_capacities")?.as_array()?;
+    if caps_arr.len() != 4 {
+        return None;
+    }
+    let storage_capacities = [
+        caps_arr[0].as_u32()?,
+        caps_arr[1].as_u32()?,
+        caps_arr[2].as_u32()?,
+        caps_arr[3].as_u32()?,
+    ];
+
+    let base_loading_speed = obj.get("base_loading_speed")?.as_f32()?;
+    let base_unloading_speed = obj.get("base_unloading_speed")?.as_f32()?;
+
+    let dr_obj = obj.get("delivery_rate")?.as_object()?;
+    let delivery_rate = DeliveryRateTracker {
+        window_seconds: dr_obj.get("window_seconds")?.as_f32()?,
+        elapsed: dr_obj.get("elapsed")?.as_f32()?,
+        current_window_count: dr_obj.get("current_window_count")?.as_u32()?,
+        last_window_count: dr_obj.get("last_window_count")?.as_u32()?,
+        circles_per_minute: dr_obj.get("circles_per_minute")?.as_f32()?,
+        completed_windows: dr_obj.get("completed_windows")?.as_u64()?,
+    };
+
+    let fac_arr = obj.get("facilities")?.as_array()?;
+    let mut facilities = Vec::with_capacity(fac_arr.len());
+    for fval in fac_arr {
+        let fobj = fval.as_object()?;
+        let up_obj = fobj.get("upgrades")?.as_object()?;
+        let upgrades = FacilityUpgrades {
+            production_level: up_obj.get("production_level")?.as_u32()?,
+            storage_level: up_obj.get("storage_level")?.as_u32()?,
+            transfer_level: up_obj.get("transfer_level")?.as_u32()?,
+            bay_upgrades: up_obj.get("bay_upgrades")?.as_u32()?,
+            payout_level: up_obj.get("payout_level")?.as_u32()?,
+        };
+
+        let bays_arr = fobj.get("bays")?.as_array()?;
+        let mut bays = Vec::with_capacity(bays_arr.len());
+        for bval in bays_arr {
+            let bobj = bval.as_object()?;
+            bays.push(SavedBayState {
+                occupant: bobj.get("occupant")?.as_opt_usize()?,
+                activity: parse_bay_activity(bobj.get("activity")?.as_str()?)?,
+                progress: bobj.get("progress")?.as_f32()?,
+            });
+        }
+
+        facilities.push(SavedFacilityState {
+            inventory: fobj.get("inventory")?.as_u32()?,
+            max_inventory: fobj.get("max_inventory")?.as_u32()?,
+            production_rate: fobj.get("production_rate")?.as_f32()?,
+            production_accum: fobj.get("production_accum")?.as_f32()?,
+            transfer_rate: fobj.get("transfer_rate")?.as_f32()?,
+            total_produced: fobj.get("total_produced")?.as_u64()?,
+            total_delivered: fobj.get("total_delivered")?.as_u64()?,
+            activity_pulse: fobj.get("activity_pulse")?.as_f32()?,
+            upgrades,
+            bays,
+        });
+    }
+
+    let routes_arr = obj.get("routes_trucks_purchased")?.as_array()?;
+    let mut routes_trucks_purchased = Vec::with_capacity(routes_arr.len());
+    for item in routes_arr {
+        routes_trucks_purchased.push(item.as_u32()?);
+    }
+
+    Some(SavedLogisticsState {
+        credits,
+        payout_per_circle,
+        storage_capacities,
+        base_loading_speed,
+        base_unloading_speed,
+        delivery_rate,
+        facilities,
+        routes_trucks_purchased,
+    })
+}
+
+fn write_saved_sim(w: &mut json::Writer, sim: &SavedSimulationState) {
+    w.begin_object();
+    w.field_u64("tick_count", sim.tick_count);
+    w.field_u64("total_trips_completed", sim.total_trips_completed);
+    w.field_u64("rng_state", sim.rng_state);
+    w.field_key("vehicles");
+    w.begin_array();
+    for v in &sim.vehicles {
+        write_vehicle(w, v);
+    }
+    w.end_array();
+    w.end_object();
+}
+
+fn read_saved_sim(val: &json::Value) -> Option<SavedSimulationState> {
+    let obj = val.as_object()?;
+    let tick_count = obj.get("tick_count")?.as_u64()?;
+    let total_trips_completed = obj.get("total_trips_completed")?.as_u64()?;
+    let rng_state = obj.get("rng_state")?.as_u64()?;
+    let veh_arr = obj.get("vehicles")?.as_array()?;
+    let mut vehicles = Vec::with_capacity(veh_arr.len());
+    for vval in veh_arr {
+        vehicles.push(read_vehicle(vval)?);
+    }
+
+    Some(SavedSimulationState {
+        tick_count,
+        total_trips_completed,
+        rng_state,
+        vehicles,
+    })
+}
+
+fn write_route_pair(w: &mut json::Writer, pair: Option<(usize, usize)>) {
+    match pair {
+        Some((r, l)) => {
+            w.begin_array();
+            w.u64(r as u64);
+            w.u64(l as u64);
+            w.end_array();
+        }
+        None => w.null(),
+    }
+}
+
+fn read_route_pair(val: &json::Value) -> Option<Option<(usize, usize)>> {
+    match val {
+        json::Value::Null => Some(None),
+        other => {
+            let arr = other.as_array()?;
+            if arr.len() != 2 {
+                return None;
+            }
+            Some(Some((arr[0].as_usize()?, arr[1].as_usize()?)))
+        }
+    }
+}
+
+fn write_vehicle(w: &mut json::Writer, v: &Vehicle) {
+    w.begin_object();
+    w.field_u64("id", v.id as u64);
+    w.field_u64("road_id", v.road_id as u64);
+    w.field_u64("lane_index", v.lane_index as u64);
+    w.field_f32("distance_along_road", v.distance_along_road);
+    w.field_f32("current_speed", v.current_speed);
+    w.field_f32("length", v.length);
+    w.field_f32("width", v.width);
+    w.field_f32("target_speed", v.target_speed);
+    w.field_key("color");
+    w.begin_array();
+    for c in v.color {
+        w.f32(c);
+    }
+    w.end_array();
+    w.field_f32("brake_intensity", v.brake_intensity);
+    w.field_key("next_route");
+    write_route_pair(w, v.next_route);
+    w.field_key("prev_route");
+    write_route_pair(w, v.prev_route);
+    w.field_key("prev_facility_exit");
+    write_route_pair(w, v.prev_facility_exit);
+    w.field_key("facility_drive");
+    write_facility_drive(w, v.facility_drive);
+    w.field_f32("stop_wait_time", v.stop_wait_time);
+    w.field_bool("intersection_cleared", v.intersection_cleared);
+    w.field_opt_u64("claimed_node", v.claimed_node.map(|n| n as u64));
+    w.field_u64("trips_completed", v.trips_completed as u64);
+
+    w.field_key("role");
+    w.begin_object();
+    match v.role {
+        VehicleRole::Ambient => {
+            w.field_str("kind", "ambient");
+        }
+        VehicleRole::DeliveryTruck(t) => {
+            w.field_str("kind", "truck");
+            w.field_u64("source_id", t.source_id as u64);
+            w.field_u64("dest_id", t.dest_id as u64);
+            w.field_str("commodity", commodity_str(t.commodity));
+            w.field_u64("cargo", t.cargo as u64);
+            w.field_u64("max_load", t.max_load as u64);
+            w.field_u64("round_trips_completed", t.round_trips_completed as u64);
+            w.field_key("phase");
+            w.begin_object();
+            match t.phase {
+                TruckPhase::HeadingToSource => {
+                    w.field_str("kind", "heading_to_source");
+                }
+                TruckPhase::LoadingAtSource {
+                    bay_index,
+                    wait_timer,
+                    transfer_accum,
+                } => {
+                    w.field_str("kind", "loading_at_source");
+                    w.field_u64("bay_index", bay_index as u64);
+                    w.field_f32("wait_timer", wait_timer);
+                    w.field_f32("transfer_accum", transfer_accum);
+                }
+                TruckPhase::HeadingToDestination => {
+                    w.field_str("kind", "heading_to_destination");
+                }
+                TruckPhase::UnloadingAtDestination {
+                    bay_index,
+                    wait_timer,
+                    transfer_accum,
+                    arrived_empty,
+                } => {
+                    w.field_str("kind", "unloading_at_destination");
+                    w.field_u64("bay_index", bay_index as u64);
+                    w.field_f32("wait_timer", wait_timer);
+                    w.field_f32("transfer_accum", transfer_accum);
+                    w.field_bool("arrived_empty", arrived_empty);
+                }
+                TruckPhase::WaitingToDispatch {
+                    facility_id,
+                    bay_index,
+                    next_phase_to_dest,
+                } => {
+                    w.field_str("kind", "waiting_to_dispatch");
+                    w.field_u64("facility_id", facility_id as u64);
+                    w.field_u64("bay_index", bay_index as u64);
+                    w.field_bool("next_phase_to_dest", next_phase_to_dest);
+                }
+            }
+            w.end_object();
+        }
+    }
+    w.end_object();
+    w.end_object();
+}
+
+fn write_facility_drive(w: &mut json::Writer, drive: Option<FacilityDrive>) {
+    match drive {
+        None => w.null(),
+        Some(FacilityDrive::Entering {
+            facility_id,
+            bay_index,
+            dist,
+            from_road,
+            from_lane,
+        }) => {
+            w.begin_object();
+            w.field_str("kind", "entering");
+            w.field_u64("facility_id", facility_id as u64);
+            w.field_opt_u64("bay_index", bay_index.map(|b| b as u64));
+            w.field_f32("dist", dist);
+            w.field_u64("from_road", from_road as u64);
+            w.field_u64("from_lane", from_lane as u64);
+            w.end_object();
+        }
+        Some(FacilityDrive::Exiting {
+            facility_id,
+            holding_bay_index,
+            path_bay_index,
+            dist,
+            target_fid,
+            out_route,
+            stop_wait_time,
+            intersection_cleared,
+        }) => {
+            w.begin_object();
+            w.field_str("kind", "exiting");
+            w.field_u64("facility_id", facility_id as u64);
+            w.field_opt_u64("holding_bay_index", holding_bay_index.map(|b| b as u64));
+            w.field_u64("path_bay_index", path_bay_index as u64);
+            w.field_f32("dist", dist);
+            w.field_u64("target_fid", target_fid as u64);
+            w.field_key("out_route");
+            write_route_pair(w, out_route);
+            w.field_f32("stop_wait_time", stop_wait_time);
+            w.field_bool("intersection_cleared", intersection_cleared);
+            w.end_object();
+        }
+    }
+}
+
+fn read_facility_drive(val: &json::Value) -> Option<Option<FacilityDrive>> {
+    match val {
+        json::Value::Null => Some(None),
+        other => {
+            let obj = other.as_object()?;
+            let drive = match obj.get("kind")?.as_str()? {
+                "entering" => FacilityDrive::Entering {
+                    facility_id: obj.get("facility_id")?.as_usize()?,
+                    bay_index: obj.get("bay_index")?.as_opt_usize()?,
+                    dist: obj.get("dist")?.as_f32()?,
+                    from_road: obj.get("from_road")?.as_usize()?,
+                    from_lane: obj.get("from_lane")?.as_usize()?,
+                },
+                "exiting" => FacilityDrive::Exiting {
+                    facility_id: obj.get("facility_id")?.as_usize()?,
+                    holding_bay_index: obj.get("holding_bay_index")?.as_opt_usize()?,
+                    path_bay_index: obj.get("path_bay_index")?.as_usize()?,
+                    dist: obj.get("dist")?.as_f32()?,
+                    target_fid: obj.get("target_fid")?.as_usize()?,
+                    out_route: read_route_pair(obj.get("out_route")?)?,
+                    stop_wait_time: obj.get("stop_wait_time")?.as_f32()?,
+                    intersection_cleared: obj.get("intersection_cleared")?.as_bool()?,
+                },
+                _ => return None,
+            };
+            Some(Some(drive))
+        }
+    }
+}
+
+fn read_vehicle(val: &json::Value) -> Option<Vehicle> {
+    let obj = val.as_object()?;
+    let color_arr = obj.get("color")?.as_array()?;
+    if color_arr.len() != 4 {
+        return None;
+    }
+    let color = [
+        color_arr[0].as_f32()?,
+        color_arr[1].as_f32()?,
+        color_arr[2].as_f32()?,
+        color_arr[3].as_f32()?,
+    ];
+
+    let role_obj = obj.get("role")?.as_object()?;
+    let role = match role_obj.get("kind")?.as_str()? {
+        "ambient" => VehicleRole::Ambient,
+        "truck" => {
+            let phase_obj = role_obj.get("phase")?.as_object()?;
+            let phase = match phase_obj.get("kind")?.as_str()? {
+                "heading_to_source" => TruckPhase::HeadingToSource,
+                "loading_at_source" => TruckPhase::LoadingAtSource {
+                    bay_index: phase_obj.get("bay_index")?.as_usize()?,
+                    wait_timer: phase_obj.get("wait_timer")?.as_f32()?,
+                    transfer_accum: phase_obj.get("transfer_accum")?.as_f32()?,
+                },
+                "heading_to_destination" => TruckPhase::HeadingToDestination,
+                "unloading_at_destination" => TruckPhase::UnloadingAtDestination {
+                    bay_index: phase_obj.get("bay_index")?.as_usize()?,
+                    wait_timer: phase_obj.get("wait_timer")?.as_f32()?,
+                    transfer_accum: phase_obj.get("transfer_accum")?.as_f32()?,
+                    arrived_empty: phase_obj.get("arrived_empty")?.as_bool()?,
+                },
+                "waiting_to_dispatch" => TruckPhase::WaitingToDispatch {
+                    facility_id: phase_obj.get("facility_id")?.as_usize()?,
+                    bay_index: phase_obj.get("bay_index")?.as_usize()?,
+                    next_phase_to_dest: phase_obj.get("next_phase_to_dest")?.as_bool()?,
+                },
+                _ => return None,
+            };
+
+            VehicleRole::DeliveryTruck(TruckState {
+                source_id: role_obj.get("source_id")?.as_usize()?,
+                dest_id: role_obj.get("dest_id")?.as_usize()?,
+                commodity: parse_commodity(role_obj.get("commodity")?.as_str()?)?,
+                cargo: role_obj.get("cargo")?.as_u32()?,
+                max_load: role_obj.get("max_load")?.as_u32()?,
+                phase,
+                round_trips_completed: role_obj.get("round_trips_completed")?.as_u32()?,
+            })
+        }
+        _ => return None,
+    };
+
+    Some(Vehicle {
+        id: obj.get("id")?.as_usize()?,
+        road_id: obj.get("road_id")?.as_usize()?,
+        lane_index: obj.get("lane_index")?.as_usize()?,
+        distance_along_road: obj.get("distance_along_road")?.as_f32()?,
+        current_speed: obj.get("current_speed")?.as_f32()?,
+        length: obj.get("length")?.as_f32()?,
+        width: obj.get("width")?.as_f32()?,
+        target_speed: obj.get("target_speed")?.as_f32()?,
+        color,
+        brake_intensity: obj.get("brake_intensity")?.as_f32()?,
+        next_route: read_route_pair(obj.get("next_route")?)?,
+        prev_route: read_route_pair(obj.get("prev_route")?)?,
+        prev_facility_exit: read_route_pair(obj.get("prev_facility_exit")?)?,
+        facility_drive: read_facility_drive(obj.get("facility_drive")?)?,
+        stop_wait_time: obj.get("stop_wait_time")?.as_f32()?,
+        intersection_cleared: obj.get("intersection_cleared")?.as_bool()?,
+        claimed_node: obj.get("claimed_node")?.as_opt_usize()?,
+        trips_completed: obj.get("trips_completed")?.as_u32()?,
+        role,
+    })
+}
+
+/// Minimal zero-dependency JSON writer and recursive-descent parser.
+/// Numbers are stored verbatim as raw strings so `u64` values do not lose precision.
+mod json {
+    use super::*;
+
+    pub struct Writer {
+        buf: String,
+        container_has_item: Vec<bool>,
+        expecting_value: bool,
+    }
+
+    impl Writer {
+        pub fn with_capacity(cap: usize) -> Self {
+            Self {
+                buf: String::with_capacity(cap),
+                container_has_item: Vec::new(),
+                expecting_value: false,
+            }
+        }
+
+        pub fn finish(self) -> String {
+            self.buf
+        }
+
+        fn prep_value(&mut self) {
+            if self.expecting_value {
+                self.expecting_value = false;
+                return;
+            }
+            if let Some(has_item) = self.container_has_item.last_mut() {
+                if *has_item {
+                    self.buf.push(',');
+                } else {
+                    *has_item = true;
+                }
+            }
+        }
+
+        pub fn begin_object(&mut self) {
+            self.prep_value();
+            self.buf.push('{');
+            self.container_has_item.push(false);
+        }
+
+        pub fn end_object(&mut self) {
+            self.expecting_value = false;
+            self.container_has_item.pop();
+            self.buf.push('}');
+        }
+
+        pub fn begin_array(&mut self) {
+            self.prep_value();
+            self.buf.push('[');
+            self.container_has_item.push(false);
+        }
+
+        pub fn end_array(&mut self) {
+            self.expecting_value = false;
+            self.container_has_item.pop();
+            self.buf.push(']');
+        }
+
+        pub fn field_key(&mut self, key: &str) {
+            if let Some(has_item) = self.container_has_item.last_mut() {
+                if *has_item {
+                    self.buf.push(',');
+                } else {
+                    *has_item = true;
+                }
+            }
+            write_escaped_str(&mut self.buf, key);
+            self.buf.push(':');
+            self.expecting_value = true;
+        }
+
+        pub fn null(&mut self) {
+            self.prep_value();
+            self.buf.push_str("null");
+        }
+
+        pub fn bool(&mut self, v: bool) {
+            self.prep_value();
+            self.buf.push_str(if v { "true" } else { "false" });
+        }
+
+        pub fn u64(&mut self, v: u64) {
+            self.prep_value();
+            let _ = write!(&mut self.buf, "{v}");
+        }
+
+        pub fn f32(&mut self, v: f32) {
+            self.prep_value();
+            let safe = if v.is_finite() { v } else { 0.0 };
+            let _ = write!(&mut self.buf, "{safe}");
+        }
+
+        pub fn f64(&mut self, v: f64) {
+            self.prep_value();
+            let safe = if v.is_finite() { v } else { 0.0 };
+            let _ = write!(&mut self.buf, "{safe}");
+        }
+
+        pub fn str(&mut self, s: &str) {
+            self.prep_value();
+            write_escaped_str(&mut self.buf, s);
+        }
+
+        pub fn field_u64(&mut self, key: &str, v: u64) {
+            self.field_key(key);
+            self.u64(v);
+        }
+
+        pub fn field_f32(&mut self, key: &str, v: f32) {
+            self.field_key(key);
+            self.f32(v);
+        }
+
+        pub fn field_f64(&mut self, key: &str, v: f64) {
+            self.field_key(key);
+            self.f64(v);
+        }
+
+        pub fn field_bool(&mut self, key: &str, v: bool) {
+            self.field_key(key);
+            self.bool(v);
+        }
+
+        pub fn field_str(&mut self, key: &str, v: &str) {
+            self.field_key(key);
+            self.str(v);
+        }
+
+        pub fn field_opt_u64(&mut self, key: &str, v: Option<u64>) {
+            self.field_key(key);
+            match v {
+                Some(n) => self.u64(n),
+                None => self.null(),
+            }
+        }
+
+        pub fn field_opt_f32(&mut self, key: &str, v: Option<f32>) {
+            self.field_key(key);
+            match v {
+                Some(n) => self.f32(n),
+                None => self.null(),
+            }
+        }
+
+        pub fn field_opt_str(&mut self, key: &str, v: Option<&str>) {
+            self.field_key(key);
+            match v {
+                Some(s) => self.str(s),
+                None => self.null(),
+            }
+        }
+    }
+
+    fn write_escaped_str(out: &mut String, s: &str) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum Value {
+        Null,
+        Bool(bool),
+        Number(String),
+        Str(String),
+        Array(Vec<Value>),
+        Object(Object),
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Object {
+        fields: Vec<(String, Value)>,
+    }
+
+    impl Object {
+        pub fn get(&self, key: &str) -> Option<&Value> {
+            self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+    }
+
+    impl Value {
+        pub fn as_object(&self) -> Option<&Object> {
+            match self {
+                Value::Object(o) => Some(o),
+                _ => None,
+            }
+        }
+
+        pub fn as_array(&self) -> Option<&[Value]> {
+            match self {
+                Value::Array(a) => Some(a),
+                _ => None,
+            }
+        }
+
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Value::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        pub fn as_opt_str(&self) -> Option<Option<&str>> {
+            match self {
+                Value::Null => Some(None),
+                Value::Str(s) => Some(Some(s.as_str())),
+                _ => None,
+            }
+        }
+
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
+        pub fn as_u64(&self) -> Option<u64> {
+            match self {
+                Value::Number(n) => n.parse::<u64>().ok(),
+                _ => None,
+            }
+        }
+
+        pub fn as_opt_usize(&self) -> Option<Option<usize>> {
+            match self {
+                Value::Null => Some(None),
+                Value::Number(n) => n.parse::<usize>().ok().map(Some),
+                _ => None,
+            }
+        }
+
+        pub fn as_u32(&self) -> Option<u32> {
+            match self {
+                Value::Number(n) => n.parse::<u32>().ok(),
+                _ => None,
+            }
+        }
+
+        pub fn as_usize(&self) -> Option<usize> {
+            match self {
+                Value::Number(n) => n.parse::<usize>().ok(),
+                _ => None,
+            }
+        }
+
+        pub fn as_f32(&self) -> Option<f32> {
+            match self {
+                Value::Number(n) => n.parse::<f32>().ok().filter(|v| v.is_finite()),
+                _ => None,
+            }
+        }
+
+        pub fn as_opt_f32(&self) -> Option<Option<f32>> {
+            match self {
+                Value::Null => Some(None),
+                Value::Number(n) => n.parse::<f32>().ok().filter(|v| v.is_finite()).map(Some),
+                _ => None,
+            }
+        }
+
+        pub fn as_f64(&self) -> Option<f64> {
+            match self {
+                Value::Number(n) => n.parse::<f64>().ok().filter(|v| v.is_finite()),
+                _ => None,
+            }
+        }
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        depth: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn new(src: &'a str) -> Self {
+            Self {
+                bytes: src.as_bytes(),
+                pos: 0,
+                depth: 0,
+            }
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_value(&mut self) -> Option<Value> {
+            if self.depth > 64 {
+                return None;
+            }
+            match self.peek()? {
+                b'{' => self.parse_object(),
+                b'[' => self.parse_array(),
+                b'"' => self.parse_string().map(Value::Str),
+                b't' => self.expect_bytes(b"true").map(|()| Value::Bool(true)),
+                b'f' => self.expect_bytes(b"false").map(|()| Value::Bool(false)),
+                b'n' => self.expect_bytes(b"null").map(|()| Value::Null),
+                b'-' | b'0'..=b'9' => self.parse_number().map(Value::Number),
+                _ => None,
+            }
+        }
+
+        fn expect_bytes(&mut self, expected: &[u8]) -> Option<()> {
+            if self.bytes.get(self.pos..self.pos + expected.len())? == expected {
+                self.pos += expected.len();
+                Some(())
+            } else {
+                None
+            }
+        }
+
+        fn parse_object(&mut self) -> Option<Value> {
+            self.pos += 1;
+            self.depth += 1;
+            let mut fields = Vec::new();
+            if self.peek()? == b'}' {
+                self.pos += 1;
+                self.depth -= 1;
+                return Some(Value::Object(Object { fields }));
+            }
+            loop {
+                if self.peek()? != b'"' {
+                    return None;
+                }
+                let key = self.parse_string()?;
+                if self.peek()? != b':' {
+                    return None;
+                }
+                self.pos += 1;
+                let value = self.parse_value()?;
+                fields.push((key, value));
+                match self.peek()? {
+                    b',' => self.pos += 1,
+                    b'}' => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Some(Value::Object(Object { fields }));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        fn parse_array(&mut self) -> Option<Value> {
+            self.pos += 1;
+            self.depth += 1;
+            let mut items = Vec::new();
+            if self.peek()? == b']' {
+                self.pos += 1;
+                self.depth -= 1;
+                return Some(Value::Array(items));
+            }
+            loop {
+                items.push(self.parse_value()?);
+                match self.peek()? {
+                    b',' => self.pos += 1,
+                    b']' => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Some(Value::Array(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        fn parse_string(&mut self) -> Option<String> {
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code1 = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code1) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let code2 = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&code2) {
+                                    return None;
+                                }
+                                let combined = 0x10000
+                                    + (((code1 as u32 - 0xD800) << 10) | (code2 as u32 - 0xDC00));
+                                out.push(char::from_u32(combined)?);
+                            } else {
+                                out.push(char::from_u32(code1 as u32)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                } else if b < 0x20 {
+                    return None;
+                } else {
+                    let s = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                    let ch = s.chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            None
+        }
+
+        fn parse_hex4(&mut self) -> Option<u16> {
+            let slice = self.bytes.get(self.pos..self.pos + 4)?;
+            let s = std::str::from_utf8(slice).ok()?;
+            let val = u16::from_str_radix(s, 16).ok()?;
+            self.pos += 4;
+            Some(val)
+        }
+
+        fn parse_number(&mut self) -> Option<String> {
+            let start = self.pos;
+            if self.bytes.get(self.pos) == Some(&b'-') {
+                self.pos += 1;
+            }
+            let first = *self.bytes.get(self.pos)?;
+            match first {
+                b'0' => {
+                    self.pos += 1;
+                }
+                b'1'..=b'9' => {
+                    while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if self.bytes.get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    return None;
+                }
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    return None;
+                }
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .ok()
+                .map(str::to_owned)
+        }
+    }
+
+    pub fn parse(src: &str) -> Option<Value> {
+        let mut parser = Parser::new(src);
+        let value = parser.parse_value()?;
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return None;
+        }
+        Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logistics::NodeUpgradeKind;
+    use crate::road_graph::TrafficRule;
+    use crate::storage::MemoryStorage;
+    use macroquad::prelude::KeyCode;
+
+    #[test]
+    fn game_save_round_trips_exact_simulation_state_and_rng() {
+        let seed_text = "harbor-\"7\"\\test";
+        let num_seed = hash_seed(seed_text);
+        let mut graph = RoadGraph::new_organic(num_seed, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(num_seed ^ 0x5452_4146_4649_4331);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+
+        // Advance simulation, purchase upgrades + a 2nd truck, and cycle a node rule.
+        for _ in 0..300 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+        }
+        logistics.credits = 2000;
+        let src_id = logistics.source_id;
+        let dst_id = logistics.dest_id;
+        assert!(logistics.buy_upgrade(src_id, NodeUpgradeKind::AddBay, &mut graph));
+        assert!(logistics.buy_upgrade(src_id, NodeUpgradeKind::StorageCapacity, &mut graph));
+        assert!(logistics.buy_upgrade(dst_id, NodeUpgradeKind::CirclePayout, &mut graph));
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 0));
+        graph.cycle_intersection_rule(0);
+        for _ in 0..90 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+        }
+
+        let save = GameSave::capture(
+            seed_text,
+            1234.5,
+            Vec2::new(14.5, -22.25),
+            2.4,
+            true,
+            2.0,
+            Some(1.65),
+            &graph,
+            &logistics,
+            &sim,
+        );
+
+        let store = MemoryStorage::new();
+        assert!(save_game_to(&store, &save));
+
+        let summary = load_save_summary_from(&store, 1).expect("valid summary");
+        assert_eq!(summary.seed, seed_text);
+        assert_eq!(summary.credits, logistics.credits);
+        assert_eq!(summary.truck_count, 2);
+
+        let loaded = load_valid_save_from(&store, 1).expect("valid save");
+        let mut restored = loaded.restore_world(1).expect("restore world");
+        assert_eq!(restored.active_seed, seed_text);
+        assert_eq!(restored.camera_target, Vec2::new(14.5, -22.25));
+        assert!((restored.camera_ppm - 2.4).abs() < 1e-6);
+        assert!(restored.user_paused);
+        assert!((restored.time_scale - 2.0).abs() < 1e-6);
+        assert_eq!(restored.paused_farm_rate, Some(1.65));
+        assert_eq!(restored.logistics.credits, logistics.credits);
+        assert_eq!(
+            restored.logistics.payout_per_circle,
+            logistics.payout_per_circle
+        );
+        assert_eq!(restored.logistics.source().bays.len(), 2);
+        assert_eq!(
+            restored.logistics.source().max_inventory,
+            logistics.source().max_inventory
+        );
+        assert_eq!(restored.sim.vehicles.len(), sim.vehicles.len());
+        assert_eq!(restored.sim.rng_state(), sim.rng_state());
+        assert_eq!(restored.graph.nodes[0].rule.label(), graph.nodes[0].rule.label());
+
+        // Stepping both the original and restored worlds produces identical results.
+        for _ in 0..240 {
+            sim.update(&mut graph, &mut logistics, 1.0 / 60.0);
+            restored
+                .sim
+                .update(&mut restored.graph, &mut restored.logistics, 1.0 / 60.0);
+        }
+        assert_eq!(restored.sim.tick_count, sim.tick_count);
+        assert_eq!(restored.sim.rng_state(), sim.rng_state());
+        assert_eq!(restored.logistics.credits, logistics.credits);
+        assert_eq!(
+            restored.logistics.destination().total_delivered,
+            logistics.destination().total_delivered
+        );
+        for (a, b) in sim.vehicles.iter().zip(restored.sim.vehicles.iter()) {
+            assert_eq!(a.road_id, b.road_id);
+            assert_eq!(a.distance_along_road.to_bits(), b.distance_along_road.to_bits());
+            assert_eq!(a.current_speed.to_bits(), b.current_speed.to_bits());
+        }
+    }
+
+    #[test]
+    fn new_game_overwrites_old_or_invalid_save_cleanly() {
+        let store = MemoryStorage::new();
+        // Seed storage with corrupt / incompatible save data.
+        store.set(GAME_SAVE_KEY, "{\"version\":999,\"bad\":true}");
+        assert!(load_valid_save_from(&store, 1).is_none());
+        assert!(load_save_summary_from(&store, 1).is_none());
+
+        store.set(GAME_SAVE_KEY, "{not-valid-json");
+        assert!(load_valid_save_from(&store, 1).is_none());
+
+        // Starting a new game overwrites the incompatible save cleanly.
+        let graph = RoadGraph::new_organic(hash_seed("cedar-42"), 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(123);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+        let fresh = GameSave::capture(
+            "cedar-42",
+            10.0,
+            Vec2::ZERO,
+            1.5,
+            false,
+            1.0,
+            None,
+            &graph,
+            &logistics,
+            &sim,
+        );
+        assert!(save_game_to(&store, &fresh));
+        let summary = load_save_summary_from(&store, 1).expect("fresh save valid");
+        assert_eq!(summary.seed, "cedar-42");
+    }
+
+    #[test]
+    fn restore_rejects_out_of_bounds_vehicle_and_mismatched_node_count() {
+        let graph = RoadGraph::new_organic(hash_seed("harbor-7"), 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let mut sim = TrafficSimulation::new(99);
+        sim.spawn_mixed_fleet(&graph, &mut logistics, 1, 0);
+
+        let mut save = GameSave::capture(
+            "harbor-7",
+            0.0,
+            Vec2::ZERO,
+            1.0,
+            false,
+            1.0,
+            None,
+            &graph,
+            &logistics,
+            &sim,
+        );
+        save.sim.vehicles[0].road_id = 9999;
+        assert!(save.restore_world(1).is_none());
+
+        save.sim.vehicles[0].road_id = 0;
+        save.nodes.pop();
+        assert!(save.restore_world(1).is_none());
+
+        // Roundabout radius is preserved/synced on restore.
+        let mut save_ok = GameSave::capture(
+            "harbor-7",
+            0.0,
+            Vec2::ZERO,
+            1.0,
+            false,
+            1.0,
+            None,
+            &graph,
+            &logistics,
+            &sim,
+        );
+        save_ok.nodes[0].rule = TrafficRule::Roundabout { inner_radius: 4.5 };
+        let restored = save_ok.restore_world(1).unwrap();
+        assert!(matches!(
+            restored.graph.nodes[0].rule,
+            TrafficRule::Roundabout { .. }
+        ));
+        assert!(restored.graph.nodes[0].radius > restored.graph.nodes[0].base_radius);
+    }
+
+    #[test]
+    fn settings_round_trip_and_reject_invalid_versions() {
+        let store = MemoryStorage::new();
+        let mut settings = GameSettings::default();
+        settings.set_scroll_sensitivity(2.15);
+        settings.set_cheat_money_key(KeyCode::G);
+        settings.set_storage_capacity(0, 10);
+        settings.set_storage_capacity(3, 48);
+        settings.set_base_loading_speed(2.40);
+        settings.set_base_unloading_speed(3.15);
+
+        assert!(save_settings_to(&store, &settings));
+        let loaded = load_settings_from(&store).expect("settings loaded");
+        assert!((loaded.scroll_sensitivity - 2.15).abs() < 1e-5);
+        assert_eq!(loaded.cheat_money_key, KeyCode::G);
+        assert_eq!(loaded.storage_capacities, [10, 8, 12, 48]);
+        assert!((loaded.base_loading_speed - 2.40).abs() < 1e-5);
+        assert!((loaded.base_unloading_speed - 3.15).abs() < 1e-5);
+
+        store.set(SETTINGS_SAVE_KEY, "{\"version\":2}");
+        assert!(load_settings_from(&store).is_none());
+    }
+}
+

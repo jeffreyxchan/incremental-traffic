@@ -790,6 +790,11 @@ impl LogisticsWorld {
         &self.facilities[self.dest_id]
     }
 
+    #[inline]
+    pub fn set_cached_graph_revision(&mut self, revision: u64) {
+        self.cached_graph_revision = revision;
+    }
+
     /// Accepts a single delivered item at `dest_id`, updates the 10s delivery rate window,
     /// and awards delivery credits without storing inventory at the destination.
     pub fn deliver_item_to(&mut self, dest_id: FacilityId) {

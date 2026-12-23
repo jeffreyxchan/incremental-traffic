@@ -264,6 +264,7 @@ impl SettingsMenu {
         self.listening_for_money_key = false;
     }
 
+    #[allow(dead_code)]
     pub fn toggle(&mut self) {
         if self.is_open {
             self.dismiss();
@@ -294,17 +295,19 @@ impl SettingsMenu {
     /// Processes keyboard/mouse interactions for the HUD Settings button and popup rectangle.
     #[allow(dead_code)]
     pub fn update(&mut self, settings: &mut GameSettings) -> SettingsFrameOutcome {
-        self.update_with_options(settings, true, false, true)
+        self.update_with_options(settings, true, false, true, true)
     }
 
     /// Processes keyboard/mouse interactions with control over HUD button visibility,
-    /// whether the footer offers a "Main Menu" return button, and whether cheat actions are active.
+    /// whether the footer offers a "Main Menu" return button, whether cheat actions are active,
+    /// and whether pressing `Esc` when closed opens Settings directly.
     pub fn update_with_options(
         &mut self,
         settings: &mut GameSettings,
         show_hud_button: bool,
         can_return_to_menu: bool,
         allow_cheats: bool,
+        allow_escape_open: bool,
     ) -> SettingsFrameOutcome {
         let sw = screen_width();
         let sh = screen_height();
@@ -312,7 +315,6 @@ impl SettingsMenu {
         let mouse = Vec2::from(mouse_position());
         let left_pressed = is_mouse_button_pressed(MouseButton::Left);
         let left_down = is_mouse_button_down(MouseButton::Left);
-        let was_open = self.is_open;
         let mut just_opened = false;
         let mut cheat_money_grant = 0u64;
 
@@ -333,17 +335,27 @@ impl SettingsMenu {
             };
         }
 
-        // Esc toggles the popup open or closed from anywhere.
+        // Esc closes Settings when open, and opens it only if `allow_escape_open` is enabled.
         if is_key_pressed(KeyCode::Escape) {
-            self.toggle();
-            just_opened = !was_open && self.is_open;
-            return SettingsFrameOutcome {
-                is_open: self.is_open,
-                just_opened,
-                consumes_world_input: was_open || self.is_open,
-                cheat_money_grant: 0,
-                return_to_menu: false,
-            };
+            if self.is_open {
+                self.dismiss();
+                return SettingsFrameOutcome {
+                    is_open: false,
+                    just_opened: false,
+                    consumes_world_input: true,
+                    cheat_money_grant: 0,
+                    return_to_menu: false,
+                };
+            } else if allow_escape_open {
+                self.open();
+                return SettingsFrameOutcome {
+                    is_open: true,
+                    just_opened: true,
+                    consumes_world_input: true,
+                    cheat_money_grant: 0,
+                    return_to_menu: false,
+                };
+            }
         }
 
         // Trigger Give Money hotkey anytime (default `M`) when in active gameplay.
@@ -917,7 +929,7 @@ impl SettingsMenu {
         draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
         draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.5, border);
         draw_centered_text(
-            "Settings [Esc]",
+            "Settings",
             rect,
             16.0,
             if self.is_open || hovered {
@@ -1043,7 +1055,7 @@ impl SettingsMenu {
             ("1 / 2 / 3", "Speed (1x / 2x / 4x)"),
             ("P / X", "Farm prod / Clear stock"),
             (&money_key_str, "Give cheat money"),
-            ("Esc", "Toggle Settings / Close"),
+            ("Esc", "Game Menu / Close"),
         ];
 
         let col_gap = 12.0;
@@ -1828,6 +1840,14 @@ const BINDABLE_KEYS: &[KeyCode] = &[
 
 fn detect_bindable_key_pressed() -> Option<KeyCode> {
     BINDABLE_KEYS.iter().copied().find(|&k| is_key_pressed(k))
+}
+
+/// Resolves a persisted key label (from [`key_label`]) back to a bindable [`KeyCode`].
+pub fn key_from_label(label: &str) -> Option<KeyCode> {
+    BINDABLE_KEYS
+        .iter()
+        .copied()
+        .find(|&k| key_label(k) == label)
 }
 
 fn draw_step_button(

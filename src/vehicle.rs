@@ -342,6 +342,11 @@ impl TrafficSimulation {
         }
     }
 
+    #[inline]
+    pub fn rng_state(&self) -> u64 {
+        self.rng.state()
+    }
+
     /// Spawns a mixed fleet of `truck_count` Circle delivery trucks (doing Farm <-> Market
     /// round trips) and `ambient_count` city commuters distributed safely across all lanes.
     pub fn spawn_mixed_fleet(
