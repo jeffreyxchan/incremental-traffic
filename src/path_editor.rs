@@ -8,9 +8,7 @@ use macroquad::shapes::{draw_rectangle, draw_rectangle_lines};
 use macroquad::text::{draw_text, measure_text};
 use macroquad::window::{screen_height, screen_width};
 
-use crate::logistics::{
-    CommodityKind, FacilityId, LogisticsWorld, RouteDirection, RouteId,
-};
+use crate::logistics::{FacilityId, LogisticsWorld, RouteDirection, RouteId};
 use crate::road_graph::{point_segment_dist_sq, NodeId, RoadGraph, RoadId};
 use crate::vehicle::TrafficSimulation;
 
@@ -452,9 +450,9 @@ impl PathEditor {
             let commodity_color = logistics
                 .routes
                 .get(session.route_id)
-                .map_or(Color::from_rgba(110, 200, 255, 255), |r| match r.commodity {
-                    CommodityKind::Circle => Color::from_rgba(94, 214, 255, 255),
-                    CommodityKind::Square => Color::from_rgba(255, 194, 88, 255),
+                .map_or(Color::from_rgba(110, 200, 255, 255), |r| {
+                    let ac = r.commodity.accent_rgb();
+                    Color::new(ac[0], ac[1], ac[2], 1.0)
                 });
 
             let dir_tag = match session.direction {

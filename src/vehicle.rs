@@ -1448,6 +1448,8 @@ impl TrafficSimulation {
                     mut transfer_accum,
                     arrived_empty,
                 } => {
+                    let is_processor =
+                        logistics.facilities[truck.dest_id].kind == FacilityKind::Processor;
                     let dest = &mut logistics.facilities[truck.dest_id];
 
                     if arrived_empty {
@@ -1479,25 +1481,60 @@ impl TrafficSimulation {
                             };
                         }
                     } else {
-                        // Arrived with cargo matching the destination's demanded shape:
-                        // unload and depart immediately upon finishing.
+                        // Arrived with cargo: unload at Destination, or into finite Processor input
+                        // buffer (retrying/timing out cleanly after 10s if buffer remains full).
                         let mut delivered_this_tick = 0u32;
-                        if truck.cargo > 0 && dest.commodity == truck.commodity {
-                            transfer_accum += dest.transfer_rate * dt;
-                            while transfer_accum >= 1.0 && truck.cargo > 0 {
-                                transfer_accum -= 1.0;
-                                truck.cargo -= 1;
-                                delivered_this_tick += 1;
+                        if truck.cargo > 0 {
+                            if is_processor {
+                                let free_cap = dest
+                                    .input_slot_for(truck.commodity)
+                                    .map_or(0, |slot| {
+                                        dest.max_input_inventory
+                                            .saturating_sub(dest.input_inventories[slot])
+                                    });
+                                if free_cap > 0 {
+                                    transfer_accum += dest.transfer_rate * dt;
+                                    while transfer_accum >= 1.0
+                                        && truck.cargo > 0
+                                        && delivered_this_tick < free_cap
+                                    {
+                                        transfer_accum -= 1.0;
+                                        truck.cargo -= 1;
+                                        delivered_this_tick += 1;
+                                    }
+                                    if delivered_this_tick > 0 {
+                                        wait_timer = 0.0;
+                                    } else {
+                                        wait_timer += dt;
+                                    }
+                                } else {
+                                    transfer_accum = 0.0;
+                                    wait_timer += dt;
+                                }
+                            } else if dest.commodity == truck.commodity {
+                                transfer_accum += dest.transfer_rate * dt;
+                                while transfer_accum >= 1.0 && truck.cargo > 0 {
+                                    transfer_accum -= 1.0;
+                                    truck.cargo -= 1;
+                                    delivered_this_tick += 1;
+                                }
                             }
                         }
 
                         if let Some(bay) = dest.bays.get_mut(bay_index) {
-                            bay.activity = BayActivity::Unloading;
-                            bay.progress =
-                                1.0 - (truck.cargo as f32 / truck.max_load.max(1) as f32);
+                            if is_processor && truck.cargo > 0 && delivered_this_tick == 0 && wait_timer > 0.0 {
+                                bay.activity = BayActivity::WaitingEmpty;
+                                bay.progress = (wait_timer / BAY_TIMEOUT_SECONDS).clamp(0.0, 1.0);
+                            } else {
+                                bay.activity = BayActivity::Unloading;
+                                bay.progress =
+                                    1.0 - (truck.cargo as f32 / truck.max_load.max(1) as f32);
+                            }
                         }
 
-                        if truck.cargo == 0 {
+                        let done_unloading = truck.cargo == 0
+                            || (is_processor && wait_timer >= BAY_TIMEOUT_SECONDS);
+                        if done_unloading {
                             truck.round_trips_completed =
                                 truck.round_trips_completed.saturating_add(1);
                             if let Some(bay) = dest.bays.get_mut(bay_index) {
@@ -1519,7 +1556,11 @@ impl TrafficSimulation {
                         }
 
                         for _ in 0..delivered_this_tick {
-                            logistics.deliver_item_to(truck.dest_id);
+                            if is_processor {
+                                logistics.deliver_input_to_processor(truck.dest_id, truck.commodity);
+                            } else {
+                                logistics.deliver_item_to(truck.dest_id);
+                            }
                         }
                     }
                 }
@@ -1672,10 +1713,11 @@ impl TrafficSimulation {
                     )
                 });
                 if is_front_unassigned {
-                    let is_source =
-                        logistics.facilities[facility_id].kind == FacilityKind::Source;
+                    let is_loading = self.vehicles[idx]
+                        .as_truck()
+                        .is_some_and(|t| t.source_id == facility_id);
                     let cargo_now = self.vehicles[idx].as_truck().map_or(0, |t| t.cargo);
-                    let initial_activity = if is_source {
+                    let initial_activity = if is_loading {
                         BayActivity::Loading
                     } else if cargo_now == 0 {
                         BayActivity::WaitingEmpty
@@ -1889,10 +1931,11 @@ impl TrafficSimulation {
                     self.vehicles[idx].current_speed = 0.0;
                     self.vehicles[idx].brake_intensity = 0.0;
                     self.vehicles[idx].facility_drive = None;
-                    let is_source =
-                        logistics.facilities[facility_id].kind == FacilityKind::Source;
+                    let is_loading = self.vehicles[idx]
+                        .as_truck()
+                        .is_some_and(|t| t.source_id == facility_id);
                     if let VehicleRole::DeliveryTruck(ref mut truck) = self.vehicles[idx].role {
-                        truck.phase = if is_source {
+                        truck.phase = if is_loading {
                             TruckPhase::LoadingAtSource {
                                 bay_index: bi,
                                 wait_timer: 0.0,
@@ -5372,59 +5415,105 @@ mod tests {
     }
 
     #[test]
-    fn organic_map_city_with_circle_and_square_routes_delivers_both_commodities() {
-        let seed = crate::road_graph::hash_seed("harbor-7");
+    fn organic_map_city_expands_and_simulates_multi_tier_and_combiner_chains() {
+        let seed = crate::road_graph::hash_seed("multi-tier-sim-7");
         let mut graph = RoadGraph::new_organic(seed, 1);
-        let mut logistics = LogisticsWorld::new_city(&graph);
+        let mut logistics = LogisticsWorld::new_city_with_commodity(&graph, CommodityKind::Circle);
+        logistics.world_plan = crate::logistics::WorldTreePlan {
+            starting_commodity: CommodityKind::Circle,
+            expansions: [
+                crate::logistics::ExpansionBlueprint {
+                    style: crate::logistics::WorldBranchStyle::NewMultiTierChain,
+                    new_destination: CommodityKind::Block,
+                    new_sources: vec![CommodityKind::Square],
+                    new_processor: Some(CommodityKind::Block),
+                    reuse_existing_inputs: Vec::new(),
+                },
+                crate::logistics::ExpansionBlueprint {
+                    style: crate::logistics::WorldBranchStyle::CombineUnlockedToTier3,
+                    new_destination: CommodityKind::Core,
+                    new_sources: vec![CommodityKind::Circle],
+                    new_processor: Some(CommodityKind::Core),
+                    reuse_existing_inputs: vec![CommodityKind::Block],
+                },
+                crate::logistics::ExpansionBlueprint {
+                    style: crate::logistics::WorldBranchStyle::CombineUnlockedToTier3,
+                    new_destination: CommodityKind::Beacon,
+                    new_sources: vec![CommodityKind::Triangle],
+                    new_processor: Some(CommodityKind::Beacon),
+                    reuse_existing_inputs: vec![CommodityKind::Circle],
+                },
+            ],
+        };
         let mut sim = TrafficSimulation::new(seed ^ 0x5452_4146_4649_4331);
         sim.spawn_mixed_fleet(&graph, &mut logistics, 2, 0);
 
-        let start_kind = logistics.starting_commodity;
         assert_eq!(sim.vehicles.len(), 2);
-        assert_eq!(sim.truck_summary_for_commodity(start_kind).total_trucks, 2);
+        assert_eq!(sim.truck_summary_for_commodity(CommodityKind::Circle).total_trucks, 2);
 
-        // Expansion 1 adds a 3rd primary Source (Level 2); Expansion 2 introduces the second chain (Level 3).
-        assert!(logistics.expand_for_region(&mut graph));
-        assert_eq!(logistics.routes.len(), 3);
+        // Expansion 1 (Level 2): Square Farm 1 -> Block Press -> Train Station
         assert!(logistics.expand_for_region(&mut graph));
         assert_eq!(logistics.routes.len(), 4);
-        let exp_route = &logistics.routes[3];
-        let exp_kind = exp_route.commodity;
-        assert_ne!(exp_kind, start_kind);
         assert_eq!(
-            sim.trucks_on_route(exp_route.source_id, exp_route.dest_id),
+            sim.trucks_on_route(logistics.routes[2].source_id, logistics.routes[2].dest_id),
+            0
+        );
+        assert_eq!(
+            sim.trucks_on_route(logistics.routes[3].source_id, logistics.routes[3].dest_id),
             0
         );
 
-        logistics.credits = 500;
+        // Buy trucks for BOTH legs: Square Farm -> Block Press and Block Press -> Train Station.
+        logistics.credits = 5000;
+        assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 2));
         assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, 3));
-        assert_eq!(sim.vehicles.len(), 3);
-        assert_eq!(sim.truck_summary_for_commodity(exp_kind).total_trucks, 1);
+        assert_eq!(sim.vehicles.len(), 4);
+        assert_eq!(sim.truck_summary_for_commodity(CommodityKind::Square).total_trucks, 1);
+        assert_eq!(sim.truck_summary_for_commodity(CommodityKind::Block).total_trucks, 1);
 
         let dt = 1.0 / 60.0;
-        for _ in 0..(240 * 60) {
+        for _ in 0..(300 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
         }
 
+        let circle_dest = logistics.destination_for(CommodityKind::Circle).unwrap();
+        let train_station = logistics.destination_for(CommodityKind::Block).unwrap();
+        let block_press = logistics.processor_for(CommodityKind::Block).unwrap();
         assert!(
-            logistics.destination_for(CommodityKind::Circle).unwrap().total_delivered >= 4,
+            circle_dest.total_delivered >= 4,
             "Expected Circle Market deliveries, got {}",
-            logistics.destination_for(CommodityKind::Circle).unwrap().total_delivered
+            circle_dest.total_delivered
         );
         assert!(
-            logistics.destination_for(CommodityKind::Square).unwrap().total_delivered >= 4,
-            "Expected Train Station Square deliveries, got {}",
-            logistics.destination_for(CommodityKind::Square).unwrap().total_delivered
+            block_press.total_delivered >= 4,
+            "Expected Square inputs unloaded into Block Press, got {}",
+            block_press.total_delivered
         );
         assert!(
-            sim.truck_summary_for_commodity(CommodityKind::Circle)
-                .total_round_trips
-                >= 1
+            train_station.total_delivered >= 2,
+            "Expected finished Block deliveries at Train Station, got {}",
+            train_station.total_delivered
         );
+        assert!(sim.truck_summary_for_commodity(CommodityKind::Square).total_round_trips >= 1);
+        assert!(sim.truck_summary_for_commodity(CommodityKind::Block).total_round_trips >= 1);
+
+        // Expansion 2 (Level 3): adds Core Plant (Block + Circle -> Core -> Spaceport).
+        let routes_before_lv3 = logistics.routes.len();
+        assert!(logistics.expand_for_region(&mut graph));
+        assert_eq!(logistics.routes.len(), routes_before_lv3 + 3);
+        for rid in routes_before_lv3..logistics.routes.len() {
+            assert!(sim.purchase_and_spawn_route_truck(&graph, &mut logistics, rid));
+        }
+
+        for _ in 0..(320 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+        }
+
+        let spaceport = logistics.destination_for(CommodityKind::Core).unwrap();
         assert!(
-            sim.truck_summary_for_commodity(CommodityKind::Square)
-                .total_round_trips
-                >= 1
+            spaceport.total_delivered >= 2,
+            "Expected combined Core deliveries at Spaceport, got {}",
+            spaceport.total_delivered
         );
     }
 

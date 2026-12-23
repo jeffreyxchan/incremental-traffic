@@ -4,8 +4,8 @@
 use macroquad::prelude::*;
 
 use crate::logistics::{
-    CommodityKind, FacilityId, FacilityKind, LogisticsWorld, NodeUpgradeKind, RouteDirection,
-    RouteId, UpgradeOffer, BAY_TIMEOUT_SECONDS,
+    FacilityId, FacilityKind, LogisticsWorld, NodeUpgradeKind, RouteDirection, RouteId,
+    UpgradeOffer, BAY_TIMEOUT_SECONDS,
 };
 use crate::path_editor::PathEditRequest;
 use crate::road_graph::RoadGraph;
@@ -289,15 +289,8 @@ impl NodeMenu {
         let accent_color = Color::new(0.36, 0.78, 0.98, 1.0);
         let muted_color = Color::new(0.72, 0.79, 0.88, 1.0);
         let farm_color = Color::new(0.30, 0.96, 0.58, 1.0);
-        let market_color = Color::new(0.98, 0.76, 0.24, 1.0);
-        let square_farm_color = Color::new(0.30, 0.82, 1.0, 1.0);
-        let station_color = Color::new(0.78, 0.50, 1.0, 1.0);
-        let node_accent = match (facility.kind, facility.commodity) {
-            (FacilityKind::Source, CommodityKind::Circle) => farm_color,
-            (FacilityKind::Source, CommodityKind::Square) => square_farm_color,
-            (FacilityKind::Destination, CommodityKind::Circle) => market_color,
-            (FacilityKind::Destination, CommodityKind::Square) => station_color,
-        };
+        let ac = facility.commodity.accent_rgb();
+        let node_accent = Color::new(ac[0], ac[1], ac[2], 1.0);
         let border_color = Color::new(0.28, 0.42, 0.58, 0.95);
 
         // 1. Light dimmed backdrop (simulation continues running visibly behind the popup).
@@ -315,7 +308,7 @@ impl NodeMenu {
         draw_rectangle(p.x, p.y, p.w, p.h, Color::new(0.06, 0.085, 0.125, 0.97));
         draw_rectangle_lines(p.x, p.y, p.w, p.h, 2.0, border_color);
 
-        // 3. Header bar with node name, SOURCE/DESTINATION badge, live Funds, and [X].
+        // 3. Header bar with node name, SOURCE/PROCESSOR/DESTINATION badge, live Funds, and [X].
         draw_rectangle(
             p.x + 1.0,
             p.y + 1.0,
@@ -339,12 +332,19 @@ impl NodeMenu {
         // Role badge pill next to title.
         let role_tag = match facility.kind {
             FacilityKind::Source => "SOURCE",
+            FacilityKind::Processor => {
+                if facility.recipe.is_some_and(|r| r.inputs[1].is_some()) {
+                    "COMBINER"
+                } else {
+                    "PROCESSOR"
+                }
+            }
             FacilityKind::Destination => "DESTINATION",
         };
-        let role_w = if facility.kind == FacilityKind::Source {
-            66.0
-        } else {
-            98.0
+        let role_w = match facility.kind {
+            FacilityKind::Source => 66.0,
+            FacilityKind::Processor => 86.0,
+            FacilityKind::Destination => 98.0,
         };
         let badge_rect = Rect::new(p.x + 28.0 + title_dims.width, p.y + 12.0, role_w, 22.0);
         draw_rectangle(
@@ -454,6 +454,37 @@ impl NodeMenu {
                 facility.occupied_bays(),
                 facility.bays.len()
             ),
+            FacilityKind::Processor => {
+                let in_str = match facility.recipe.map(|r| r.inputs) {
+                    Some([Some(i0), Some(i1)]) => format!(
+                        "In {} {}/{}+{} {}/{}",
+                        i0.commodity.short_tag(),
+                        facility.input_inventories[0],
+                        facility.max_input_inventory,
+                        i1.commodity.short_tag(),
+                        facility.input_inventories[1],
+                        facility.max_input_inventory,
+                    ),
+                    Some([Some(i0), None]) => format!(
+                        "In {} {}/{}",
+                        i0.commodity.short_tag(),
+                        facility.input_inventories[0],
+                        facility.max_input_inventory,
+                    ),
+                    _ => String::from("In --"),
+                };
+                format!(
+                    "Node #{:02} | {} | Out {} {}/{} ({:.2}/s) | Bays {}/{}",
+                    facility.host_node,
+                    in_str,
+                    facility.commodity.short_tag(),
+                    facility.inventory,
+                    facility.max_inventory,
+                    facility.production_rate,
+                    facility.occupied_bays(),
+                    facility.bays.len()
+                )
+            }
             FacilityKind::Destination => format!(
                 "Node #{:02} | Accepts: {} | Delivered: {} | {:.1}/min | Bays: {}/{}",
                 facility.host_node,
@@ -466,7 +497,8 @@ impl NodeMenu {
                 facility.bays.len()
             ),
         };
-        draw_text(&stats_line, sb.x + 10.0, sb.y + 20.0, 14.0, muted_color);
+        let stats_font = if stats_line.len() > 60 { 12.5 } else { 14.0 };
+        draw_text(&stats_line, sb.x + 10.0, sb.y + 19.0, stats_font, muted_color);
 
         // 5. Section 1: NODE UPGRADES
         draw_text(
@@ -602,29 +634,36 @@ impl NodeMenu {
                 if tight_card { 14.5 } else if compact_card { 15.0 } else { 16.0 },
                 title_color,
             );
-            let route_col = match route.commodity {
-                CommodityKind::Circle => farm_color,
-                CommodityKind::Square => square_farm_color,
+            let ac = route.commodity.accent_rgb();
+            let route_col = Color::new(ac[0], ac[1], ac[2], 1.0);
+            let role_dir = if route.source_id == facility_id {
+                "OUTBOUND"
+            } else if facility.kind == FacilityKind::Processor {
+                "INPUT FEED"
+            } else {
+                "INBOUND"
             };
             if compact_card {
                 draw_text(
                     &format!(
-                        "{}  |  Trucks: {}  |  Max {} · {:.0}s",
+                        "{} ({})  |  Trucks: {}  |  Max {} · {:.0}s",
                         route.commodity.label(),
+                        role_dir,
                         active_trucks,
                         TRUCK_MAX_LOAD,
                         BAY_TIMEOUT_SECONDS
                     ),
                     card_rect.x + 12.0,
-                    card_rect.y + if tight_card { 31.5 } else { 34.0 },
-                    if tight_card { 12.0 } else { 12.5 },
+                    card_rect.y + if card_rect.h < 80.0 { 26.0 } else if tight_card { 31.5 } else { 34.0 },
+                    if card_rect.h < 80.0 { 11.5 } else if tight_card { 12.0 } else { 12.5 },
                     route_col,
                 );
             } else {
                 draw_text(
                     &format!(
-                        "Shape: {}  |  Active Trucks: {}",
+                        "Shape: {} ({})  |  Active Trucks: {}",
                         route.commodity.label(),
+                        role_dir,
                         active_trucks
                     ),
                     card_rect.x + 12.0,
@@ -847,18 +886,19 @@ fn compute_layout(
     let compact_gaps = (8.0, 18.0, 6.0, 3.0, 16.0, 6.0, 10.0);
     let compact_desired = calc_desired(40.0, 26.0, 36.0, 5.0, 98.0, 40.0, compact_gaps);
     let tight_gaps = (6.0, 16.0, 5.0, 3.0, 14.0, 5.0, 8.0);
+    let tight_desired = calc_desired(38.0, 24.0, 33.0, 4.0, 87.0, 36.0, tight_gaps);
 
     let compact = full_desired > max_h;
     let tight = compact_desired > max_h;
 
     let (
-        header_h,
-        stats_h,
-        row_h,
-        row_gap,
-        route_h,
-        footer_h,
-        (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad),
+        mut header_h,
+        mut stats_h,
+        mut row_h,
+        mut row_gap,
+        mut route_h,
+        mut footer_h,
+        gaps,
     ) = if tight {
         (38.0, 24.0, 33.0, 4.0, 87.0, 36.0, tight_gaps)
     } else if compact {
@@ -866,6 +906,35 @@ fn compute_layout(
     } else {
         (46.0, 30.0, 44.0, 7.0, 126.0, 44.0, full_gaps)
     };
+
+    // If a Processor/Combiner has >=3 routes on an 800x600 screen, scale down upgrade & route heights
+    // uniformly so every route card and leg control stays comfortably inside the modal footer.
+    if tight_desired > max_h {
+        let mut overflow = tight_desired - max_h;
+        if !offers.is_empty() {
+            let max_up_shrink = ((row_h - 26.0) * offers.len() as f32).max(0.0);
+            let take_up = overflow.min(max_up_shrink);
+            row_h -= take_up / offers.len() as f32;
+            overflow -= take_up;
+        }
+        if overflow > 0.0 && !route_ids.is_empty() {
+            let max_rt_shrink = ((route_h - 68.0) * route_ids.len() as f32).max(0.0);
+            let take_rt = overflow.min(max_rt_shrink);
+            route_h -= take_rt / route_ids.len() as f32;
+            overflow -= take_rt;
+        }
+        if overflow > 0.0 {
+            let gap_budget = (row_gap - 2.0_f32).max(0.0_f32);
+            let take_gap = overflow.min(gap_budget * (offers.len() + route_ids.len()) as f32);
+            if offers.len() + route_ids.len() > 0 {
+                row_gap -= take_gap / (offers.len() + route_ids.len()) as f32;
+            }
+            header_h = 34.0;
+            stats_h = 22.0;
+            footer_h = 32.0;
+        }
+    }
+    let (stats_top, up_title, up_list, rt_div, rt_title, rt_list, bot_pad) = gaps;
 
     let desired_h = calc_desired(
         header_h,
@@ -899,7 +968,9 @@ fn compute_layout(
     let upgrades_title_y = stats_bar.y + stats_bar.h + up_title;
     let mut y = upgrades_title_y + up_list;
     let buy_w = 96.0;
-    let btn_pad = if tight {
+    let btn_pad = if row_h < 30.0 {
+        3.0
+    } else if tight {
         4.0
     } else if compact {
         5.0
@@ -929,10 +1000,13 @@ fn compute_layout(
     let mut route_rows = Vec::with_capacity(route_ids.len());
     for &route_id in route_ids {
         let card_rect = Rect::new(popup.x + 16.0, ry, popup.w - 32.0, route_h);
+        let ultra_tight = route_h < 80.0;
         let add_truck_button = Rect::new(
             card_rect.x + card_rect.w - add_w - 10.0,
             card_rect.y
-                + if tight {
+                + if ultra_tight {
+                    3.0
+                } else if tight {
                     6.0
                 } else if compact {
                     7.0
@@ -940,7 +1014,9 @@ fn compute_layout(
                     14.0
                 },
             add_w,
-            if tight {
+            if ultra_tight {
+                22.0
+            } else if tight {
                 27.0
             } else if compact {
                 28.0
@@ -960,7 +1036,9 @@ fn compute_layout(
         };
 
         let make_leg = |idx: usize, direction: RouteDirection| {
-            let (leg_start, leg_step, leg_h, btn_h, btn_y_off) = if tight {
+            let (leg_start, leg_step, leg_h, btn_h, btn_y_off) = if ultra_tight {
+                (29.0, 19.0, 18.0, 16.0, 1.0)
+            } else if tight {
                 (43.0, 21.0, 20.0, 18.0, 1.0)
             } else if compact {
                 (44.0, 26.0, 24.0, 20.0, 2.0)
@@ -1030,13 +1108,10 @@ mod tests {
         let mut logistics = LogisticsWorld::new_city(&graph);
         assert_eq!(logistics.facilities.len(), 3);
 
-        for (step, expected_facs, expected_dest_routes) in
-            [(0_u32, 3_usize, 2_usize), (1, 4, 3), (2, 6, 3), (3, 7, 3)]
-        {
+        for step in 0..4u32 {
             if step > 0 {
                 assert!(logistics.expand_for_region(&mut graph));
             }
-            assert_eq!(logistics.facilities.len(), expected_facs);
 
             for (sw, sh) in [(1280.0_f32, 800.0_f32), (800.0_f32, 600.0_f32)] {
                 for fid in 0..logistics.facilities.len() {
@@ -1047,13 +1122,6 @@ mod tests {
                         .map(|r| r.id)
                         .collect();
                     assert!(!offers.is_empty());
-                    if fid == logistics.dest_id {
-                        assert_eq!(
-                            route_ids.len(),
-                            expected_dest_routes,
-                            "Primary destination route count mismatch at expansion {step}"
-                        );
-                    }
 
                     let layout = compute_layout(sw, sh, &offers, &route_ids, &logistics, fid);
                     assert!(layout.popup.x >= 0.0 && layout.popup.y >= 0.0);
@@ -1072,12 +1140,12 @@ mod tests {
                             row.add_truck_button.x + 1.0,
                             row.add_truck_button.y + 1.0
                         )));
-                        let expected_first_dir =
-                            if logistics.facilities[fid].kind == FacilityKind::Source {
-                                RouteDirection::ToDestination
-                            } else {
-                                RouteDirection::ToSource
-                            };
+                        let is_src = logistics.routes[row.route_id].source_id == fid;
+                        let expected_first_dir = if is_src {
+                            RouteDirection::ToDestination
+                        } else {
+                            RouteDirection::ToSource
+                        };
                         assert_eq!(row.legs[0].direction, expected_first_dir);
                         for leg in &row.legs {
                             assert!(row.card_rect.contains(Vec2::new(

@@ -3,7 +3,7 @@
 use macroquad::miniquad;
 use macroquad::prelude::*;
 
-use crate::logistics::{CommodityKind, FacilityKind, LogisticsWorld, STARTING_CREDITS};
+use crate::logistics::{FacilityKind, LogisticsWorld, STARTING_CREDITS};
 use crate::road_graph::{DeterministicRng, RoadGraph, TrafficRule};
 use crate::save::SaveSummary;
 
@@ -1159,18 +1159,15 @@ impl NewGameUi {
         let leg_cy = foot_y + foot_h * 0.5;
         let leg_ty = foot_y + foot_h * 0.5 + 4.5;
         let mut lx = pb.x + 14.0;
-        let square_farm_color = Color::new(0.36, 0.78, 1.0, 1.0);
-        let station_color = Color::new(0.78, 0.56, 1.0, 1.0);
-        let (src_legend, dst_legend) = match preview_logistics.starting_commodity {
-            CommodityKind::Circle => ((farm_color, "Circle Farm"), (market_color, "Circle Market")),
-            CommodityKind::Square => (
-                (square_farm_color, "Square Farm"),
-                (station_color, "Train Station"),
-            ),
-        };
+        let start_c = preview_logistics.starting_commodity;
+        let ac = start_c.accent_rgb();
+        let src_col = Color::new(ac[0], ac[1], ac[2], 1.0);
+        let dst_col = Color::new((ac[0] * 0.6 + 0.35).min(1.0), (ac[1] * 0.6 + 0.25).min(1.0), (ac[2] * 0.6 + 0.15).min(1.0), 1.0);
+        let src_lbl = format!("{} Farm", start_c.label());
+        let dst_lbl = start_c.destination_name().to_owned();
         let legend_items = [
-            src_legend,
-            dst_legend,
+            (src_col, src_lbl.as_str()),
+            (dst_col, dst_lbl.as_str()),
             (Color::new(0.18, 0.90, 0.48, 1.0), "Signal"),
             (Color::new(0.84, 0.21, 0.22, 1.0), "Stop"),
             (Color::new(0.54, 0.60, 0.68, 1.0), "Roundabout"),
@@ -1323,10 +1320,9 @@ impl NewGameUi {
                 }
             }
             let start_kind = preview_logistics.starting_commodity;
-            let chain_col = match start_kind {
-                CommodityKind::Circle => farm_color,
-                CommodityKind::Square => square_farm_color,
-            };
+            let sc_rgb = start_kind.accent_rgb();
+            let chain_col = Color::new(sc_rgb[0], sc_rgb[1], sc_rgb[2], 1.0);
+            let tree_dests = preview_logistics.world_plan.destination_commodities();
 
             draw_text("MAP SUMMARY", sc.x + 14.0, sc.y + 22.0, 14.0, accent_color);
 
@@ -1346,6 +1342,16 @@ impl NewGameUi {
                         lights, stops, roundabouts, yields
                     ),
                     muted_color,
+                ),
+                (
+                    format!(
+                        "Tree: {} -> {} -> {} -> {}",
+                        tree_dests[0].label(),
+                        tree_dests[1].label(),
+                        tree_dests[2].label(),
+                        tree_dests[3].label(),
+                    ),
+                    chain_col,
                 ),
             ];
             for route in &preview_logistics.routes {
@@ -1505,24 +1511,18 @@ pub fn draw_preview_world_labels(
         let anchor_world = facility.to_world(Vec2::new(facility.block_size * 0.5 - 2.5, 0.0));
         let screen_pos = world_to_viewport_screen(camera, viewport, anchor_world);
 
-        let (tag, accent) = match (facility.kind, facility.commodity) {
-            (FacilityKind::Source, CommodityKind::Circle) => (
-                facility.name.to_uppercase().replace("CIRCLE ", ""),
-                Color::new(0.30, 0.96, 0.58, 1.0),
-            ),
-            (FacilityKind::Source, CommodityKind::Square) => (
-                facility.name.to_uppercase().replace("SQUARE ", "SQ "),
-                Color::new(0.36, 0.78, 1.0, 1.0),
-            ),
-            (FacilityKind::Destination, CommodityKind::Circle) => (
-                "MARKET".to_owned(),
-                Color::new(0.98, 0.76, 0.24, 1.0),
-            ),
-            (FacilityKind::Destination, CommodityKind::Square) => (
-                "STATION".to_owned(),
-                Color::new(0.78, 0.56, 1.0, 1.0),
-            ),
+        let ac = facility.commodity.accent_rgb();
+        let accent = if facility.kind == FacilityKind::Destination {
+            Color::new(
+                (ac[0] * 0.65 + 0.32).min(1.0),
+                (ac[1] * 0.65 + 0.25).min(1.0),
+                (ac[2] * 0.65 + 0.15).min(1.0),
+                1.0,
+            )
+        } else {
+            Color::new(ac[0], ac[1], ac[2], 1.0)
         };
+        let tag = facility.name.to_uppercase();
 
         let dims = measure_text(&tag, None, 13, 1.0);
         let pad_x = 6.0;
