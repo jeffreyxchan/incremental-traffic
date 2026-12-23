@@ -32,12 +32,16 @@ impl TruckMenuLayout {
     pub fn compute(sw: f32, sh: f32) -> Self {
         let _ = sw;
         let panel_x = 14.0;
-        let panel_w = 250.0;
+        let panel_w = 324.0;
         let compact = sh < 690.0;
 
         let header_h = if compact { 26.0 } else { 30.0 };
-        let pad_y = if compact { 5.0 } else { 7.0 };
-        let row_h = if compact { 32.0 } else { 42.0 };
+        let pad_y = if compact { 4.0 } else { 7.0 };
+        let row_h = if compact {
+            32.0
+        } else {
+            (56.0 + (sh - 690.0) * 0.14).clamp(56.0, 68.0)
+        };
         let row_gap = if compact { 4.0 } else { 6.0 };
         let footer_h = if compact { 20.0 } else { 24.0 };
 
@@ -52,10 +56,10 @@ impl TruckMenuLayout {
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
         let header = Rect::new(panel_x, panel_y, panel_w, header_h);
 
-        let icon_w = if compact { 50.0 } else { 58.0 };
-        let icon_h = if compact { 22.0 } else { 28.0 };
-        let action_w = if compact { 58.0 } else { 62.0 };
-        let action_h = if compact { 20.0 } else { 24.0 };
+        let icon_w = if compact { 104.0 } else { 122.0 };
+        let icon_h = if compact { 27.0 } else { (row_h - 10.0).clamp(44.0, 56.0) };
+        let action_w = if compact { 58.0 } else { 64.0 };
+        let action_h = if compact { 20.0 } else { 26.0 };
 
         let mut rows = [(
             TruckType::Light,
@@ -345,14 +349,14 @@ impl TruckMenu {
             );
             draw_truck_icon(kind, icon_rect, licensed);
 
-            let text_x = icon_rect.x + icon_rect.w + 7.0;
-            let title_y = row_rect.y + row_rect.h * if compact { 0.44 } else { 0.43 };
-            let sub_y = row_rect.y + row_rect.h * if compact { 0.82 } else { 0.78 };
+            let text_x = icon_rect.x + icon_rect.w + 9.0;
+            let title_y = row_rect.y + row_rect.h * if compact { 0.44 } else { 0.44 };
+            let sub_y = row_rect.y + row_rect.h * if compact { 0.82 } else { 0.72 };
             draw_text(
                 kind.label(),
                 text_x,
                 title_y,
-                if compact { 12.5 } else { 13.5 },
+                if compact { 12.5 } else { 14.0 },
                 if licensed {
                     title_color
                 } else {
@@ -363,7 +367,7 @@ impl TruckMenu {
                 &format!("Cap: {} items", kind.capacity()),
                 text_x,
                 sub_y,
-                if compact { 11.0 } else { 12.0 },
+                if compact { 11.0 } else { 12.5 },
                 if licensed { kind_accent } else { muted_color },
             );
 
@@ -460,23 +464,24 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
     let bed_frame_col = Color::new(cr * 0.80, cg * 0.82, cb * 0.86, alpha);
     let deck_col = Color::new(0.11, 0.15, 0.22, alpha);
     let outline_col = Color::new(0.12, 0.17, 0.25, alpha);
-    let hitch_col = Color::new(0.40, 0.48, 0.58, alpha);
-    let wheel_col = Color::new(0.06, 0.08, 0.11, alpha);
+    let hitch_col = Color::new(0.42, 0.50, 0.60, alpha);
+    let wheel_col = Color::new(0.05, 0.07, 0.10, alpha);
     let pip_col = Color::new(ar, ag, ab, alpha);
 
-    // Scale meters -> UI pixels so Heavy (3 beds = 12.75m) fits comfortably with padding.
-    let scale = ((rect.w - 8.0) / TruckType::Heavy.length()).max(2.4);
+    // Scale meters -> UI pixels so Heavy (3 beds = 12.75m) fills the doubled icon width cleanly.
+    let scale = ((rect.w - 10.0) / TruckType::Heavy.length()).max(2.4);
     let total_w = kind.length() * scale;
     let start_x = cx - total_w * 0.5;
     let beds = kind.cargo_beds();
 
     let cab_w = (TruckType::CAB_LENGTH * scale).max(7.5);
     let bed_w = (TruckType::BED_LENGTH * scale).max(8.5);
-    let gap_w = ((total_w - cab_w - beds as f32 * bed_w) / beds as f32).max(1.5);
+    let gap_w = ((total_w - cab_w - beds as f32 * bed_w) / beds as f32).max(2.0);
 
-    let bed_h = (rect.h * 0.52).clamp(9.0, 14.5);
-    let cab_h = (bed_h * 0.88).max(8.0);
-    let hitch_h = (bed_h * 0.24).max(2.2);
+    let bed_h = (rect.h * 0.58).min(bed_w * 0.96).clamp(11.0, 29.0);
+    let cab_h = (bed_h * 0.90).max(9.5);
+    let hitch_h = (bed_h * 0.22).max(2.4);
+    let wheel_protrude = (bed_h * 0.12).clamp(1.3, 3.0);
 
     // Draw trailers/cargo beds from rear (left) to front (right), each with tires, deck & 2 items.
     let mut cursor_x = start_x;
@@ -485,16 +490,15 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
         let by = cy - bed_h * 0.5;
 
         // Twin rear axle tires peeking outside the trailer rails
-        let wheel_w = (bed_w * 0.22).clamp(2.0, 3.2);
-        let wheel_protrude = 1.4;
+        let wheel_w = (bed_w * 0.22).clamp(2.2, 6.2);
         for &wx_frac in &[0.24f32, 0.68f32] {
             let wx = bx + bed_w * wx_frac - wheel_w * 0.5;
-            draw_rectangle(wx, by - wheel_protrude, wheel_w, wheel_protrude + 1.0, wheel_col);
+            draw_rectangle(wx, by - wheel_protrude, wheel_w, wheel_protrude + 1.5, wheel_col);
             draw_rectangle(
                 wx,
-                by + bed_h - 1.0,
+                by + bed_h - 1.5,
                 wheel_w,
-                wheel_protrude + 1.0,
+                wheel_protrude + 1.5,
                 wheel_col,
             );
         }
@@ -503,15 +507,15 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
         draw_rectangle(
             bx + bed_w - 0.5,
             cy - hitch_h * 0.5,
-            gap_w + 1.2,
+            gap_w + 1.4,
             hitch_h,
             hitch_col,
         );
 
         // Cargo bed outer frame & recessed cargo deck
         draw_rectangle(bx, by, bed_w, bed_h, bed_frame_col);
-        draw_rectangle_lines(bx, by, bed_w, bed_h, 1.0, outline_col);
-        let inset = 1.8;
+        draw_rectangle_lines(bx, by, bed_w, bed_h, 1.2, outline_col);
+        let inset = (bed_h * 0.13).clamp(1.8, 3.2);
         if bed_w > inset * 2.0 + 1.0 && bed_h > inset * 2.0 + 1.0 {
             draw_rectangle(
                 bx + inset,
@@ -523,7 +527,7 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
         }
 
         // Two distinct cargo items held inside this bed
-        let item_r = (bed_h * 0.19).clamp(1.6, 2.7);
+        let item_r = (bed_h * 0.21).clamp(1.9, 5.2);
         for &fx in &[0.31f32, 0.69f32] {
             let ix = bx + bed_w * fx;
             draw_circle(ix, cy, item_r, pip_col);
@@ -531,7 +535,7 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
                 ix - item_r * 0.22,
                 cy - item_r * 0.22,
                 item_r * 0.36,
-                Color::new(1.0, 1.0, 1.0, 0.35 * alpha),
+                Color::new(1.0, 1.0, 1.0, 0.38 * alpha),
             );
         }
 
@@ -541,48 +545,73 @@ pub fn draw_truck_icon(kind: TruckType, rect: Rect, licensed: bool) {
     // Front tractor cab (nose toward +X)
     let cab_x = cursor_x;
     let cab_y = cy - cab_h * 0.5;
-    let wheel_w = (cab_w * 0.26).clamp(2.2, 3.2);
+    let wheel_w = (cab_w * 0.26).clamp(2.4, 5.8);
     // Steer tires near front axle
-    let steer_x = cab_x + cab_w * 0.62;
-    draw_rectangle(steer_x, cab_y - 1.3, wheel_w, 2.2, wheel_col);
-    draw_rectangle(steer_x, cab_y + cab_h - 0.9, wheel_w, 2.2, wheel_col);
+    let steer_x = cab_x + cab_w * 0.60;
+    draw_rectangle(
+        steer_x,
+        cab_y - wheel_protrude,
+        wheel_w,
+        wheel_protrude + 1.5,
+        wheel_col,
+    );
+    draw_rectangle(
+        steer_x,
+        cab_y + cab_h - 1.5,
+        wheel_w,
+        wheel_protrude + 1.5,
+        wheel_col,
+    );
 
     // Side mirrors protruding outward near the windshield pillars
-    let mirror_x = cab_x + cab_w * 0.56;
-    draw_rectangle(mirror_x, cab_y - 1.8, 1.4, 2.0, outline_col);
-    draw_rectangle(mirror_x, cab_y + cab_h - 0.2, 1.4, 2.0, outline_col);
+    let mirror_x = cab_x + cab_w * 0.55;
+    let mirror_w = (cab_w * 0.11).clamp(1.5, 2.5);
+    let mirror_h = (wheel_protrude * 1.15).clamp(1.8, 3.2);
+    draw_rectangle(mirror_x, cab_y - mirror_h + 0.3, mirror_w, mirror_h, outline_col);
+    draw_rectangle(mirror_x, cab_y + cab_h - 0.3, mirror_w, mirror_h, outline_col);
 
     // Cab chassis + metallic front bumper/grille
     draw_rectangle(cab_x, cab_y, cab_w, cab_h, cab_col);
-    draw_rectangle_lines(cab_x, cab_y, cab_w, cab_h, 1.0, outline_col);
+    draw_rectangle_lines(cab_x, cab_y, cab_w, cab_h, 1.2, outline_col);
+    let bumper_w = (cab_w * 0.11).clamp(1.5, 2.6);
     draw_rectangle(
-        cab_x + cab_w - 1.4,
-        cab_y + 1.0,
-        1.6,
-        cab_h - 2.0,
+        cab_x + cab_w - bumper_w,
+        cab_y + 1.5,
+        bumper_w + 0.3,
+        cab_h - 3.0,
         Color::new(0.76, 0.84, 0.92, alpha),
     );
     // Twin warm headlights at +X nose corners
+    let hl_w = (cab_w * 0.11).clamp(1.4, 2.4);
+    let hl_h = (cab_h * 0.17).clamp(1.8, 3.6);
     let hl_col = Color::new(1.0, 0.92, 0.55, alpha);
-    draw_rectangle(cab_x + cab_w - 1.2, cab_y + 1.0, 1.2, 1.8, hl_col);
-    draw_rectangle(cab_x + cab_w - 1.2, cab_y + cab_h - 2.8, 1.2, 1.8, hl_col);
+    draw_rectangle(cab_x + cab_w - hl_w, cab_y + 1.5, hl_w + 0.2, hl_h, hl_col);
+    draw_rectangle(
+        cab_x + cab_w - hl_w,
+        cab_y + cab_h - hl_h - 1.5,
+        hl_w + 0.2,
+        hl_h,
+        hl_col,
+    );
 
     // Tinted panoramic windshield + sleeper roof seam
-    let ws_w = (cab_w * 0.24).max(2.0);
+    let ws_w = (cab_w * 0.26).max(2.2);
     let ws_h = cab_h * 0.72;
+    let ws_inset = (cab_w * 0.14).max(2.0);
     draw_rectangle(
-        cab_x + cab_w - ws_w - 2.0,
+        cab_x + cab_w - ws_w - ws_inset,
         cy - ws_h * 0.5,
         ws_w,
         ws_h,
         Color::new(0.08, 0.14, 0.22, alpha),
     );
+    let roof_x = cab_x + (cab_w * 0.14).max(1.8);
     draw_rectangle(
-        cab_x + 1.6,
-        cy - (cab_h * 0.42) * 0.5,
-        (cab_w * 0.30).max(2.0),
-        cab_h * 0.42,
-        Color::new(ar, ag, ab, 0.65 * alpha),
+        roof_x,
+        cy - (cab_h * 0.44) * 0.5,
+        (cab_w * 0.28).max(2.2),
+        cab_h * 0.44,
+        Color::new(ar, ag, ab, 0.68 * alpha),
     );
 }
 
