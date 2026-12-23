@@ -4,7 +4,9 @@
 
 use macroquad::math::Vec2;
 
-use crate::road_graph::{point_segment_dist_sq, NodeId, RoadGraph};
+use crate::road_graph::{
+    point_segment_dist_sq, CompositeSpline1D, NodeId, RoadGraph, Spline1D, SplineSample,
+};
 
 /// Unique index of a [`LogisticsFacility`] inside [`LogisticsWorld::facilities`].
 pub type FacilityId = usize;
@@ -88,6 +90,10 @@ pub struct BaySlot {
     pub world_pos: Vec2,
     /// Unit heading vector the docked truck faces while parked in this bay.
     pub heading: Vec2,
+    /// Smooth 1D spline path from the facility's inbound gate into this bay stall.
+    pub entry_from_gate: CompositeSpline1D,
+    /// Smooth 1D spline path from this bay stall around the service lane to the outbound gate.
+    pub exit_to_gate: CompositeSpline1D,
     /// Vehicle ID currently occupying this bay, if any.
     pub occupant: Option<usize>,
     /// Current bay operation for visual indicator feedback.
@@ -101,6 +107,8 @@ impl BaySlot {
         Self {
             world_pos,
             heading: heading.normalize_or_zero(),
+            entry_from_gate: CompositeSpline1D::default(),
+            exit_to_gate: CompositeSpline1D::default(),
             occupant: None,
             activity: BayActivity::Empty,
             progress: 0.0,
@@ -245,6 +253,11 @@ impl LogisticsRoute {
     }
 }
 
+/// Lateral lane centerline offset (meters) on the 2-lane facility access driveway.
+pub const DRIVEWAY_LANE_OFFSET: f32 = 1.9;
+/// Distance (meters) along the bay exit path before a departing truck releases its bay stall.
+pub const BAY_STALL_EXIT_CLEARANCE: f32 = 8.5;
+
 /// A logistics hub (Farm or Market) linked to a host [`IntersectionNode`] on the road graph.
 #[derive(Clone, Debug)]
 pub struct LogisticsFacility {
@@ -254,9 +267,11 @@ pub struct LogisticsFacility {
     pub commodity: CommodityKind,
     /// Road graph intersection node where trucks enter/exit this facility's bays.
     pub host_node: NodeId,
-    /// World center of the city block housing this facility's yard & bays.
+    /// World coordinates of `host_node` (cached so bay layout remains self-contained).
+    pub host_position: Vec2,
+    /// World center of the facility compound housing its yard & bays.
     pub block_center: Vec2,
-    /// Footprint size of the facility lot inside its city block (meters).
+    /// Footprint size of the square facility structure (meters).
     pub block_size: f32,
     /// Current integer inventory available for pickup (Source only; Destinations have no storage).
     pub inventory: u32,
@@ -282,6 +297,114 @@ pub struct LogisticsFacility {
 }
 
 impl LogisticsFacility {
+    /// Unit forward vector pointing from `host_node` into this facility structure.
+    #[inline]
+    pub fn fwd(&self) -> Vec2 {
+        let dir = (self.block_center - self.host_position).normalize_or_zero();
+        if dir.length_squared() > 0.5 {
+            dir
+        } else {
+            Vec2::Y
+        }
+    }
+
+    /// Driver's right-hand unit vector when driving along `fwd()` into the facility.
+    #[inline]
+    pub fn right(&self) -> Vec2 {
+        let f = self.fwd();
+        Vec2::new(-f.y, f.x)
+    }
+
+    /// Converts facility-local coordinates `(along_fwd, along_right)` centered at `block_center`
+    /// into 2D world coordinates.
+    #[inline]
+    pub fn to_world(&self, local: Vec2) -> Vec2 {
+        self.block_center + self.fwd() * local.x + self.right() * local.y
+    }
+
+    /// Converts 2D world coordinates into facility-local coordinates `(along_fwd, along_right)`.
+    #[inline]
+    pub fn to_local(&self, world: Vec2) -> Vec2 {
+        let d = world - self.block_center;
+        Vec2::new(d.dot(self.fwd()), d.dot(self.right()))
+    }
+
+    /// Center of the vehicle entry/exit gate on the `host_node`-facing wall of the structure.
+    #[inline]
+    pub fn gate_center(&self) -> Vec2 {
+        self.block_center - self.fwd() * (self.block_size * 0.5)
+    }
+
+    /// Distance from `host_position` along the access driveway centerline to `gate_center()`.
+    #[inline]
+    pub fn driveway_length(&self) -> f32 {
+        self.host_position.distance(self.gate_center()).max(4.0)
+    }
+
+    /// Samples the right-hand inbound driveway lane at `dist_from_host` meters from `host_position`.
+    #[inline]
+    pub fn driveway_inbound_sample(&self, dist_from_host: f32) -> SplineSample {
+        let f = self.fwd();
+        let r = self.right();
+        let d = dist_from_host.clamp(0.0, self.driveway_length());
+        SplineSample {
+            position: self.host_position + f * d + r * DRIVEWAY_LANE_OFFSET,
+            tangent: f,
+            right: r,
+        }
+    }
+
+    /// Samples the right-hand outbound driveway lane at `dist_from_gate` meters from `gate_center()`
+    /// heading back toward `host_position`.
+    #[inline]
+    pub fn driveway_outbound_sample(&self, dist_from_gate: f32) -> SplineSample {
+        let f = self.fwd();
+        let r = self.right();
+        let len = self.driveway_length();
+        let d = dist_from_gate.clamp(0.0, len);
+        SplineSample {
+            position: self.gate_center() - f * d - r * DRIVEWAY_LANE_OFFSET,
+            tangent: -f,
+            right: -r,
+        }
+    }
+
+    /// Total 1D distance from `host_position` along the inbound driveway and into `bay_idx`.
+    #[inline]
+    pub fn inbound_total_length(&self, bay_idx: usize) -> f32 {
+        self.driveway_length() + self.bays[bay_idx].entry_from_gate.length()
+    }
+
+    /// Total 1D distance from `bay_idx` along the facility exit loop and outbound driveway to `host_position`.
+    #[inline]
+    pub fn outbound_total_length(&self, bay_idx: usize) -> f32 {
+        self.bays[bay_idx].exit_to_gate.length() + self.driveway_length()
+    }
+
+    /// Samples pose along the inbound driveway (and interior bay entry curve if `bay_idx` is `Some`).
+    pub fn sample_inbound_at(&self, bay_idx: Option<usize>, dist: f32) -> SplineSample {
+        let dw_len = self.driveway_length();
+        if dist <= dw_len {
+            return self.driveway_inbound_sample(dist);
+        }
+        if let Some(bi) = bay_idx.and_then(|i| self.bays.get(i)) {
+            bi.entry_from_gate.sample_at_distance(dist - dw_len)
+        } else {
+            self.driveway_inbound_sample(dw_len)
+        }
+    }
+
+    /// Samples pose along the interior bay exit curve and outbound driveway back to `host_position`.
+    pub fn sample_outbound_at(&self, bay_idx: usize, dist: f32) -> SplineSample {
+        let bay = &self.bays[bay_idx];
+        let exit_len = bay.exit_to_gate.length();
+        if dist <= exit_len {
+            bay.exit_to_gate.sample_at_distance(dist)
+        } else {
+            self.driveway_outbound_sample(dist - exit_len)
+        }
+    }
+
     /// Advances commodity production (for Sources) and visual pulse decay.
     pub fn update(&mut self, dt: f32) {
         self.activity_pulse = (self.activity_pulse - dt * 2.2).max(0.0);
@@ -348,31 +471,103 @@ impl LogisticsFacility {
         self.bays.iter().filter(|b| !b.is_free()).count()
     }
 
-    /// Symmetrically distributes bay stalls along the facility's bay apron while preserving occupants.
+    /// Symmetrically distributes bay stalls inside the facility's loading courtyard and builds
+    /// smooth entry/exit splines connecting each stall to the gate while preserving occupants.
     pub fn relayout_bays(&mut self) {
         let count = self.bays.len();
         if count == 0 {
             return;
         }
-        let y_offset = match self.kind {
-            FacilityKind::Source => -self.block_size * 0.5 + 7.5,
-            FacilityKind::Destination => self.block_size * 0.5 - 7.5,
-        };
-        let heading = match self.kind {
-            FacilityKind::Source => Vec2::new(0.0, -1.0),
-            FacilityKind::Destination => Vec2::new(0.0, 1.0),
-        };
-        let usable_span = (self.block_size - 18.0).max(20.0);
+        let fwd = self.fwd();
+        let right = self.right();
+        let half = self.block_size * 0.5;
+
+        let bay_x = -2.5f32;
+        let usable_y_min = -(half - 18.0);
+        let usable_y_max = half - 13.0;
+        let span = (usable_y_max - usable_y_min).max(12.0);
         let step = if count <= 1 {
             0.0
         } else {
-            (usable_span / (count - 1) as f32).min(11.5)
+            (span / (count - 1) as f32).min(8.6)
         };
-        let start_x = -0.5 * step * (count - 1) as f32;
+        let group_half = 0.5 * step * (count - 1) as f32;
+        let center_y = 2.5f32.clamp(usable_y_min + group_half, usable_y_max - group_half);
 
-        for (i, bay) in self.bays.iter_mut().enumerate() {
-            bay.world_pos = self.block_center + Vec2::new(start_x + i as f32 * step, y_offset);
-            bay.heading = heading;
+        let aisle_x = 8.0f32;
+        let return_y = -(half - 6.5);
+        let p_gate_in = self.to_world(Vec2::new(-half, DRIVEWAY_LANE_OFFSET));
+        let p_gate_out = self.to_world(Vec2::new(-half, -DRIVEWAY_LANE_OFFSET));
+        let p_ret_start = self.to_world(Vec2::new(1.5, return_y));
+        let p_ret_end = self.to_world(Vec2::new(-10.5, return_y));
+        let s_handle = ((half - 10.5) * 0.45).clamp(4.0, 11.0);
+        let seg_return_straight = Spline1D::straight(p_ret_start, p_ret_end);
+        let seg_gate_out = Spline1D::cubic(
+            p_ret_end,
+            p_ret_end - fwd * s_handle,
+            p_gate_out + fwd * s_handle,
+            p_gate_out,
+        );
+
+        for i in 0..count {
+            let bay_y = center_y + (i as f32 - 0.5 * (count - 1) as f32) * step;
+            let p_bay = self.to_world(Vec2::new(bay_x, bay_y));
+
+            let entry_from_gate = if (bay_y - DRIVEWAY_LANE_OFFSET).abs() < 0.35 {
+                CompositeSpline1D::new(vec![Spline1D::straight(p_gate_in, p_bay)])
+            } else {
+                let pre_x = bay_x - 6.5;
+                let p_pre = self.to_world(Vec2::new(pre_x, bay_y));
+                let h_in = ((pre_x - (-half)) * 0.45).clamp(4.0, 12.0);
+                CompositeSpline1D::new(vec![
+                    Spline1D::cubic(
+                        p_gate_in,
+                        p_gate_in + fwd * h_in,
+                        p_pre - fwd * h_in,
+                        p_pre,
+                    ),
+                    Spline1D::straight(p_pre, p_bay),
+                ])
+            };
+
+            let p_out_stall = self.to_world(Vec2::new(bay_x + 4.5, bay_y));
+            let mut exit_segs = vec![Spline1D::straight(p_bay, p_out_stall)];
+            let turn_y_room = bay_y - return_y;
+            if turn_y_room >= 16.0 {
+                let p_aisle_start = self.to_world(Vec2::new(aisle_x, bay_y - 6.5));
+                let p_aisle_end = self.to_world(Vec2::new(aisle_x, return_y + 6.5));
+                exit_segs.push(Spline1D::cubic(
+                    p_out_stall,
+                    p_out_stall + fwd * 3.8,
+                    p_aisle_start + right * 3.8,
+                    p_aisle_start,
+                ));
+                if p_aisle_start.distance(p_aisle_end) > 0.5 {
+                    exit_segs.push(Spline1D::straight(p_aisle_start, p_aisle_end));
+                }
+                exit_segs.push(Spline1D::cubic(
+                    p_aisle_end,
+                    p_aisle_end - right * 3.8,
+                    p_ret_start + fwd * 3.8,
+                    p_ret_start,
+                ));
+            } else {
+                exit_segs.push(Spline1D::cubic(
+                    p_out_stall,
+                    p_out_stall + fwd * 7.2,
+                    p_ret_start + fwd * 7.2,
+                    p_ret_start,
+                ));
+            }
+            exit_segs.push(seg_return_straight.clone());
+            exit_segs.push(seg_gate_out.clone());
+            let exit_to_gate = CompositeSpline1D::new(exit_segs);
+
+            let bay = &mut self.bays[i];
+            bay.world_pos = p_bay;
+            bay.heading = fwd;
+            bay.entry_from_gate = entry_from_gate;
+            bay.exit_to_gate = exit_to_gate;
         }
     }
 
@@ -381,11 +576,8 @@ impl LogisticsFacility {
         if self.bays.len() >= MAX_FACILITY_BAYS {
             return false;
         }
-        let heading = match self.kind {
-            FacilityKind::Source => Vec2::new(0.0, -1.0),
-            FacilityKind::Destination => Vec2::new(0.0, 1.0),
-        };
-        self.bays.push(BaySlot::new(self.block_center, heading));
+        let fwd = self.fwd();
+        self.bays.push(BaySlot::new(self.block_center, fwd));
         self.relayout_bays();
         true
     }
@@ -447,7 +639,7 @@ impl LogisticsWorld {
                 let spacing = graph.block_spacing;
                 let origin_x = -0.5 * (graph.grid_cols - 1) as f32 * spacing;
                 let origin_y = -0.5 * (graph.grid_rows - 1) as f32 * spacing;
-                let block_size = spacing - 22.0;
+                let block_size = (spacing - 31.0).max(52.0);
                 let farm_host: NodeId = 0;
                 let farm_center = Vec2::new(origin_x + 0.5 * spacing, origin_y + 0.5 * spacing);
                 let market_host: NodeId = graph.nodes.len() - 1;
@@ -468,17 +660,19 @@ impl LogisticsWorld {
                     market_host,
                     block_size,
                     false,
-                    Some((farm_center, block_size)),
+                    Some((farm_center, block_size, farm_host)),
                 );
                 (farm_host, farm_center, market_host, market_center, block_size)
             };
 
+        let farm_host_pos = graph.nodes[farm_host].position;
         let mut farm = LogisticsFacility {
             id: 0,
             name: "Circle Farm",
             kind: FacilityKind::Source,
             commodity: CommodityKind::Circle,
             host_node: farm_host,
+            host_position: farm_host_pos,
             block_center: farm_center,
             block_size,
             inventory: initial_inv,
@@ -490,7 +684,7 @@ impl LogisticsWorld {
             total_delivered: 0,
             activity_pulse: 0.0,
             bays: (0..INITIAL_FACILITY_BAYS)
-                .map(|_| BaySlot::new(farm_center, Vec2::new(0.0, -1.0)))
+                .map(|_| BaySlot::new(farm_center, Vec2::Y))
                 .collect(),
             distances_to_host: graph.distances_to(farm_host),
             upgrades: FacilityUpgrades::default(),
@@ -498,12 +692,14 @@ impl LogisticsWorld {
         farm.relayout_bays();
 
         // Final destinations accept items immediately and hold no local storage inventory.
+        let market_host_pos = graph.nodes[market_host].position;
         let mut market = LogisticsFacility {
             id: 1,
             name: "Circle Market",
             kind: FacilityKind::Destination,
             commodity: CommodityKind::Circle,
             host_node: market_host,
+            host_position: market_host_pos,
             block_center: market_center,
             block_size,
             inventory: 0,
@@ -515,7 +711,7 @@ impl LogisticsWorld {
             total_delivered: 0,
             activity_pulse: 0.0,
             bays: (0..INITIAL_FACILITY_BAYS)
-                .map(|_| BaySlot::new(market_center, Vec2::new(0.0, 1.0)))
+                .map(|_| BaySlot::new(market_center, Vec2::NEG_Y))
                 .collect(),
             distances_to_host: graph.distances_to(market_host),
             upgrades: FacilityUpgrades::default(),
@@ -632,17 +828,22 @@ impl LogisticsWorld {
         c == (graph.grid_cols as isize - 2) && r == (graph.grid_rows as isize - 2)
     }
 
-    /// Hit-tests `world_pos` against every Source/Destination facility lot AND its host road node.
+    /// Hit-tests `world_pos` against every Source/Destination facility lot, driveway, AND host node.
     pub fn pick_facility(&self, graph: &RoadGraph, world_pos: Vec2) -> Option<FacilityId> {
         for facility in &self.facilities {
             let half = facility.block_size * 0.5 + 2.0;
-            let in_block = (world_pos.x - facility.block_center.x).abs() <= half
-                && (world_pos.y - facility.block_center.y).abs() <= half;
+            let local = facility.to_local(world_pos);
+            let in_block = local.x.abs() <= half && local.y.abs() <= half;
+            let in_driveway = point_segment_dist_sq(
+                world_pos,
+                facility.host_position,
+                facility.gate_center(),
+            ) <= 6.5f32.powi(2);
             let host = &graph.nodes[facility.host_node];
             let in_host_node =
                 world_pos.distance_squared(host.position) <= (host.radius * 1.35).powi(2);
 
-            if in_block || in_host_node {
+            if in_block || in_driveway || in_host_node {
                 return Some(facility.id);
             }
         }
@@ -848,11 +1049,16 @@ impl LogisticsWorld {
         Some((route.source_id, route.dest_id, route.commodity))
     }
 
-    /// Returns true if a circle centered at `pt` with radius `pad_radius` overlaps any facility pad.
+    /// Returns true if a circle centered at `pt` with radius `pad_radius` overlaps any facility pad or driveway.
     pub fn overlaps_pad(&self, pt: Vec2, pad_radius: f32) -> bool {
         self.facilities.iter().any(|f| {
             let half = f.block_size * 0.5 + pad_radius + 4.0;
-            (pt.x - f.block_center.x).abs() < half && (pt.y - f.block_center.y).abs() < half
+            let local = f.to_local(pt);
+            let hits_pad = local.x.abs() < half && local.y.abs() < half;
+            let hits_driveway =
+                point_segment_dist_sq(pt, f.host_position, f.gate_center())
+                    < (pad_radius + 9.0).powi(2);
+            hits_pad || hits_driveway
         })
     }
 
@@ -861,7 +1067,7 @@ impl LogisticsWorld {
         let mut bmin = Vec2::splat(f32::INFINITY);
         let mut bmax = Vec2::splat(f32::NEG_INFINITY);
         for f in &self.facilities {
-            let pad = Vec2::splat(f.block_size * 0.5 + 22.0);
+            let pad = Vec2::splat(f.block_size * 0.72 + 22.0);
             bmin = bmin.min(f.block_center - pad);
             bmax = bmax.max(f.block_center + pad);
         }
@@ -913,15 +1119,17 @@ fn pick_far_node_pair(graph: &RoadGraph) -> (NodeId, NodeId) {
     }
 }
 
-/// Searches around `host_node` for a square facility pad center clear of all roads and nodes.
+/// Searches around `host_node` for an oriented facility pad center and driveway clear of all roads and nodes.
 fn find_clear_facility_center(
     graph: &RoadGraph,
     host_node: NodeId,
     block_size: f32,
     prefer_host_above: bool,
-    other_pad: Option<(Vec2, f32)>,
+    other_pad: Option<(Vec2, f32, NodeId)>,
 ) -> Vec2 {
-    let host_pos = graph.nodes[host_node].position;
+    let host = &graph.nodes[host_node];
+    let host_pos = host.position;
+    let host_r = host.radius;
 
     let mut centroid = Vec2::ZERO;
     for node in &graph.nodes {
@@ -943,37 +1151,56 @@ fn find_clear_facility_center(
         Vec2::NEG_Y
     };
 
+    let host_arm_dirs: Vec<Vec2> = host
+        .outgoing_roads
+        .iter()
+        .map(|&rid| graph.edges[rid].spline.sample_at_distance(0.5).tangent)
+        .collect();
+    let min_arm_cos = 40.0f32.to_radians().cos();
+
     // Pre-sample undirected road polylines for fast clearance checks.
-    let mut road_polylines: Vec<(Vec<Vec2>, f32)> = Vec::new();
+    let mut road_polylines: Vec<(NodeId, NodeId, Vec<Vec2>, f32)> = Vec::new();
     for edge in &graph.edges {
         if edge.start_node < edge.end_node {
             let pts: Vec<Vec2> = (0..=12)
                 .map(|i| edge.spline.sample_at_t(i as f32 / 12.0).position)
                 .collect();
-            road_polylines.push((pts, edge.total_width()));
+            road_polylines.push((edge.start_node, edge.end_node, pts, edge.total_width()));
         }
     }
 
     let half = block_size * 0.5;
-    let is_pad_clear = |center: Vec2| -> bool {
-        if let Some((oc, osize)) = other_pad {
-            let min_sep = half + osize * 0.5 + 12.0;
-            if (center.x - oc.x).abs() < min_sep && (center.y - oc.y).abs() < min_sep {
+    let is_pad_and_driveway_clear = |center: Vec2, dir: Vec2| -> bool {
+        if host_arm_dirs.iter().any(|&a| a.dot(dir) > min_arm_cos) {
+            return false;
+        }
+
+        let right = Vec2::new(-dir.y, dir.x);
+        if let Some((oc, osize, o_host)) = other_pad {
+            let min_sep = (half + osize * 0.5) * 1.42 + 12.0;
+            if center.distance_squared(oc) < min_sep * min_sep {
+                return false;
+            }
+            let o_gate = oc - (oc - graph.nodes[o_host].position).normalize_or_zero() * (osize * 0.5);
+            if point_segment_dist_sq(center, graph.nodes[o_host].position, o_gate)
+                < (half * 1.42 + 8.0).powi(2)
+            {
                 return false;
             }
         }
 
+        // Check rotated compound perimeter & interior points against all nodes & roads.
         for gx in [-1.0f32, 0.0, 1.0] {
             for gy in [-1.0f32, 0.0, 1.0] {
-                let pt = center + Vec2::new(gx * half, gy * half);
+                let pt = center + dir * (gx * half) + right * (gy * half);
                 for node in &graph.nodes {
-                    let min_r = node.radius + 7.5;
+                    let min_r = node.radius + 8.0;
                     if pt.distance_squared(node.position) < min_r * min_r {
                         return false;
                     }
                 }
-                for (pts, road_w) in &road_polylines {
-                    let min_r = *road_w + 5.5;
+                for (_, _, pts, road_w) in &road_polylines {
+                    let min_r = *road_w + 5.8;
                     let min_r_sq = min_r * min_r;
                     if pts
                         .windows(2)
@@ -984,17 +1211,54 @@ fn find_clear_facility_center(
                 }
             }
         }
+
+        // Check driveway segment outside host_node's immediate apron.
+        let gate_pos = center - dir * half;
+        let dw_start = host_pos + dir * (host_r + 12.0);
+        if dw_start.distance_squared(gate_pos) > 1.0 {
+            for (nid, node) in graph.nodes.iter().enumerate() {
+                if nid == host_node {
+                    continue;
+                }
+                let min_r = node.radius + 9.0;
+                if point_segment_dist_sq(node.position, dw_start, gate_pos) < min_r * min_r {
+                    return false;
+                }
+            }
+            for (ea, eb, pts, road_w) in &road_polylines {
+                let touches_host = *ea == host_node || *eb == host_node;
+                let min_r = *road_w + 6.5;
+                let min_r_sq = min_r * min_r;
+                for seg in pts.windows(2) {
+                    let mid = (seg[0] + seg[1]) * 0.5;
+                    if touches_host && mid.distance(host_pos) < host_r + 11.0 {
+                        continue;
+                    }
+                    if point_segment_dist_sq(mid, dw_start, gate_pos) < min_r_sq
+                        || point_segment_dist_sq(seg[0], dw_start, gate_pos) < min_r_sq
+                        || point_segment_dist_sq(seg[1], dw_start, gate_pos) < min_r_sq
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
         true
     };
 
-    for &dist in &[54.0f32, 62.0, 72.0, 84.0, 98.0, 114.0, 132.0] {
+    for &dist in &[64.0f32, 74.0, 86.0, 100.0, 116.0, 134.0, 154.0, 176.0] {
         let mut best_candidate: Option<(Vec2, f32)> = None;
         for step in 0..24 {
             let angle = (step as f32 / 24.0) * std::f32::consts::TAU;
             let dir = Vec2::new(angle.cos(), angle.sin());
             let candidate = host_pos + dir * dist;
-            if is_pad_clear(candidate) {
-                let score = dir.dot(outward) * 40.0 + dir.dot(prefer_dir) * 14.0 - dist * 0.25;
+            if is_pad_and_driveway_clear(candidate, dir) {
+                let ortho_bonus = (1.0 - dir.dot(host.signal_basis).abs()) * 10.0;
+                let score = dir.dot(outward) * 40.0
+                    + dir.dot(prefer_dir) * 14.0
+                    + ortho_bonus
+                    - dist * 0.25;
                 if best_candidate.is_none_or(|(_, bs)| score > bs) {
                     best_candidate = Some((candidate, score));
                 }
@@ -1005,7 +1269,7 @@ fn find_clear_facility_center(
         }
     }
 
-    host_pos + outward * 90.0
+    host_pos + outward * 96.0
 }
 
 #[cfg(test)]

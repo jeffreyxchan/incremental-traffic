@@ -324,11 +324,8 @@ fn settings_button_rect() -> Rect {
 /// Draws crisp screen-space facility badges anchored cleanly beside the Farm & Market pads.
 fn draw_world_labels(camera: &Camera2D, logistics: &LogisticsWorld) {
     for facility in &logistics.facilities {
-        let anchor_offset = match facility.kind {
-            FacilityKind::Source => Vec2::new(0.0, facility.block_size * 0.5 - 3.5),
-            FacilityKind::Destination => Vec2::new(0.0, -facility.block_size * 0.5 + 3.5),
-        };
-        let screen_pos = camera.world_to_screen(facility.block_center + anchor_offset);
+        let anchor_world = facility.to_world(Vec2::new(facility.block_size * 0.5 - 2.5, 0.0));
+        let screen_pos = camera.world_to_screen(anchor_world);
 
         // Skip labels that fall completely offscreen.
         if screen_pos.x < -120.0

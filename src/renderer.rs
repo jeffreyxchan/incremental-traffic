@@ -19,10 +19,12 @@ use macroquad::miniquad::{
 };
 use macroquad::window::{screen_height, screen_width};
 
-use crate::logistics::{BayActivity, FacilityId, FacilityKind, LogisticsWorld};
+use crate::logistics::{
+    BayActivity, FacilityId, FacilityKind, LogisticsWorld, DRIVEWAY_LANE_OFFSET,
+};
 use crate::road_graph::{
     point_segment_dist_sq, DeterministicRng, IntersectionNode, LightPhase, NodeId, RoadGraph,
-    RoadId, SignalAxis, TrafficRule,
+    RoadId, SignalAxis, Spline1D, TrafficRule,
 };
 use crate::vehicle::TrafficSimulation;
 
@@ -482,110 +484,138 @@ impl InstancedWorldRenderer {
             }
         }
 
-        // Static Farm/Market pads, storage yards, driveways, and truck bay stalls.
+        // Static oriented Farm/Market compounds, perimeter walls, gate entries, courtyards, and bays.
         for facility in &logistics.facilities {
             let center = facility.block_center;
             let size = facility.block_size;
-            let host_pos = graph.nodes[facility.host_node].position;
+            let half = size * 0.5;
+            let fwd = facility.fwd();
 
+            let (base_col, wall_col, gate_col, yard_col, stall_stripe) = match facility.kind {
+                FacilityKind::Source => (
+                    [0.082, 0.210, 0.160, 1.0],
+                    [0.145, 0.365, 0.265, 1.0],
+                    [0.28, 0.90, 0.56, 0.95],
+                    [0.118, 0.148, 0.184, 1.0],
+                    [0.22, 0.72, 0.48, 0.72],
+                ),
+                FacilityKind::Destination => (
+                    [0.215, 0.132, 0.156, 1.0],
+                    [0.440, 0.240, 0.265, 1.0],
+                    [0.96, 0.72, 0.24, 0.95],
+                    [0.128, 0.144, 0.184, 1.0],
+                    [0.92, 0.68, 0.24, 0.72],
+                ),
+            };
+
+            // Outer structural base pad rotated along driveway approach heading.
+            self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                center,
+                Vec2::splat(size),
+                fwd,
+                base_col,
+                0.95,
+            ));
+
+            // Gate threshold apron seamlessly bridging the external driveway into the courtyard.
+            self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                facility.to_world(Vec2::new(-half + 0.3, 0.0)),
+                Vec2::new(2.6, 8.2),
+                fwd,
+                [0.155, 0.185, 0.230, 1.0],
+            ));
+
+            // Paved interior truck maneuvering courtyard & loading dock apron.
+            let courtyard_start_x = -half + 1.6;
+            let courtyard_end_x = 12.2f32;
+            let courtyard_len = (courtyard_end_x - courtyard_start_x).max(16.0);
+            let courtyard_cx = 0.5 * (courtyard_start_x + courtyard_end_x);
+            self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                facility.to_world(Vec2::new(courtyard_cx, 0.0)),
+                Vec2::new(courtyard_len, size - 4.8),
+                fwd,
+                yard_col,
+                0.30,
+            ));
+
+            // Rear production/storage wing (Farm) or receiving pavilion (Market).
+            let wing_start_x = 12.8f32;
+            let wing_end_x = half - 2.4;
+            let wing_w = (wing_end_x - wing_start_x).max(8.0);
+            let wing_cx = 0.5 * (wing_start_x + wing_end_x);
             match facility.kind {
                 FacilityKind::Source => {
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center,
-                        Vec2::splat(size),
-                        [0.082, 0.210, 0.160, 1.0],
-                        0.95,
-                    ));
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(-17.5, 9.0),
-                        Vec2::new(29.0, 42.0),
+                    let zone_h = (half - 4.0).max(10.0);
+                    let zone_cy = 1.2 + zone_h * 0.5;
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, zone_cy)),
+                        Vec2::new(wing_w, zone_h),
+                        fwd,
                         [0.105, 0.275, 0.205, 1.0],
                         0.55,
                     ));
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(16.0, 9.0),
-                        Vec2::new(32.0, 42.0),
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, -zone_cy)),
+                        Vec2::new(wing_w, zone_h),
+                        fwd,
                         [0.070, 0.140, 0.120, 1.0],
                         0.50,
                     ));
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(0.0, -size * 0.5 + 8.5),
-                        Vec2::new(size - 6.0, 15.0),
-                        [0.125, 0.155, 0.188, 1.0],
-                        0.30,
-                    ));
-                    let apron_x = host_pos
-                        .x
-                        .clamp(center.x - size * 0.42, center.x + size * 0.42);
-                    let apron_y = (center.y - size * 0.42)
-                        .clamp(center.y - size * 0.42, center.y + size * 0.42);
-                    let anchor = Vec2::new(
-                        apron_x,
-                        if host_pos.y <= center.y {
-                            apron_y
-                        } else {
-                            center.y + size * 0.42
-                        },
-                    );
-                    let mid = (host_pos + anchor) * 0.5;
-                    let delta = anchor - host_pos;
-                    let len = delta.length().max(0.1);
-                    self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                        mid,
-                        Vec2::new(len, 7.0),
-                        delta / len,
-                        [0.155, 0.195, 0.235, 1.0],
-                    ));
                 }
                 FacilityKind::Destination => {
-                    // Warm amber-burgundy Market depot pad (accepts circles directly; no storage yard)
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center,
-                        Vec2::splat(size),
-                        [0.215, 0.132, 0.156, 1.0],
-                        0.95,
-                    ));
-                    // Open commercial receiving plaza centered above the unloading bays
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(0.0, -9.0),
-                        Vec2::new(size - 10.0, 42.0),
+                    self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                        facility.to_world(Vec2::new(wing_cx, 0.0)),
+                        Vec2::new(wing_w, size - 5.6),
+                        fwd,
                         [0.265, 0.162, 0.178, 1.0],
                         0.55,
                     ));
-                    // South unloading-bay asphalt apron
-                    self.grid_layer.cpu_staging.push(QuadInstance::tile(
-                        center + Vec2::new(0.0, size * 0.5 - 8.5),
-                        Vec2::new(size - 6.0, 15.0),
-                        [0.135, 0.152, 0.188, 1.0],
-                        0.30,
-                    ));
-                    let apron_x = host_pos
-                        .x
-                        .clamp(center.x - size * 0.42, center.x + size * 0.42);
-                    let anchor = Vec2::new(
-                        apron_x,
-                        if host_pos.y >= center.y {
-                            center.y + size * 0.42
-                        } else {
-                            center.y - size * 0.42
-                        },
-                    );
-                    let mid = (host_pos + anchor) * 0.5;
-                    let delta = anchor - host_pos;
-                    let len = delta.length().max(0.1);
-                    self.grid_layer.cpu_staging.push(QuadInstance::rect(
-                        mid,
-                        Vec2::new(len, 7.0),
-                        delta / len,
-                        [0.165, 0.190, 0.235, 1.0],
-                    ));
+                    for &side_s in &[-1.0f32, 1.0f32] {
+                        self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                            facility.to_world(Vec2::new(wing_start_x + 0.35, side_s * half * 0.40)),
+                            Vec2::new(0.8, half * 0.44),
+                            fwd,
+                            [0.92, 0.68, 0.24, 0.48],
+                        ));
+                    }
                 }
             }
 
-            let stall_stripe = match facility.kind {
-                FacilityKind::Source => [0.22, 0.72, 0.48, 0.72],
-                FacilityKind::Destination => [0.92, 0.68, 0.24, 0.72],
-            };
+            // Perimeter walls & front entrance gate flanking the 2-lane driveway opening.
+            for &side_s in &[-1.0f32, 1.0f32] {
+                self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                    facility.to_world(Vec2::new(0.0, side_s * (half - 0.85))),
+                    Vec2::new(size - 0.8, 1.5),
+                    fwd,
+                    wall_col,
+                ));
+            }
+            self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                facility.to_world(Vec2::new(half - 0.85, 0.0)),
+                Vec2::new(1.5, size - 1.0),
+                fwd,
+                wall_col,
+            ));
+            let gate_half_open = 4.6f32;
+            let front_wing_len = (half - gate_half_open).max(2.0);
+            let front_wing_ly = gate_half_open + front_wing_len * 0.5;
+            for &side_s in &[-1.0f32, 1.0f32] {
+                self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                    facility.to_world(Vec2::new(-half + 0.85, side_s * front_wing_ly)),
+                    Vec2::new(1.5, front_wing_len),
+                    fwd,
+                    wall_col,
+                ));
+                self.grid_layer.cpu_staging.push(QuadInstance::rotated_tile(
+                    facility.to_world(Vec2::new(-half + 0.95, side_s * (gate_half_open + 0.3))),
+                    Vec2::splat(2.3),
+                    fwd,
+                    gate_col,
+                    0.35,
+                ));
+            }
+
+            // Loading / unloading bay stalls inside the structure.
             for bay in &facility.bays {
                 self.grid_layer.cpu_staging.push(QuadInstance::rect(
                     bay.world_pos,
@@ -599,10 +629,17 @@ impl InstancedWorldRenderer {
                     bay.heading,
                     [0.095, 0.118, 0.150, 1.0],
                 ));
+                self.grid_layer.cpu_staging.push(QuadInstance::rect(
+                    bay.world_pos + bay.heading * 4.15,
+                    Vec2::new(0.85, 3.5),
+                    bay.heading,
+                    [0.72, 0.78, 0.86, 0.55],
+                ));
             }
         }
 
         // --- Layer 2: Road shoulders, asphalt carriageways, intersections, markings ---
+        const DRIVEWAY_HALF_WIDTH: f32 = DRIVEWAY_LANE_OFFSET * 2.0;
         let curb_color = [0.22, 0.27, 0.34, 1.0];
         let asphalt_color = [0.165, 0.192, 0.238, 1.0];
         let junction_asphalt_color = [0.175, 0.205, 0.255, 1.0];
@@ -610,16 +647,370 @@ impl InstancedWorldRenderer {
         let lane_dash_color = [0.56, 0.63, 0.72, 0.68];
         let stop_bar_color = [0.88, 0.91, 0.96, 0.90];
 
-        // 2a. Road outer curbs first, followed by intersection curb aprons.
+        #[derive(Clone, Copy)]
+        enum ArmKind {
+            Road {
+                out_edge: Option<RoadId>,
+                in_edge: Option<RoadId>,
+            },
+            Driveway {
+                facility_id: FacilityId,
+            },
+        }
+
+        #[derive(Clone, Copy)]
+        struct JunctionArm {
+            angle: f32,
+            out_dir: Vec2,
+            pos_width: f32,
+            neg_width: f32,
+            max_trim: f32,
+            kind: ArmKind,
+        }
+
+        let mut edge_start_trim: Vec<f32> = graph
+            .edges
+            .iter()
+            .map(|e| graph.nodes[e.start_node].radius * 0.35)
+            .collect();
+        let mut edge_end_trim: Vec<f32> = graph
+            .edges
+            .iter()
+            .map(|e| graph.nodes[e.end_node].radius * 0.35)
+            .collect();
+        let mut driveway_trim_pos: Vec<f32> = logistics
+            .facilities
+            .iter()
+            .map(|f| graph.nodes[f.host_node].radius * 0.35)
+            .collect();
+        let mut driveway_trim_neg: Vec<f32> = logistics
+            .facilities
+            .iter()
+            .map(|f| graph.nodes[f.host_node].radius * 0.35)
+            .collect();
+        let mut node_arm_counts = vec![0usize; graph.nodes.len()];
+        let mut junction_asphalt_extras: Vec<QuadInstance> = Vec::new();
+
+        // Precompute non-roundabout junction corners (rounded concave inner fillets & smooth outer bends)
+        // so 2-way nodes stay continuous, 3-way nodes form crisp T-junctions, and 4-way crossroads avoid discs.
+        for node in &graph.nodes {
+            let mut arms: Vec<JunctionArm> = Vec::new();
+            let mut used_in: Vec<RoadId> = Vec::new();
+
+            for &out_id in &node.outgoing_roads {
+                let out_edge = &graph.edges[out_id];
+                let out_dir = out_edge
+                    .spline
+                    .sample_at_distance(0.0)
+                    .tangent
+                    .normalize_or_zero();
+                let in_id = node
+                    .incoming_roads
+                    .iter()
+                    .copied()
+                    .find(|&iid| {
+                        !used_in.contains(&iid) && graph.edges[iid].start_node == out_edge.end_node
+                    });
+                if let Some(iid) = in_id {
+                    used_in.push(iid);
+                }
+                let pos_width = out_edge.total_width();
+                let neg_width = in_id.map_or(pos_width, |iid| graph.edges[iid].total_width());
+                arms.push(JunctionArm {
+                    angle: out_dir.y.atan2(out_dir.x),
+                    out_dir,
+                    pos_width,
+                    neg_width,
+                    max_trim: (out_edge.length() * 0.42).max(0.0),
+                    kind: ArmKind::Road {
+                        out_edge: Some(out_id),
+                        in_edge: in_id,
+                    },
+                });
+            }
+
+            for &in_id in &node.incoming_roads {
+                if used_in.contains(&in_id) {
+                    continue;
+                }
+                let in_edge = &graph.edges[in_id];
+                let out_dir = -in_edge
+                    .spline
+                    .sample_at_distance(in_edge.length())
+                    .tangent
+                    .normalize_or_zero();
+                let w = in_edge.total_width();
+                arms.push(JunctionArm {
+                    angle: out_dir.y.atan2(out_dir.x),
+                    out_dir,
+                    pos_width: w,
+                    neg_width: w,
+                    max_trim: (in_edge.length() * 0.42).max(0.0),
+                    kind: ArmKind::Road {
+                        out_edge: None,
+                        in_edge: Some(in_id),
+                    },
+                });
+            }
+
+            for (fid, fac) in logistics.facilities.iter().enumerate() {
+                if fac.host_node == node.id {
+                    let out_dir = fac.fwd();
+                    arms.push(JunctionArm {
+                        angle: out_dir.y.atan2(out_dir.x),
+                        out_dir,
+                        pos_width: DRIVEWAY_HALF_WIDTH,
+                        neg_width: DRIVEWAY_HALF_WIDTH,
+                        max_trim: (fac.driveway_length() - 3.5).max(0.0),
+                        kind: ArmKind::Driveway { facility_id: fid },
+                    });
+                }
+            }
+
+            node_arm_counts[node.id] = arms.len();
+
+            if matches!(node.rule, TrafficRule::Roundabout { .. }) {
+                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                    node.position,
+                    node.radius * 2.0 + 3.4,
+                    curb_color,
+                ));
+                continue;
+            }
+
+            if arms.is_empty() {
+                continue;
+            }
+
+            arms.sort_by(|a, b| a.angle.total_cmp(&b.angle));
+
+            let min_arm_w = arms
+                .iter()
+                .map(|a| a.pos_width.min(a.neg_width))
+                .fold(f32::INFINITY, f32::min);
+            if arms.len() >= 2 && min_arm_w.is_finite() {
+                junction_asphalt_extras.push(QuadInstance::flat_disc(
+                    node.position,
+                    min_arm_w * 2.0 + 0.35,
+                    asphalt_color,
+                ));
+            }
+
+            let mut set_pos_trim = |arm: &JunctionArm, trim: f32| match arm.kind {
+                ArmKind::Road {
+                    out_edge: Some(oid),
+                    ..
+                } => {
+                    edge_start_trim[oid] = trim;
+                }
+                ArmKind::Driveway { facility_id } => {
+                    driveway_trim_pos[facility_id] = trim;
+                }
+                _ => {}
+            };
+            let mut set_neg_trim = |arm: &JunctionArm, trim: f32| match arm.kind {
+                ArmKind::Road {
+                    in_edge: Some(iid), ..
+                } => {
+                    edge_end_trim[iid] = trim;
+                }
+                ArmKind::Driveway { facility_id } => {
+                    driveway_trim_neg[facility_id] = trim;
+                }
+                _ => {}
+            };
+
+            let arm_count = arms.len();
+            for i in 0..arm_count {
+                let a = arms[i];
+                let b = arms[(i + 1) % arm_count];
+                let theta = if arm_count == 1 {
+                    std::f32::consts::TAU
+                } else {
+                    let mut d = b.angle - a.angle;
+                    if d <= 0.0 {
+                        d += std::f32::consts::TAU;
+                    }
+                    d
+                };
+
+                let n_a = Vec2::new(-a.out_dir.y, a.out_dir.x);
+                let n_b = -Vec2::new(-b.out_dir.y, b.out_dir.x);
+                let w_a = a.pos_width;
+                let w_b = b.neg_width;
+
+                if arm_count >= 2 && theta > 0.22 && theta < 2.705 {
+                    let sin_t = theta.sin().max(0.15);
+                    let cos_t = theta.cos();
+                    let u_q = ((w_b + w_a * cos_t) / sin_t).max(0.0);
+                    let v_q = ((w_a + w_b * cos_t) / sin_t).max(0.0);
+                    let q = node.position + a.out_dir * u_q + n_a * w_a;
+                    let cot_half = ((1.0 + cos_t) / sin_t).max(0.05);
+
+                    let mut r_asph = 2.65 * (sin_t / 0.85).clamp(0.45, 1.0);
+                    let max_r_a = if cot_half > 0.01 {
+                        (a.max_trim - u_q) / cot_half
+                    } else {
+                        r_asph
+                    };
+                    let max_r_b = if cot_half > 0.01 {
+                        (b.max_trim - v_q) / cot_half
+                    } else {
+                        r_asph
+                    };
+                    r_asph = r_asph.min(max_r_a).min(max_r_b).max(0.9);
+
+                    let t_a = (u_q + r_asph * cot_half).clamp(0.0, a.max_trim);
+                    let t_b = (v_q + r_asph * cot_half).clamp(0.0, b.max_trim);
+                    set_pos_trim(&a, t_a);
+                    set_neg_trim(&b, t_b);
+
+                    let r_curb = (r_asph - 0.85).max(0.15);
+                    let c = node.position + a.out_dir * t_a + n_a * (w_a + r_asph);
+                    let ang_start = (-n_a.y).atan2(-n_a.x);
+                    let sweep = -(std::f32::consts::PI - theta);
+                    let steps = ((sweep.abs() / 0.35).ceil() as usize).clamp(3, 6);
+
+                    for s in 0..steps {
+                        let f0 = s as f32 / steps as f32;
+                        let f1 = (s + 1) as f32 / steps as f32;
+                        let u0 = Vec2::from_angle(ang_start + sweep * f0);
+                        let u1 = Vec2::from_angle(ang_start + sweep * f1);
+
+                        let c0 = c + u0 * r_curb;
+                        let c1 = c + u1 * r_curb;
+                        let cd = c1 - c0;
+                        let clen = cd.length();
+                        if clen > 0.01 {
+                            self.road_layer.cpu_staging.push(QuadInstance::rect(
+                                (c0 + c1) * 0.5,
+                                Vec2::new(clen + 0.65, 1.75),
+                                cd / clen,
+                                curb_color,
+                            ));
+                        }
+
+                        let a0 = c + u0 * r_asph;
+                        let a1 = c + u1 * r_asph;
+                        let a_mid = (a0 + a1) * 0.5;
+                        let chord = a1 - a0;
+                        let chord_len = chord.length();
+                        let to_q = q - a_mid;
+                        let dist_to_q = to_q.length();
+                        if chord_len > 0.01 && dist_to_q > 0.02 {
+                            let u_in = to_q / dist_to_q;
+                            junction_asphalt_extras.push(QuadInstance::rect(
+                                a_mid + u_in * 0.38,
+                                Vec2::new(chord_len + 0.4, 0.78),
+                                chord / chord_len,
+                                asphalt_color,
+                            ));
+                            junction_asphalt_extras.push(QuadInstance::rect(
+                                (a_mid + q) * 0.5,
+                                Vec2::new(dist_to_q + 0.35, chord_len * 0.58 + 0.25),
+                                u_in,
+                                asphalt_color,
+                            ));
+                        }
+                    }
+                } else if arm_count >= 2 && theta <= 3.578 {
+                    set_pos_trim(&a, 0.0);
+                    set_neg_trim(&b, 0.0);
+                    let ca = node.position + n_a * (w_a + 0.85);
+                    let cb = node.position + n_b * (w_b + 0.85);
+                    let cdist = ca.distance(cb);
+                    if cdist > 0.08 {
+                        self.road_layer.cpu_staging.push(QuadInstance::rect(
+                            (ca + cb) * 0.5,
+                            Vec2::new(cdist + 0.9, 1.75),
+                            (cb - ca) / cdist,
+                            curb_color,
+                        ));
+                    }
+                    let pa = node.position + n_a * w_a;
+                    let pb = node.position + n_b * w_b;
+                    let p_mid = (pa + pb) * 0.5;
+                    if theta > std::f32::consts::PI + 0.02
+                        || (w_a - w_b).abs() > 0.2
+                        || cdist > 0.25
+                    {
+                        let to_mid = p_mid - node.position;
+                        let rlen = to_mid.length();
+                        if rlen > 0.1 {
+                            junction_asphalt_extras.push(QuadInstance::rect(
+                                node.position + to_mid * 0.5,
+                                Vec2::new(rlen + 0.25, pa.distance(pb).max(1.2) + 0.4),
+                                to_mid / rlen,
+                                asphalt_color,
+                            ));
+                        }
+                    }
+                } else {
+                    set_pos_trim(&a, 0.0);
+                    set_neg_trim(&b, 0.0);
+                    let sweep = (theta - std::f32::consts::PI).max(0.1);
+                    let ang_start = n_a.y.atan2(n_a.x);
+                    let steps = ((sweep / 0.35).ceil() as usize).clamp(2, 10);
+
+                    for s in 0..steps {
+                        let f0 = s as f32 / steps as f32;
+                        let f1 = (s + 1) as f32 / steps as f32;
+                        let w0 = w_a + (w_b - w_a) * f0;
+                        let w1 = w_a + (w_b - w_a) * f1;
+                        let dir0 = Vec2::from_angle(ang_start + sweep * f0);
+                        let dir1 = Vec2::from_angle(ang_start + sweep * f1);
+
+                        let c0 = node.position + dir0 * (w0 + 0.85);
+                        let c1 = node.position + dir1 * (w1 + 0.85);
+                        let cd = c1 - c0;
+                        let clen = cd.length();
+                        if clen > 0.01 {
+                            self.road_layer.cpu_staging.push(QuadInstance::rect(
+                                (c0 + c1) * 0.5,
+                                Vec2::new(clen + 0.65, 1.75),
+                                cd / clen,
+                                curb_color,
+                            ));
+                        }
+
+                        let a0 = node.position + dir0 * w0;
+                        let a1 = node.position + dir1 * w1;
+                        let a_mid = (a0 + a1) * 0.5;
+                        let to_a = a_mid - node.position;
+                        let rlen = to_a.length();
+                        let chord = a1 - a0;
+                        let chord_len = chord.length();
+                        if rlen > 0.1 && chord_len > 0.01 {
+                            let u_rad = to_a / rlen;
+                            junction_asphalt_extras.push(QuadInstance::rect(
+                                node.position + u_rad * (rlen * 0.5),
+                                Vec2::new(rlen + 0.25, chord_len * 0.65 + 0.3),
+                                u_rad,
+                                asphalt_color,
+                            ));
+                            junction_asphalt_extras.push(QuadInstance::rect(
+                                a_mid - u_rad * 0.36,
+                                Vec2::new(chord_len + 0.35, 0.78),
+                                chord / chord_len,
+                                asphalt_color,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2a. Road outer curbs and facility driveway curbs (trimmed cleanly at corner fillets).
         for edge in &graph.edges {
-            let start_r = graph.nodes[edge.start_node].radius;
-            let end_r = graph.nodes[edge.end_node].radius;
             let road_w = edge.total_width();
             let curb_offset = road_w + 0.85;
-            let seg_start = (start_r * 0.35).max(0.0);
-            let seg_end = (edge.length() - end_r * 0.35).min(edge.length());
-            let span = (seg_end - seg_start).max(1.0);
-            let segments = ((span / 4.2).ceil() as usize).clamp(4, 48);
+            let seg_start = edge_start_trim[edge.id].clamp(0.0, edge.length());
+            let seg_end = (edge.length() - edge_end_trim[edge.id]).max(seg_start);
+            let span = seg_end - seg_start;
+            if span < 0.25 {
+                continue;
+            }
+            let segments = ((span / 4.2).ceil() as usize).clamp(1, 48);
             let seg_len = span / segments as f32;
 
             let mut prev = edge.spline.sample_at_distance(seg_start);
@@ -631,9 +1022,10 @@ impl InstancedWorldRenderer {
                 let delta = c1 - c0;
                 let len = delta.length();
                 if len > 0.01 {
+                    let overlap = if s == 1 || s == segments { 0.65 } else { 1.1 };
                     self.road_layer.cpu_staging.push(QuadInstance::rect(
                         (c0 + c1) * 0.5,
-                        Vec2::new(len + 1.25, 1.75),
+                        Vec2::new(len + overlap, 1.75),
                         delta / len,
                         curb_color,
                     ));
@@ -642,32 +1034,47 @@ impl InstancedWorldRenderer {
             }
         }
 
-        for node in &graph.nodes {
-            if graph.is_procedural || matches!(node.rule, TrafficRule::Roundabout { .. }) {
-                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                    node.position,
-                    node.radius * 2.0 + 3.4,
-                    curb_color,
-                ));
-            } else {
-                let box_size = node.radius * 2.0 + 0.6;
-                self.road_layer.cpu_staging.push(QuadInstance::tile(
-                    node.position,
-                    Vec2::splat(box_size + 2.8),
-                    curb_color,
-                    0.0,
-                ));
+        for (fid, facility) in logistics.facilities.iter().enumerate() {
+            let dw_len = facility.driveway_length();
+            let host_pos = graph.nodes[facility.host_node].position;
+            let fwd = facility.fwd();
+            let right = facility.right();
+            for (trim, side_s) in [
+                (driveway_trim_pos[fid], 1.0f32),
+                (driveway_trim_neg[fid], -1.0f32),
+            ] {
+                let d0 = trim.clamp(0.0, dw_len);
+                let span = dw_len - d0;
+                if span > 0.2 {
+                    let p0 = host_pos + fwd * d0 + right * (side_s * (DRIVEWAY_HALF_WIDTH + 0.85));
+                    let p1 =
+                        host_pos + fwd * dw_len + right * (side_s * (DRIVEWAY_HALF_WIDTH + 0.85));
+                    self.road_layer.cpu_staging.push(QuadInstance::rect(
+                        (p0 + p1) * 0.5,
+                        Vec2::new(span + 0.65, 1.75),
+                        fwd,
+                        curb_color,
+                    ));
+                }
             }
         }
 
-        // 2b. Paved lane asphalt strips over curbs, then intersection decks on top.
+        // 2b. Paved road & driveway asphalt strips over curbs, then corner fills & roundabout rings.
         for edge in &graph.edges {
-            let start_r = graph.nodes[edge.start_node].radius;
-            let end_r = graph.nodes[edge.end_node].radius;
+            let start_node = &graph.nodes[edge.start_node];
+            let end_node = &graph.nodes[edge.end_node];
             let road_w = edge.total_width();
             let center_offset = road_w * 0.5;
-            let seg_start = (start_r * 0.35).max(0.0);
-            let seg_end = (edge.length() - end_r * 0.35).min(edge.length());
+            let seg_start = if matches!(start_node.rule, TrafficRule::Roundabout { .. }) {
+                start_node.radius * 0.35
+            } else {
+                0.0
+            };
+            let seg_end = if matches!(end_node.rule, TrafficRule::Roundabout { .. }) {
+                (edge.length() - end_node.radius * 0.35).max(seg_start)
+            } else {
+                edge.length()
+            };
             let span = (seg_end - seg_start).max(1.0);
             let segments = ((span / 4.2).ceil() as usize).clamp(4, 48);
             let seg_len = span / segments as f32;
@@ -692,40 +1099,56 @@ impl InstancedWorldRenderer {
             }
         }
 
+        for facility in &logistics.facilities {
+            let dw_len = facility.driveway_length();
+            let host_node = &graph.nodes[facility.host_node];
+            let asph_start = if matches!(host_node.rule, TrafficRule::Roundabout { .. }) {
+                host_node.radius * 0.35
+            } else {
+                0.0
+            };
+            let span = (dw_len - asph_start).max(0.5);
+            self.road_layer.cpu_staging.push(QuadInstance::rect(
+                host_node.position + facility.fwd() * (asph_start + span * 0.5),
+                Vec2::new(span + 0.8, DRIVEWAY_HALF_WIDTH * 2.0 + 0.4),
+                facility.fwd(),
+                asphalt_color,
+            ));
+        }
+
+        self.road_layer
+            .cpu_staging
+            .extend(junction_asphalt_extras);
+
         for node in &graph.nodes {
-            if graph.is_procedural {
-                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
-                    node.position,
-                    node.radius * 2.0 + 0.8,
-                    asphalt_color,
-                ));
-            } else if matches!(node.rule, TrafficRule::Roundabout { .. }) {
+            if matches!(node.rule, TrafficRule::Roundabout { .. }) {
                 self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
                     node.position,
                     node.radius * 2.0 + 0.6,
                     junction_asphalt_color,
                 ));
-            } else {
-                let box_size = node.radius * 2.0 + 0.6;
-                self.road_layer.cpu_staging.push(QuadInstance::tile(
-                    node.position,
-                    Vec2::splat(box_size),
-                    junction_asphalt_color,
-                    0.0,
-                ));
             }
         }
 
-        // 2c. Curved double yellow centerlines, dashed lane dividers, and white stop bars.
+        // 2c. Curved double yellow centerlines, dashed lane dividers, driveway markings & bay guide paths.
         for edge in &graph.edges {
-            let start_r = graph.nodes[edge.start_node].radius;
-            let end_r = graph.nodes[edge.end_node].radius;
-            let mark_start = start_r + 1.0;
-            let mark_end = (edge.stop_line_distance(end_r) - 1.2).max(mark_start);
+            let start_node = &graph.nodes[edge.start_node];
+            let end_node = &graph.nodes[edge.end_node];
+            let start_r = start_node.radius;
+            let end_r = end_node.radius;
+            let continuous_start = node_arm_counts[edge.start_node] == 2
+                && matches!(start_node.rule, TrafficRule::Yield);
+            let continuous_end =
+                node_arm_counts[edge.end_node] == 2 && matches!(end_node.rule, TrafficRule::Yield);
+            let mark_start = if continuous_start { 0.0 } else { start_r + 1.0 };
+            let mark_end = if continuous_end {
+                edge.length()
+            } else {
+                (edge.stop_line_distance(end_r) - 1.2).max(mark_start)
+            };
             let mark_span = mark_end - mark_start;
 
             if mark_span > 2.0 {
-                // Subdivided yellow offset line on each directed edge forms a smooth double yellow centerline.
                 let line_segs = ((mark_span / 4.5).ceil() as usize).clamp(1, 44);
                 let line_step = mark_span / line_segs as f32;
                 let mut prev = edge.spline.sample_at_distance(mark_start);
@@ -748,7 +1171,6 @@ impl InstancedWorldRenderer {
                     prev = next;
                 }
 
-                // Dashed lane separators between multi-lane travel lanes.
                 if edge.lanes.len() > 1 {
                     let dash_len = 3.2f32;
                     let dash_gap = 4.6f32;
@@ -777,10 +1199,8 @@ impl InstancedWorldRenderer {
                 }
             }
 
-            // Crisp stop bar right at `stop_line_distance` for active intersections.
-            let end_node = &graph.nodes[edge.end_node];
             let draw_stop_bar = !graph.is_procedural
-                || end_node.incoming_roads.len() >= 3
+                || node_arm_counts[edge.end_node] >= 3
                 || !matches!(end_node.rule, TrafficRule::Yield);
             if draw_stop_bar {
                 let stop_d = edge.stop_line_distance(end_r);
@@ -793,6 +1213,91 @@ impl InstancedWorldRenderer {
                     stop_sample.tangent,
                     stop_bar_color,
                 ));
+            }
+        }
+
+        let draw_spline_dashes =
+            |staging: &mut Vec<QuadInstance>, segs: &[Spline1D], color: [f32; 4], width: f32| {
+                let dash_len = 2.0f32;
+                let dash_gap = 2.4f32;
+                let period = dash_len + dash_gap;
+                for seg in segs {
+                    let slen = seg.length();
+                    let mut d = 0.8f32;
+                    while d + 0.6 < slen {
+                        let d1 = (d + dash_len).min(slen);
+                        let p0 = seg.sample_at_distance(d).position;
+                        let p1 = seg.sample_at_distance(d1).position;
+                        let delta = p1 - p0;
+                        let len = delta.length();
+                        if len > 0.2 {
+                            staging.push(QuadInstance::rect(
+                                (p0 + p1) * 0.5,
+                                Vec2::new(len, width),
+                                delta / len,
+                                color,
+                            ));
+                        }
+                        d += period;
+                    }
+                }
+            };
+
+        for facility in &logistics.facilities {
+            let dw_len = facility.driveway_length();
+            let host_node = &graph.nodes[facility.host_node];
+            let host_pos = host_node.position;
+            let fwd = facility.fwd();
+            let right = facility.right();
+
+            let mark_start = (host_node.radius + 1.2).min(dw_len);
+            if dw_len - mark_start > 1.0 {
+                let span = dw_len - mark_start;
+                let mid_d = 0.5 * (mark_start + dw_len);
+                for &lat in &[-0.28f32, 0.28f32] {
+                    self.road_layer.cpu_staging.push(QuadInstance::rect(
+                        host_pos + fwd * mid_d + right * lat,
+                        Vec2::new(span + 0.2, 0.24),
+                        fwd,
+                        centerline_color,
+                    ));
+                }
+            }
+
+            let stop_d = (host_node.radius + 1.2).min(dw_len - 1.0);
+            if stop_d > 0.5 {
+                self.road_layer.cpu_staging.push(QuadInstance::rect(
+                    host_pos + fwd * stop_d - right * DRIVEWAY_LANE_OFFSET,
+                    Vec2::new(0.7, DRIVEWAY_HALF_WIDTH - 0.7),
+                    -fwd,
+                    stop_bar_color,
+                ));
+            }
+
+            let entry_dash_color = match facility.kind {
+                FacilityKind::Source => [0.24, 0.76, 0.50, 0.34],
+                FacilityKind::Destination => [0.92, 0.68, 0.24, 0.34],
+            };
+            let exit_dash_color = [0.56, 0.66, 0.78, 0.28];
+            for (bay_idx, bay) in facility.bays.iter().enumerate() {
+                draw_spline_dashes(
+                    &mut self.road_layer.cpu_staging,
+                    bay.entry_from_gate.segments(),
+                    entry_dash_color,
+                    0.26,
+                );
+                let exit_segs = bay.exit_to_gate.segments();
+                let drawn_exit = if bay_idx == 0 {
+                    exit_segs
+                } else {
+                    &exit_segs[..exit_segs.len().saturating_sub(2)]
+                };
+                draw_spline_dashes(
+                    &mut self.road_layer.cpu_staging,
+                    drawn_exit,
+                    exit_dash_color,
+                    0.24,
+                );
             }
         }
 
@@ -869,7 +1374,7 @@ impl InstancedWorldRenderer {
                         }
                     }
                     TrafficRule::Yield => {
-                        if node.incoming_roads.len() >= 3 {
+                        if node_arm_counts[node.id] >= 3 {
                             for &road_id in &node.incoming_roads {
                                 let p = approach_marker_pos(graph, node, road_id);
                                 self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
@@ -1113,9 +1618,10 @@ impl InstancedWorldRenderer {
                     FacilityKind::Source => [0.30, 0.96, 0.58, 0.88],
                     FacilityKind::Destination => [0.98, 0.76, 0.24, 0.88],
                 };
-                self.dynamic_layer.cpu_staging.push(QuadInstance::tile(
+                self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
                     fac.block_center,
                     Vec2::splat(fac.block_size + 2.5),
+                    fac.fwd(),
                     hl_col,
                     1.0,
                 ));
@@ -1182,62 +1688,73 @@ impl InstancedWorldRenderer {
 
         // 3. Live Farm & Market emblems, Farm inventory pips, and bay progress bars.
         for facility in &logistics.facilities {
-            let center = facility.block_center;
+            let half = facility.block_size * 0.5;
+            let fwd = facility.fwd();
+            let right = facility.right();
             let pulse = facility.activity_pulse;
+
+            let wing_start_x = 12.8f32;
+            let wing_end_x = half - 2.4;
+            let wing_w = (wing_end_x - wing_start_x).max(8.0);
+            let wing_cx = 0.5 * (wing_start_x + wing_end_x);
 
             match facility.kind {
                 FacilityKind::Source => {
-                    let emblem_pos = center + Vec2::new(-17.5, 9.0);
+                    let zone_h = (half - 4.0).max(10.0);
+                    let zone_cy = 1.2 + zone_h * 0.5;
+                    let emblem_pos = facility.to_world(Vec2::new(wing_cx, zone_cy));
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        18.0 + pulse * 3.5,
+                        15.0 + pulse * 3.0,
                         [0.24, 0.92, 0.56, 0.35 + pulse * 0.45],
                         1.0,
                     ));
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        12.5,
+                        10.5,
                         [0.30, 0.96, 0.58, 0.96],
                         0.0,
                     ));
 
                     // Live Circle inventory pips (adapts cleanly across configured capacities 1..=96)
+                    // inside the rear Farm storage rack.
                     let slot_count = facility.max_inventory.max(facility.inventory).max(1);
+                    let max_span_x = (wing_w - 3.6).max(8.0);
+                    let max_span_y = (zone_h - 4.2).max(12.0);
                     let (cols, dx, dy, diam, start_x, start_y) = if slot_count <= 24 {
-                        let cols = 4u32;
-                        let dx = 6.4f32;
-                        let dy = 6.2f32;
-                        let diam = 4.2f32;
-                        let used_cols = slot_count.min(cols);
-                        let rows = slot_count.div_ceil(cols);
-                        let start_x = 16.0 - 0.5 * (used_cols - 1) as f32 * dx;
-                        let start_y = 9.0 - 0.5 * (rows - 1) as f32 * dy;
-                        (cols, dx, dy, diam, start_x, start_y)
+                        let cols = 4u32.min(slot_count);
+                        let rows = slot_count.div_ceil(4);
+                        let dx = (max_span_x / 3.0).min(3.8);
+                        let dy = (max_span_y / 5.0).min(4.2);
+                        let start_x = wing_cx - 0.5 * (cols - 1) as f32 * dx;
+                        let start_y = -zone_cy - 0.5 * (rows - 1) as f32 * dy;
+                        (cols, dx, dy, 2.8f32, start_x, start_y)
                     } else if slot_count <= 48 {
                         let cols = 6u32;
-                        let dx = 4.6f32;
-                        let dy = 4.7f32;
-                        let diam = 3.2f32;
                         let rows = slot_count.div_ceil(cols);
-                        let start_x = 16.0 - 0.5 * (cols - 1) as f32 * dx;
-                        let start_y = 9.0 - 0.5 * (rows - 1) as f32 * dy;
-                        (cols, dx, dy, diam, start_x, start_y)
+                        let dx = (max_span_x / (cols - 1) as f32).min(3.2);
+                        let dy = (max_span_y / (rows - 1).max(1) as f32).min(3.4);
+                        let start_x = wing_cx - 0.5 * (cols - 1) as f32 * dx;
+                        let start_y = -zone_cy - 0.5 * (rows - 1) as f32 * dy;
+                        (cols, dx, dy, 2.0f32, start_x, start_y)
                     } else {
-                        let cols = ((slot_count as f32 * (26.0 / 36.0)).sqrt().ceil() as u32)
-                            .clamp(7, 10);
+                        let cols = ((slot_count as f32 * (max_span_x / max_span_y))
+                            .sqrt()
+                            .ceil() as u32)
+                            .clamp(5, 8);
                         let rows = slot_count.div_ceil(cols);
-                        let dx = 25.0 / (cols - 1).max(1) as f32;
-                        let dy = (35.0 / (rows - 1).max(1) as f32).min(dx * 1.15);
-                        let diam = (dx.min(dy) * 0.72).clamp(1.6, 3.0);
-                        let start_x = 16.0 - 0.5 * (cols - 1) as f32 * dx;
-                        let start_y = 9.0 - 0.5 * (rows - 1) as f32 * dy;
+                        let dx = max_span_x / (cols - 1).max(1) as f32;
+                        let dy = (max_span_y / (rows - 1).max(1) as f32).min(dx * 1.15);
+                        let diam = (dx.min(dy) * 0.72).clamp(1.2, 2.2);
+                        let start_x = wing_cx - 0.5 * (cols - 1) as f32 * dx;
+                        let start_y = -zone_cy - 0.5 * (rows - 1) as f32 * dy;
                         (cols, dx, dy, diam, start_x, start_y)
                     };
-                    let grid_origin = center + Vec2::new(start_x, start_y);
                     for i in 0..facility.inventory.min(96) {
                         let col = (i % cols) as f32;
                         let row = (i / cols) as f32;
-                        let pip_pos = grid_origin + Vec2::new(col * dx, row * dy);
+                        let pip_pos =
+                            facility.to_world(Vec2::new(start_x + col * dx, start_y + row * dy));
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             pip_pos,
                             diam,
@@ -1247,43 +1764,39 @@ impl InstancedWorldRenderer {
                     }
                 }
                 FacilityKind::Destination => {
-                    // Market "Accepts Circle" emblem centered on the open plaza (no local storage)
-                    let emblem_pos = center + Vec2::new(0.0, -9.0);
+                    // Market "Accepts Circle" emblem centered in the rear receiving pavilion.
+                    let emblem_pos = facility.to_world(Vec2::new(wing_cx, 0.0));
                     if pulse > 0.02 {
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             emblem_pos,
-                            24.0 + pulse * 10.0,
+                            16.0 + pulse * 8.0,
                             [0.98, 0.80, 0.28, pulse * 0.60],
                             1.0,
                         ));
                     }
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        24.0,
+                        15.6,
                         [0.98, 0.74, 0.22, 0.96],
                         1.0,
                     ));
                     self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                         emblem_pos,
-                        12.0,
+                        8.2,
                         [0.98, 0.82, 0.36, 0.30 + pulse * 0.60],
                         0.0,
                     ));
                 }
             }
 
-            let bar_offset_y = match facility.kind {
-                FacilityKind::Source => 6.4,
-                FacilityKind::Destination => -6.4,
-            };
             for bay in &facility.bays {
-                let bar_pos = bay.world_pos + Vec2::new(0.0, bar_offset_y);
-                let bar_w = 8.4;
+                let bar_pos = bay.world_pos + fwd * 5.2;
+                let bar_w = 3.8f32;
                 self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
                     bar_pos,
-                    Vec2::new(bar_w, 1.5),
-                    Vec2::X,
-                    [0.08, 0.10, 0.14, 0.9],
+                    Vec2::new(bar_w, 1.25),
+                    right,
+                    [0.08, 0.10, 0.14, 0.92],
                 ));
                 if bay.occupant.is_some() {
                     let fill_color = match bay.activity {
@@ -1293,12 +1806,12 @@ impl InstancedWorldRenderer {
                         BayActivity::ReadyToExit => [0.36, 0.94, 0.96, 1.0],
                         BayActivity::Empty => [0.3, 0.3, 0.3, 0.0],
                     };
-                    let fill_w = (bar_w * bay.progress.clamp(0.06, 1.0)).max(0.5);
-                    let fill_pos = bar_pos + Vec2::new((fill_w - bar_w) * 0.5, 0.0);
+                    let fill_w = (bar_w * bay.progress.clamp(0.06, 1.0)).max(0.45);
+                    let fill_pos = bar_pos + right * ((fill_w - bar_w) * 0.5);
                     self.dynamic_layer.cpu_staging.push(QuadInstance::rect(
                         fill_pos,
-                        Vec2::new(fill_w, 1.5),
-                        Vec2::X,
+                        Vec2::new(fill_w, 1.25),
+                        right,
                         fill_color,
                     ));
                 }

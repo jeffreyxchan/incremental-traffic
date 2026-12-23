@@ -8,12 +8,13 @@
 use macroquad::math::Vec2;
 
 use crate::logistics::{
-    BayActivity, CommodityKind, FacilityId, LogisticsWorld, RouteId, BAY_TIMEOUT_SECONDS,
+    BayActivity, CommodityKind, FacilityId, LogisticsWorld, RouteId, BAY_STALL_EXIT_CLEARANCE,
+    BAY_TIMEOUT_SECONDS,
 };
 pub use crate::road_graph::DeterministicRng;
 use crate::road_graph::{
     roundabout_turn_length, sample_hermite_turn, sample_roundabout_turn, ApproachClearance,
-    LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutTurnParams, TrafficRule,
+    LaneIndex, NodeId, RoadGraph, RoadId, RoundaboutTurnParams, SplineSample, TrafficRule,
 };
 
 /// Parameters governing the Intelligent Driver Model (IDM) car-following behavior.
@@ -200,6 +201,32 @@ pub enum VehicleRole {
     DeliveryTruck(TruckState),
 }
 
+/// Active 1D movement along a facility's access driveway and interior bay apron.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FacilityDrive {
+    /// Turning from `host_node` down the inbound driveway, queuing at the gate if needed,
+    /// and curving into `bay_index` inside the structure.
+    Entering {
+        facility_id: FacilityId,
+        bay_index: Option<usize>,
+        dist: f32,
+        from_road: RoadId,
+        from_lane: LaneIndex,
+    },
+    /// Pulling out of a bay stall along the exit loop and outbound driveway to `host_node`,
+    /// waiting for clearance before merging onto `out_route`.
+    Exiting {
+        facility_id: FacilityId,
+        holding_bay_index: Option<usize>,
+        path_bay_index: usize,
+        dist: f32,
+        target_fid: FacilityId,
+        out_route: Option<(RoadId, LaneIndex)>,
+        stop_wait_time: f32,
+        intersection_cleared: bool,
+    },
+}
+
 /// A single vehicle simulated strictly in 1D road-lane coordinates (or docked in a bay).
 #[derive(Clone, Debug)]
 pub struct Vehicle {
@@ -224,6 +251,10 @@ pub struct Vehicle {
     pub next_route: Option<(RoadId, LaneIndex)>,
     /// Previous `(road_id, lane_index)` used for smooth C1 intersection exit curves.
     pub prev_route: Option<(RoadId, LaneIndex)>,
+    /// Previous `(facility_id, bay_index)` used for smooth C1 exit curves leaving a facility driveway.
+    pub prev_facility_exit: Option<(FacilityId, usize)>,
+    /// Active movement along a facility driveway / courtyard when off the main road graph.
+    pub facility_drive: Option<FacilityDrive>,
     /// Accumulated dwell time while halted at a stop line (seconds).
     pub stop_wait_time: f32,
     /// True once this vehicle has been granted clearance to cross the upcoming intersection.
@@ -237,9 +268,12 @@ pub struct Vehicle {
 }
 
 impl Vehicle {
-    /// True while this vehicle is actively driving on the road network (not docked in a bay).
+    /// True while this vehicle is actively driving on the road network (neither docked nor inside a facility driveway).
     #[inline]
     pub fn is_on_road(&self) -> bool {
+        if self.facility_drive.is_some() {
+            return false;
+        }
         match self.role {
             VehicleRole::Ambient => true,
             VehicleRole::DeliveryTruck(truck) => truck.docked_bay().is_none(),
@@ -346,6 +380,8 @@ impl TrafficSimulation {
                     brake_intensity: 0.0,
                     next_route: None,
                     prev_route: None,
+                    prev_facility_exit: None,
+                    facility_drive: None,
                     stop_wait_time: 0.0,
                     intersection_cleared: false,
                     claimed_node: None,
@@ -473,6 +509,8 @@ impl TrafficSimulation {
                         brake_intensity: 0.0,
                         next_route,
                         prev_route: None,
+                        prev_facility_exit: None,
+                        facility_drive: None,
                         stop_wait_time: 0.0,
                         intersection_cleared: false,
                         claimed_node: None,
@@ -508,6 +546,8 @@ impl TrafficSimulation {
                         brake_intensity: 0.0,
                         next_route,
                         prev_route: None,
+                        prev_facility_exit: None,
+                        facility_drive: None,
                         stop_wait_time: 0.0,
                         intersection_cleared: false,
                         claimed_node: None,
@@ -539,13 +579,18 @@ impl TrafficSimulation {
         self.rebuild_lane_buckets(graph);
 
         // 3. Process docked trucks (Source loading/10s timeout, Destination unloading/10s empty wait,
-        //    and safe bay exit onto outgoing road lanes).
+        //    and starting bay exit onto the facility exit loop).
         self.update_docked_trucks(graph, logistics, dt);
 
-        // Ensure buckets remain sorted if any trucks just exited bays onto roads.
-        for bucket in &mut self.lane_buckets {
-            if bucket.len() > 1 {
-                bucket.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // 4. Advance trucks driving inside facility driveways, courtyards, and parking into bays.
+        let merged_onto_road = self.update_facility_drives(graph, logistics, dt);
+
+        // Ensure buckets remain sorted if any trucks just exited facility driveways onto roads.
+        if merged_onto_road {
+            for bucket in &mut self.lane_buckets {
+                if bucket.len() > 1 {
+                    bucket.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                }
             }
         }
 
@@ -554,7 +599,7 @@ impl TrafficSimulation {
         self.max_safe_advances.resize(n, f32::INFINITY);
         self.stop_line_caps.resize(n, None);
 
-        // 4. Evaluate IDM-lite car-following, intersection stopping rules, and facility bay entry.
+        // 5. Evaluate IDM-lite car-following, intersection stopping rules, and facility entry.
         for idx in 0..n {
             if !self.vehicles[idx].is_on_road() {
                 self.accelerations[idx] = 0.0;
@@ -569,7 +614,7 @@ impl TrafficSimulation {
                 .as_truck()
                 .and_then(TruckState::driving_target_facility);
 
-            // Ensure vehicle has an upcoming route decision (unless arriving directly at target bay).
+            // Ensure vehicle has an upcoming route decision (unless entering target facility at end_node).
             let end_node_id = graph.edges[road_id].end_node;
             let arriving_at_target_facility = target_facility
                 .filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
@@ -602,35 +647,49 @@ impl TrafficSimulation {
             const ROUNDABOUT_APPROACH_DECEL_DIST: f32 = 20.0;
 
             if dist < start_node_radius {
-                if let Some((prev_road, prev_lane)) = self.vehicles[idx].prev_route {
-                    if let Some(params) = Self::roundabout_params_for_transition(
+                let rb_params = if let Some((prev_road, prev_lane)) = self.vehicles[idx].prev_route {
+                    Self::roundabout_params_for_transition(
                         graph, prev_road, prev_lane, road_id, lane_index,
-                    ) {
-                        let path_len = roundabout_turn_length(params);
-                        let span_1d = 2.0 * start_node_radius;
-                        let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
-                            .clamp(3.2, base_desired_speed);
-                        desired_speed = desired_speed.min(v_1d);
-                    }
+                    )
+                } else if let Some((fid, _)) = self.vehicles[idx].prev_facility_exit {
+                    Self::roundabout_params_for_facility_exit(
+                        graph, logistics, fid, road_id, lane_index,
+                    )
+                } else {
+                    None
+                };
+                if let Some(params) = rb_params {
+                    let path_len = roundabout_turn_length(params);
+                    let span_1d = 2.0 * start_node_radius;
+                    let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
+                        .clamp(3.2, base_desired_speed);
+                    desired_speed = desired_speed.min(v_1d);
                 }
             }
 
             let entry_d = (edge.length() - end_node_radius).max(0.0);
             if dist > entry_d - ROUNDABOUT_APPROACH_DECEL_DIST {
-                if let Some((next_road, next_lane)) = next_route {
-                    if let Some(params) = Self::roundabout_params_for_transition(
+                let rb_params = if let Some((next_road, next_lane)) = next_route {
+                    Self::roundabout_params_for_transition(
                         graph, road_id, lane_index, next_road, next_lane,
-                    ) {
-                        let path_len = roundabout_turn_length(params);
-                        let span_1d = 2.0 * end_node_radius;
-                        let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
-                            .clamp(3.2, base_desired_speed);
-                        let blend = ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST))
-                            / ROUNDABOUT_APPROACH_DECEL_DIST)
-                            .clamp(0.0, 1.0);
-                        let ramped = base_desired_speed + (v_1d - base_desired_speed) * blend;
-                        desired_speed = desired_speed.min(ramped);
-                    }
+                    )
+                } else if let Some(fid) = arriving_at_target_facility {
+                    Self::roundabout_params_for_facility_entry(
+                        graph, logistics, road_id, lane_index, fid,
+                    )
+                } else {
+                    None
+                };
+                if let Some(params) = rb_params {
+                    let path_len = roundabout_turn_length(params);
+                    let span_1d = 2.0 * end_node_radius;
+                    let v_1d = (ROUNDABOUT_SPEED_2D * span_1d / path_len)
+                        .clamp(3.2, base_desired_speed);
+                    let blend = ((dist - (entry_d - ROUNDABOUT_APPROACH_DECEL_DIST))
+                        / ROUNDABOUT_APPROACH_DECEL_DIST)
+                        .clamp(0.0, 1.0);
+                    let ramped = base_desired_speed + (v_1d - base_desired_speed) * blend;
+                    desired_speed = desired_speed.min(ramped);
                 }
             }
 
@@ -638,10 +697,9 @@ impl TrafficSimulation {
             let front_bumper = dist + length * 0.5;
             let dist_to_stop = stop_line_d - front_bumper;
 
-            // --- Obstacle A: Car immediately ahead in same lane (or rear-most car on next lane) ---
+            // --- Obstacle A: Car immediately ahead in same lane (or rear-most car on next lane / driveway) ---
             let mut car_obstacle: Option<(f32, f32)> = None;
             let mut hard_gap_cap = f32::INFINITY;
-            let mut is_front_in_lane = false;
 
             let bucket_idx = self.bucket_index(road_id, lane_index);
             let bucket = &self.lane_buckets[bucket_idx];
@@ -653,92 +711,33 @@ impl TrafficSimulation {
                     let gap = lead_rear - front_bumper;
                     car_obstacle = Some((gap, lead.current_speed));
                     hard_gap_cap = (gap - 0.35).max(0.0);
-                } else {
-                    is_front_in_lane = true;
-                    if arriving_at_target_facility.is_none() {
-                        if let Some((next_road, next_lane)) = next_route {
-                            let next_bucket =
-                                &self.lane_buckets[self.bucket_index(next_road, next_lane)];
-                            if let Some(&(_, lead_idx)) = next_bucket.first() {
-                                if lead_idx != idx {
-                                    let lead = &self.vehicles[lead_idx];
-                                    let remaining_on_edge = edge.length() - front_bumper;
-                                    let lead_rear = lead.distance_along_road - lead.length * 0.5;
-                                    let gap = remaining_on_edge + lead_rear;
-                                    car_obstacle = Some((gap, lead.current_speed));
-                                    hard_gap_cap = (gap - 0.35).max(0.0);
-                                }
-                            }
+                } else if let Some(fid) = arriving_at_target_facility {
+                    if let Some((lead_rear, lead_speed)) = self.earliest_entering_rear(fid) {
+                        let remaining_on_edge = edge.length() - front_bumper;
+                        let gap = remaining_on_edge + lead_rear;
+                        car_obstacle = Some((gap, lead_speed));
+                        hard_gap_cap = (gap - 0.35).max(0.0);
+                    }
+                } else if let Some((next_road, next_lane)) = next_route {
+                    let next_bucket =
+                        &self.lane_buckets[self.bucket_index(next_road, next_lane)];
+                    if let Some(&(_, lead_idx)) = next_bucket.first() {
+                        if lead_idx != idx {
+                            let lead = &self.vehicles[lead_idx];
+                            let remaining_on_edge = edge.length() - front_bumper;
+                            let lead_rear = lead.distance_along_road - lead.length * 0.5;
+                            let gap = remaining_on_edge + lead_rear;
+                            car_obstacle = Some((gap, lead.current_speed));
+                            hard_gap_cap = (gap - 0.35).max(0.0);
                         }
                     }
                 }
             }
 
-            // --- Special Transition: Delivery Truck arriving at its target Farm/Market bay ---
-            if let Some(fid) = arriving_at_target_facility {
-                if is_front_in_lane && dist_to_stop <= 5.5 {
-                    let is_source = fid == logistics.source_id;
-                    let cargo_now = self.vehicles[idx].as_truck().map_or(0, |t| t.cargo);
-                    let initial_activity = if is_source {
-                        BayActivity::Loading
-                    } else if cargo_now == 0 {
-                        BayActivity::WaitingEmpty
-                    } else {
-                        BayActivity::Unloading
-                    };
-
-                    if let Some(bay_idx) =
-                        logistics.facilities[fid].claim_free_bay(veh_id, initial_activity)
-                    {
-                        // Release any intersection lock held by this truck.
-                        if let Some(claimed) = self.vehicles[idx].claimed_node.take() {
-                            graph.nodes[claimed].release(veh_id);
-                        }
-
-                        self.vehicles[idx].current_speed = 0.0;
-                        self.vehicles[idx].brake_intensity = 0.0;
-                        self.vehicles[idx].intersection_cleared = false;
-                        self.vehicles[idx].stop_wait_time = 0.0;
-                        self.vehicles[idx].next_route = None;
-                        self.vehicles[idx].prev_route = None;
-                        self.vehicles[idx].trips_completed =
-                            self.vehicles[idx].trips_completed.saturating_add(1);
-                        self.total_trips_completed = self.total_trips_completed.saturating_add(1);
-
-                        if let VehicleRole::DeliveryTruck(ref mut truck) = self.vehicles[idx].role {
-                            truck.phase = if is_source {
-                                TruckPhase::LoadingAtSource {
-                                    bay_index: bay_idx,
-                                    wait_timer: 0.0,
-                                    transfer_accum: 0.0,
-                                }
-                            } else {
-                                TruckPhase::UnloadingAtDestination {
-                                    bay_index: bay_idx,
-                                    wait_timer: 0.0,
-                                    transfer_accum: 0.0,
-                                    arrived_empty: truck.cargo == 0,
-                                }
-                            };
-                        }
-
-                        self.accelerations[idx] = 0.0;
-                        self.max_safe_advances[idx] = 0.0;
-                        self.stop_line_caps[idx] = None;
-                        continue;
-                    }
-                }
-            }
-
-            // --- Obstacle B: Upcoming intersection stopping / yield / signal / full-bay rules ---
+            // --- Obstacle B: Upcoming intersection stopping / yield / signal / downstream clearance ---
             let mut must_hold_at_stop = false;
 
-            if arriving_at_target_facility.is_some() {
-                // Approaching target facility: slow down smoothly to enter bay (or wait if full).
-                if dist_to_stop > -0.75 && dist_to_stop < 48.0 {
-                    must_hold_at_stop = true;
-                }
-            } else if !self.vehicles[idx].intersection_cleared {
+            if !self.vehicles[idx].intersection_cleared {
                 if dist_to_stop > -0.75 && dist_to_stop < 48.0 {
                     if dist_to_stop <= 3.0 && speed <= 0.45 {
                         self.vehicles[idx].stop_wait_time += dt;
@@ -746,8 +745,11 @@ impl TrafficSimulation {
                         self.vehicles[idx].stop_wait_time = 0.0;
                     }
 
-                    // Check "don't block the box": downstream lane must have room.
-                    let downstream_has_room = if let Some((next_road, next_lane)) = next_route {
+                    // Check "don't block the box": downstream road lane (or facility driveway) must have room.
+                    let downstream_has_room = if let Some(fid) = arriving_at_target_facility {
+                        self.earliest_entering_rear(fid)
+                            .is_none_or(|(rear_d, _)| rear_d > end_node_radius + length * 0.5 + 1.4)
+                    } else if let Some((next_road, next_lane)) = next_route {
                         let next_bucket =
                             &self.lane_buckets[self.bucket_index(next_road, next_lane)];
                         match next_bucket.first() {
@@ -812,7 +814,7 @@ impl TrafficSimulation {
             self.stop_line_caps[idx] = stop_cap;
         }
 
-        // 5. Integrate 1D kinematics and perform deterministic edge-to-edge transitions.
+        // 6. Integrate 1D kinematics and perform deterministic edge-to-edge or edge-to-facility transitions.
         for idx in 0..n {
             if !self.vehicles[idx].is_on_road() {
                 continue;
@@ -867,21 +869,45 @@ impl TrafficSimulation {
             let start_node_id = graph.edges[road_id].start_node;
             let start_clearance = graph.edges[road_id]
                 .entry_clearance_distance(graph.nodes[start_node_id].radius);
-            if self.vehicles[idx].claimed_node == Some(start_node_id)
-                && self.vehicles[idx].distance_along_road >= start_clearance
-            {
-                let veh_id = self.vehicles[idx].id;
-                graph.nodes[start_node_id].release(veh_id);
-                self.vehicles[idx].claimed_node = None;
+            if self.vehicles[idx].distance_along_road >= start_clearance {
+                self.vehicles[idx].prev_facility_exit = None;
+                if self.vehicles[idx].claimed_node == Some(start_node_id) {
+                    let veh_id = self.vehicles[idx].id;
+                    graph.nodes[start_node_id].release(veh_id);
+                    self.vehicles[idx].claimed_node = None;
+                }
             }
 
-            // Transition to next directed RoadEdge when reaching the end of the current spline.
+            // Transition to next RoadEdge or into the target facility's inbound driveway at `edge_len`.
             let edge_len = graph.edges[road_id].length();
             if self.vehicles[idx].distance_along_road >= edge_len {
                 let overflow = self.vehicles[idx].distance_along_road - edge_len;
                 let target_facility = self.vehicles[idx]
                     .as_truck()
                     .and_then(TruckState::driving_target_facility);
+                let end_node_id = graph.edges[road_id].end_node;
+                let arriving_fid = target_facility
+                    .filter(|&fid| logistics.facilities[fid].host_node == end_node_id);
+
+                if let Some(fid) = arriving_fid {
+                    let host_r = graph.nodes[end_node_id].radius;
+                    self.vehicles[idx].prev_route = None;
+                    self.vehicles[idx].prev_facility_exit = None;
+                    self.vehicles[idx].next_route = None;
+                    self.vehicles[idx].intersection_cleared = false;
+                    self.vehicles[idx].stop_wait_time = 0.0;
+                    self.vehicles[idx].trips_completed =
+                        self.vehicles[idx].trips_completed.saturating_add(1);
+                    self.total_trips_completed = self.total_trips_completed.saturating_add(1);
+                    self.vehicles[idx].facility_drive = Some(FacilityDrive::Entering {
+                        facility_id: fid,
+                        bay_index: None,
+                        dist: overflow.clamp(0.0, host_r * 0.5),
+                        from_road: road_id,
+                        from_lane: lane_index,
+                    });
+                    continue;
+                }
 
                 let chosen = self.vehicles[idx].next_route.or_else(|| match target_facility {
                     Some(fid) => {
@@ -896,6 +922,7 @@ impl TrafficSimulation {
                     let next_len = graph.edges[next_road].length();
 
                     self.vehicles[idx].prev_route = Some((prev_road, prev_lane));
+                    self.vehicles[idx].prev_facility_exit = None;
                     self.vehicles[idx].road_id = next_road;
                     self.vehicles[idx].lane_index = next_lane;
                     self.vehicles[idx].distance_along_road = overflow.clamp(0.0, next_len * 0.5);
@@ -927,6 +954,25 @@ impl TrafficSimulation {
         }
     }
 
+    /// Returns `(rear_dist, speed)` of the earliest truck currently on `facility_id`'s inbound driveway.
+    fn earliest_entering_rear(&self, facility_id: FacilityId) -> Option<(f32, f32)> {
+        let mut best: Option<(f32, f32, f32)> = None;
+        for v in &self.vehicles {
+            if let Some(FacilityDrive::Entering {
+                facility_id: fid,
+                dist,
+                ..
+            }) = v.facility_drive
+            {
+                if fid == facility_id && best.is_none_or(|(bd, _, _)| dist < bd) {
+                    let rear = dist - v.length * 0.5;
+                    best = Some((dist, rear, v.current_speed));
+                }
+            }
+        }
+        best.map(|(_, rear, spd)| (rear, spd))
+    }
+
     /// Updates all delivery trucks currently docked in Source or Destination bays.
     fn update_docked_trucks(
         &mut self,
@@ -936,7 +982,6 @@ impl TrafficSimulation {
     ) {
         let n = self.vehicles.len();
         for idx in 0..n {
-            let veh_id = self.vehicles[idx].id;
             let veh_len = self.vehicles[idx].length;
 
             let VehicleRole::DeliveryTruck(mut truck) = self.vehicles[idx].role else {
@@ -1075,59 +1120,582 @@ impl TrafficSimulation {
                     }
                 }
 
-                TruckPhase::WaitingToDispatch {
-                    facility_id,
-                    bay_index,
-                    next_phase_to_dest,
-                } => {
+                TruckPhase::WaitingToDispatch { .. } => {}
+
+                TruckPhase::HeadingToSource | TruckPhase::HeadingToDestination => {}
+            }
+
+            if let TruckPhase::WaitingToDispatch {
+                facility_id,
+                bay_index,
+                next_phase_to_dest,
+            } = truck.phase
+            {
+                let fac = &logistics.facilities[facility_id];
+                let bay_exit_total = fac.outbound_total_length(bay_index);
+                let exit_start_clear = self.vehicles.iter().enumerate().all(|(vi, other)| {
+                    if vi == idx {
+                        return true;
+                    }
+                    if let Some(FacilityDrive::Exiting {
+                        facility_id: other_fid,
+                        path_bay_index: other_bay,
+                        dist: other_dist,
+                        ..
+                    }) = other.facility_drive
+                    {
+                        if other_fid == facility_id {
+                            let other_rem =
+                                logistics.facilities[other_fid].outbound_total_length(other_bay)
+                                    - other_dist;
+                            if (other_rem - bay_exit_total).abs() < veh_len + 3.0 {
+                                return false;
+                            }
+                            if other_dist < 11.0 && other_bay >= bay_index {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+
+                if exit_start_clear {
                     let host_node = logistics.facilities[facility_id].host_node;
                     let target_fid = if next_phase_to_dest {
                         truck.dest_id
                     } else {
                         truck.source_id
                     };
+                    let out_route =
+                        self.choose_truck_route_from_node(graph, logistics, host_node, target_fid);
 
-                    if let Some((out_road, out_lane, entry_d)) =
-                        self.find_clear_dispatch_lane(graph, logistics, host_node, target_fid, veh_len)
-                    {
-                        logistics.facilities[facility_id].release_bay(bay_index, veh_id);
+                    truck.phase = if next_phase_to_dest {
+                        TruckPhase::HeadingToDestination
+                    } else {
+                        TruckPhase::HeadingToSource
+                    };
 
-                        truck.phase = if next_phase_to_dest {
-                            TruckPhase::HeadingToDestination
-                        } else {
-                            TruckPhase::HeadingToSource
-                        };
-
-                        self.vehicles[idx].road_id = out_road;
-                        self.vehicles[idx].lane_index = out_lane;
-                        self.vehicles[idx].distance_along_road = entry_d;
-                        self.vehicles[idx].current_speed = 2.0;
-                        self.vehicles[idx].brake_intensity = 0.0;
-                        self.vehicles[idx].prev_route = None;
-                        self.vehicles[idx].intersection_cleared = false;
-                        self.vehicles[idx].claimed_node = None;
-                        self.vehicles[idx].stop_wait_time = 0.0;
-
-                        let next_end = graph.edges[out_road].end_node;
-                        let arrives_immediately =
-                            logistics.facilities[target_fid].host_node == next_end;
-                        self.vehicles[idx].next_route = if arrives_immediately {
-                            None
-                        } else {
-                            self.choose_truck_route(graph, logistics, out_road, out_lane, target_fid)
-                        };
-
-                        // Record in spatial bucket immediately so another bay cannot dispatch on top of us.
-                        let b_idx = self.bucket_index(out_road, out_lane);
-                        self.lane_buckets[b_idx].push((entry_d, idx));
-                    }
+                    self.vehicles[idx].current_speed = 1.5;
+                    self.vehicles[idx].brake_intensity = 0.0;
+                    self.vehicles[idx].prev_route = None;
+                    self.vehicles[idx].prev_facility_exit = None;
+                    self.vehicles[idx].next_route = None;
+                    self.vehicles[idx].intersection_cleared = false;
+                    self.vehicles[idx].claimed_node = None;
+                    self.vehicles[idx].stop_wait_time = 0.0;
+                    self.vehicles[idx].facility_drive = Some(FacilityDrive::Exiting {
+                        facility_id,
+                        holding_bay_index: Some(bay_index),
+                        path_bay_index: bay_index,
+                        dist: 0.0,
+                        target_fid,
+                        out_route,
+                        stop_wait_time: 0.0,
+                        intersection_cleared: false,
+                    });
                 }
-
-                TruckPhase::HeadingToSource | TruckPhase::HeadingToDestination => {}
             }
 
             self.vehicles[idx].role = VehicleRole::DeliveryTruck(truck);
         }
+    }
+
+    /// Advances trucks driving through facility driveways, courtyards, and bay maneuvers.
+    /// Returns `true` if any exiting truck merged onto a road edge this tick.
+    fn update_facility_drives(
+        &mut self,
+        graph: &mut RoadGraph,
+        logistics: &mut LogisticsWorld,
+        dt: f32,
+    ) -> bool {
+        let mut merged_onto_road = false;
+        let n = self.vehicles.len();
+
+        // Process Entering trucks in descending `dist` order so the front-most unassigned
+        // truck claims any newly opened bay first.
+        let mut entering_indices: Vec<(f32, usize)> = self
+            .vehicles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, v)| match v.facility_drive {
+                Some(FacilityDrive::Entering { dist, .. }) => Some((dist, idx)),
+                _ => None,
+            })
+            .collect();
+        entering_indices.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+
+        for (_, idx) in entering_indices {
+            let Some(FacilityDrive::Entering {
+                facility_id,
+                mut bay_index,
+                dist,
+                from_road,
+                from_lane,
+            }) = self.vehicles[idx].facility_drive
+            else {
+                continue;
+            };
+
+            let veh_id = self.vehicles[idx].id;
+            let speed = self.vehicles[idx].current_speed;
+            let length = self.vehicles[idx].length;
+            let target_speed = self.vehicles[idx].target_speed;
+
+            let host_node = logistics.facilities[facility_id].host_node;
+            let host_r = graph.nodes[host_node].radius;
+            let dw_len = logistics.facilities[facility_id].driveway_length();
+            let gate_stop_d = (dw_len - 1.2).max(host_r + length * 0.5 + 1.0);
+
+            // Claim a free bay for the front-most unassigned truck approaching the structure gate.
+            if bay_index.is_none() && dist >= host_r.min(gate_stop_d * 0.5) {
+                let is_front_unassigned = self.vehicles.iter().enumerate().all(|(vi, other)| {
+                    if vi == idx {
+                        return true;
+                    }
+                    !matches!(
+                        other.facility_drive,
+                        Some(FacilityDrive::Entering {
+                            facility_id: other_fid,
+                            bay_index: None,
+                            dist: other_dist,
+                            ..
+                        }) if other_fid == facility_id && other_dist > dist
+                    )
+                });
+                if is_front_unassigned {
+                    let is_source = facility_id == logistics.source_id;
+                    let cargo_now = self.vehicles[idx].as_truck().map_or(0, |t| t.cargo);
+                    let initial_activity = if is_source {
+                        BayActivity::Loading
+                    } else if cargo_now == 0 {
+                        BayActivity::WaitingEmpty
+                    } else {
+                        BayActivity::Unloading
+                    };
+                    if let Some(claimed_bay) =
+                        logistics.facilities[facility_id].claim_free_bay(veh_id, initial_activity)
+                    {
+                        bay_index = Some(claimed_bay);
+                    }
+                }
+            }
+
+            let fac = &logistics.facilities[facility_id];
+            if let Some(bi) = bay_index {
+                if bi >= fac.bays.len() {
+                    bay_index = None;
+                }
+            }
+
+            let mut desired_speed = target_speed.min(13.0);
+            if dist < host_r {
+                if let Some(params) = Self::roundabout_params_for_facility_entry(
+                    graph, logistics, from_road, from_lane, facility_id,
+                ) {
+                    let path_len = roundabout_turn_length(params);
+                    let v_1d = (10.5 * 2.0 * host_r / path_len).clamp(3.2, desired_speed);
+                    desired_speed = desired_speed.min(v_1d);
+                }
+            }
+            if dist >= dw_len - 10.0 {
+                let blend = ((dist - (dw_len - 10.0)) / 10.0).clamp(0.0, 1.0);
+                let yard_speed = if bay_index.is_some() { 9.5 } else { 10.5 };
+                desired_speed = desired_speed.min(desired_speed + (yard_speed - desired_speed) * blend);
+            }
+            if let Some(bi) = bay_index {
+                let total_len = fac.inbound_total_length(bi);
+                let rem = (total_len - dist).max(0.0);
+                if rem < 10.0 {
+                    desired_speed = desired_speed.min(5.0 + (rem / 10.0) * 4.5);
+                }
+            }
+
+            // Car-following against any Entering truck ahead in the driveway or shared courtyard.
+            let mut car_obstacle: Option<(f32, f32)> = None;
+            let mut hard_gap_cap = f32::INFINITY;
+            let mut best_lead_dist = f32::INFINITY;
+            for (vi, other) in self.vehicles.iter().enumerate() {
+                if vi == idx {
+                    continue;
+                }
+                if let Some(FacilityDrive::Entering {
+                    facility_id: other_fid,
+                    bay_index: other_bay,
+                    dist: other_dist,
+                    ..
+                }) = other.facility_drive
+                {
+                    if other_fid == facility_id
+                        && other_dist > dist
+                        && other_dist < best_lead_dist
+                        && (other_dist < dw_len + 12.0 || other_bay == bay_index)
+                    {
+                        best_lead_dist = other_dist;
+                        let gap = (other_dist - other.length * 0.5) - (dist + length * 0.5);
+                        car_obstacle = Some((gap, other.current_speed));
+                        hard_gap_cap = (gap - 0.35).max(0.0);
+                    }
+                }
+            }
+
+            let accel_car = self
+                .idm
+                .compute_acceleration(speed, desired_speed, car_obstacle);
+
+            let (final_accel, stop_cap) = if let Some(bi) = bay_index {
+                let total_len = fac.inbound_total_length(bi);
+                let rem_to_park = (total_len - dist).max(0.0);
+                let stop_gap = if rem_to_park <= 3.5 {
+                    rem_to_park + self.idm.min_gap + 0.65
+                } else {
+                    (rem_to_park + self.idm.min_gap).max(0.05)
+                };
+                let accel_park = self
+                    .idm
+                    .compute_acceleration(speed, desired_speed, Some((stop_gap, 0.0)));
+                (accel_car.min(accel_park), Some(total_len))
+            } else {
+                let dist_to_stop = gate_stop_d - (dist + length * 0.5);
+                if dist_to_stop > -0.75 && dist_to_stop < 45.0 {
+                    let stop_gap = (dist_to_stop + (self.idm.min_gap - 0.45)).max(0.05);
+                    let accel_stop = self
+                        .idm
+                        .compute_acceleration(speed, desired_speed, Some((stop_gap, 0.0)));
+                    let max_center_d = gate_stop_d - length * 0.5 - 0.15;
+                    (accel_car.min(accel_stop), Some(max_center_d))
+                } else {
+                    (accel_car, None)
+                }
+            };
+
+            let mut next_speed = (speed + final_accel * dt).clamp(0.0, desired_speed * 1.1);
+            let mut advance = 0.5 * (speed + next_speed) * dt;
+            if advance > hard_gap_cap {
+                advance = hard_gap_cap;
+                if hard_gap_cap < 0.05 {
+                    next_speed = 0.0;
+                }
+            }
+            let mut new_dist = dist + advance;
+            if let Some(cap) = stop_cap {
+                if bay_index.is_some() {
+                    if new_dist > cap {
+                        new_dist = cap;
+                    }
+                } else if dist <= cap + 0.35 && new_dist >= cap {
+                    new_dist = cap;
+                    next_speed = 0.0;
+                } else if (cap - new_dist) <= 1.1 && next_speed < 0.35 && final_accel <= 0.05 {
+                    next_speed = 0.0;
+                }
+            }
+
+            let braking_target = if final_accel < -1.1 {
+                ((-final_accel - 0.8) / 4.5).clamp(0.25, 1.0)
+            } else if next_speed < 0.25 {
+                0.75
+            } else {
+                0.0
+            };
+            self.vehicles[idx].brake_intensity +=
+                (braking_target - self.vehicles[idx].brake_intensity) * (10.0 * dt).min(1.0);
+            self.vehicles[idx].current_speed = next_speed;
+
+            if new_dist >= host_r + 0.5 && self.vehicles[idx].claimed_node == Some(host_node) {
+                graph.nodes[host_node].release(veh_id);
+                self.vehicles[idx].claimed_node = None;
+            }
+
+            if let Some(bi) = bay_index {
+                let total_len = logistics.facilities[facility_id].inbound_total_length(bi);
+                if new_dist >= total_len - 0.14 {
+                    if let Some(claimed) = self.vehicles[idx].claimed_node.take() {
+                        graph.nodes[claimed].release(veh_id);
+                    }
+                    self.vehicles[idx].current_speed = 0.0;
+                    self.vehicles[idx].brake_intensity = 0.0;
+                    self.vehicles[idx].facility_drive = None;
+                    let is_source = facility_id == logistics.source_id;
+                    if let VehicleRole::DeliveryTruck(ref mut truck) = self.vehicles[idx].role {
+                        truck.phase = if is_source {
+                            TruckPhase::LoadingAtSource {
+                                bay_index: bi,
+                                wait_timer: 0.0,
+                                transfer_accum: 0.0,
+                            }
+                        } else {
+                            TruckPhase::UnloadingAtDestination {
+                                bay_index: bi,
+                                wait_timer: 0.0,
+                                transfer_accum: 0.0,
+                                arrived_empty: truck.cargo == 0,
+                            }
+                        };
+                    }
+                    continue;
+                }
+            }
+
+            self.vehicles[idx].facility_drive = Some(FacilityDrive::Entering {
+                facility_id,
+                bay_index,
+                dist: new_dist,
+                from_road,
+                from_lane,
+            });
+        }
+
+        // Process Exiting trucks.
+        for idx in 0..n {
+            let Some(FacilityDrive::Exiting {
+                facility_id,
+                mut holding_bay_index,
+                path_bay_index,
+                dist,
+                target_fid,
+                mut out_route,
+                mut stop_wait_time,
+                mut intersection_cleared,
+            }) = self.vehicles[idx].facility_drive
+            else {
+                continue;
+            };
+
+            let veh_id = self.vehicles[idx].id;
+            let speed = self.vehicles[idx].current_speed;
+            let length = self.vehicles[idx].length;
+            let target_speed = self.vehicles[idx].target_speed;
+
+            let host_node = logistics.facilities[facility_id].host_node;
+            let host_r = graph.nodes[host_node].radius;
+            if out_route.is_none() {
+                out_route =
+                    self.choose_truck_route_from_node(graph, logistics, host_node, target_fid);
+            }
+
+            let fac = &logistics.facilities[facility_id];
+            let bay_count = fac.bays.len().max(1);
+            let safe_bay = path_bay_index.min(bay_count - 1);
+            let exit_path_len = fac.bays[safe_bay].exit_to_gate.length();
+            let dw_len = fac.driveway_length();
+            let total_len = exit_path_len + dw_len;
+            let rem = total_len - dist;
+            let stop_line_d = (total_len - host_r - 1.2).max(exit_path_len + 1.0);
+            let dist_to_stop = stop_line_d - (dist + length * 0.5);
+
+            let mut desired_speed = if dist < exit_path_len {
+                9.8
+            } else {
+                target_speed.min(13.5)
+            };
+            let entry_d = (total_len - host_r).max(0.0);
+            if dist > entry_d - 20.0 {
+                if let Some((out_road, out_lane)) = out_route {
+                    if let Some(params) = Self::roundabout_params_for_facility_exit(
+                        graph, logistics, facility_id, out_road, out_lane,
+                    ) {
+                        let path_len = roundabout_turn_length(params);
+                        let v_1d = (10.5 * 2.0 * host_r / path_len).clamp(3.2, desired_speed);
+                        let blend = ((dist - (entry_d - 20.0)) / 20.0).clamp(0.0, 1.0);
+                        desired_speed = desired_speed.min(desired_speed + (v_1d - desired_speed) * blend);
+                    }
+                }
+            }
+
+            // Car-following against any Exiting truck closer to `host_node` (smaller `rem`).
+            let mut car_obstacle: Option<(f32, f32)> = None;
+            let mut hard_gap_cap = f32::INFINITY;
+            let mut best_lead_rem = f32::NEG_INFINITY;
+            for (vi, other) in self.vehicles.iter().enumerate() {
+                if vi == idx {
+                    continue;
+                }
+                if let Some(FacilityDrive::Exiting {
+                    facility_id: other_fid,
+                    path_bay_index: other_bay,
+                    dist: other_dist,
+                    ..
+                }) = other.facility_drive
+                {
+                    if other_fid == facility_id {
+                        let other_rem =
+                            logistics.facilities[other_fid].outbound_total_length(other_bay)
+                                - other_dist;
+                        if other_rem < rem && other_rem > best_lead_rem {
+                            best_lead_rem = other_rem;
+                            let gap = (rem - other_rem) - 0.5 * (length + other.length);
+                            car_obstacle = Some((gap, other.current_speed));
+                            hard_gap_cap = (gap - 0.35).max(0.0);
+                        }
+                    }
+                }
+            }
+
+            if car_obstacle.is_none() {
+                if let Some((out_road, out_lane)) = out_route {
+                    let next_bucket = &self.lane_buckets[self.bucket_index(out_road, out_lane)];
+                    if let Some(&(_, lead_idx)) = next_bucket.first() {
+                        if lead_idx != idx {
+                            let lead = &self.vehicles[lead_idx];
+                            let lead_rear = lead.distance_along_road - lead.length * 0.5;
+                            let gap = (rem - length * 0.5) + lead_rear;
+                            car_obstacle = Some((gap, lead.current_speed));
+                            hard_gap_cap = (gap - 0.35).max(0.0);
+                        }
+                    }
+                }
+            }
+
+            let mut must_hold_at_stop = false;
+            if !intersection_cleared && dist_to_stop > -0.75 && dist_to_stop < 42.0 {
+                if dist_to_stop <= 3.0 && speed <= 0.45 {
+                    stop_wait_time += dt;
+                } else if dist_to_stop > 4.0 {
+                    stop_wait_time = 0.0;
+                }
+
+                let downstream_has_room = if let Some((out_road, out_lane)) = out_route {
+                    let next_bucket = &self.lane_buckets[self.bucket_index(out_road, out_lane)];
+                    match next_bucket.first() {
+                        Some(&(_, rear_idx)) if rear_idx != idx => {
+                            let rear = &self.vehicles[rear_idx];
+                            let rear_bumper = rear.distance_along_road - rear.length * 0.5;
+                            rear_bumper > host_r + length * 0.5 + 1.2
+                        }
+                        _ => true,
+                    }
+                } else {
+                    true
+                };
+
+                let approach_dir = -fac.fwd();
+                let clearance = if downstream_has_room {
+                    graph.nodes[host_node].evaluate_clearance(
+                        approach_dir,
+                        veh_id,
+                        stop_wait_time,
+                        dist_to_stop,
+                    )
+                } else {
+                    ApproachClearance::HoldAtStopLine
+                };
+
+                match clearance {
+                    ApproachClearance::Proceed => {
+                        if dist_to_stop <= 6.5 {
+                            graph.nodes[host_node].claim(veh_id, approach_dir);
+                            intersection_cleared = true;
+                            self.vehicles[idx].claimed_node = Some(host_node);
+                            stop_wait_time = 0.0;
+                        }
+                    }
+                    ApproachClearance::HoldAtStopLine => {
+                        must_hold_at_stop = true;
+                    }
+                }
+            }
+
+            let accel_car = self
+                .idm
+                .compute_acceleration(speed, desired_speed, car_obstacle);
+            let (final_accel, stop_cap) = if must_hold_at_stop {
+                let stop_gap = (dist_to_stop + (self.idm.min_gap - 0.45)).max(0.05);
+                let accel_stop = self
+                    .idm
+                    .compute_acceleration(speed, desired_speed, Some((stop_gap, 0.0)));
+                let max_center_d = stop_line_d - length * 0.5 - 0.15;
+                (accel_car.min(accel_stop), Some(max_center_d))
+            } else {
+                (accel_car, None)
+            };
+
+            let mut next_speed = (speed + final_accel * dt).clamp(0.0, desired_speed * 1.1);
+            let mut advance = 0.5 * (speed + next_speed) * dt;
+            if advance > hard_gap_cap {
+                advance = hard_gap_cap;
+                if hard_gap_cap < 0.05 {
+                    next_speed = 0.0;
+                }
+            }
+
+            let mut new_dist = dist + advance;
+            if let Some(cap) = stop_cap {
+                if dist <= cap + 0.35 && new_dist >= cap {
+                    new_dist = cap;
+                    next_speed = 0.0;
+                } else if (cap - new_dist) <= 1.1 && next_speed < 0.35 && final_accel <= 0.05 {
+                    next_speed = 0.0;
+                }
+            }
+
+            let braking_target = if final_accel < -1.1 {
+                ((-final_accel - 0.8) / 4.5).clamp(0.25, 1.0)
+            } else if next_speed < 0.25 {
+                0.75
+            } else {
+                0.0
+            };
+            self.vehicles[idx].brake_intensity +=
+                (braking_target - self.vehicles[idx].brake_intensity) * (10.0 * dt).min(1.0);
+            self.vehicles[idx].current_speed = next_speed;
+
+            if let Some(hb) = holding_bay_index {
+                if new_dist >= BAY_STALL_EXIT_CLEARANCE {
+                    logistics.facilities[facility_id].release_bay(hb, veh_id);
+                    holding_bay_index = None;
+                }
+            }
+
+            if new_dist >= total_len {
+                if let Some((out_road, out_lane)) = out_route {
+                    if let Some(hb) = holding_bay_index {
+                        logistics.facilities[facility_id].release_bay(hb, veh_id);
+                    }
+                    let overflow = new_dist - total_len;
+                    let next_len = graph.edges[out_road].length();
+                    let entry_d = overflow.clamp(0.0, next_len * 0.5);
+
+                    self.vehicles[idx].road_id = out_road;
+                    self.vehicles[idx].lane_index = out_lane;
+                    self.vehicles[idx].distance_along_road = entry_d;
+                    self.vehicles[idx].prev_route = None;
+                    self.vehicles[idx].prev_facility_exit = Some((facility_id, safe_bay));
+                    self.vehicles[idx].facility_drive = None;
+                    self.vehicles[idx].intersection_cleared = false;
+                    self.vehicles[idx].stop_wait_time = 0.0;
+
+                    let next_end = graph.edges[out_road].end_node;
+                    let arrives_immediately =
+                        logistics.facilities[target_fid].host_node == next_end;
+                    self.vehicles[idx].next_route = if arrives_immediately {
+                        None
+                    } else {
+                        self.choose_truck_route(graph, logistics, out_road, out_lane, target_fid)
+                    };
+
+                    let b_idx = self.bucket_index(out_road, out_lane);
+                    self.lane_buckets[b_idx].push((entry_d, idx));
+                    merged_onto_road = true;
+                    continue;
+                } else {
+                    new_dist = total_len;
+                    self.vehicles[idx].current_speed = 0.0;
+                }
+            }
+
+            self.vehicles[idx].facility_drive = Some(FacilityDrive::Exiting {
+                facility_id,
+                holding_bay_index,
+                path_bay_index: safe_bay,
+                dist: new_dist,
+                target_fid,
+                out_route,
+                stop_wait_time,
+                intersection_cleared,
+            });
+        }
+
+        merged_onto_road
     }
 
     fn roundabout_params_for_transition(
@@ -1161,14 +1729,163 @@ impl TrafficSimulation {
         })
     }
 
-    /// Computes a vehicle's 2D world position and unit heading from either its docked bay stall
-    /// or its 1D spline position (with C1-continuous intersection and roundabout turn blending).
+    fn roundabout_params_for_facility_entry(
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        in_road_id: RoadId,
+        in_lane: LaneIndex,
+        facility_id: FacilityId,
+    ) -> Option<RoundaboutTurnParams> {
+        let in_edge = &graph.edges[in_road_id];
+        let fac = logistics.facilities.get(facility_id)?;
+        let junction = &graph.nodes[fac.host_node];
+        let TrafficRule::Roundabout { inner_radius } = junction.rule else {
+            return None;
+        };
+        let r = junction.radius;
+        let p_start = in_edge.sample_lane((in_edge.length() - r).max(0.0), in_lane);
+        let p_end = fac.driveway_inbound_sample(r);
+        Some(RoundaboutTurnParams {
+            center: junction.position,
+            outer_radius: r,
+            inner_radius,
+            start_pos: p_start.position,
+            start_dir: p_start.tangent,
+            start_lane_index: in_lane,
+            start_lane_count: in_edge.lanes.len(),
+            end_pos: p_end.position,
+            end_dir: p_end.tangent,
+            end_lane_index: 0,
+            end_lane_count: 1,
+        })
+    }
+
+    fn roundabout_params_for_facility_exit(
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        facility_id: FacilityId,
+        out_road_id: RoadId,
+        out_lane: LaneIndex,
+    ) -> Option<RoundaboutTurnParams> {
+        let fac = logistics.facilities.get(facility_id)?;
+        let out_edge = &graph.edges[out_road_id];
+        let junction = &graph.nodes[fac.host_node];
+        let TrafficRule::Roundabout { inner_radius } = junction.rule else {
+            return None;
+        };
+        let r = junction.radius;
+        let p_start = fac.driveway_outbound_sample((fac.driveway_length() - r).max(0.0));
+        let p_end = out_edge.sample_lane(r.min(out_edge.length()), out_lane);
+        Some(RoundaboutTurnParams {
+            center: junction.position,
+            outer_radius: r,
+            inner_radius,
+            start_pos: p_start.position,
+            start_dir: p_start.tangent,
+            start_lane_index: 0,
+            start_lane_count: 1,
+            end_pos: p_end.position,
+            end_dir: p_end.tangent,
+            end_lane_index: out_lane,
+            end_lane_count: out_edge.lanes.len(),
+        })
+    }
+
+    #[inline]
+    fn sample_junction_blend(
+        rb_params: Option<RoundaboutTurnParams>,
+        p_start: SplineSample,
+        p_end: SplineSample,
+        u: f32,
+    ) -> SplineSample {
+        if let Some(params) = rb_params {
+            sample_roundabout_turn(params, u)
+        } else {
+            sample_hermite_turn(
+                p_start.position,
+                p_start.tangent,
+                p_end.position,
+                p_end.tangent,
+                u,
+            )
+        }
+    }
+
+    /// Computes a vehicle's 2D world position and unit heading from its docked bay stall,
+    /// active facility driveway maneuver, or 1D spline position (with C1 turn blending).
     pub fn vehicle_pose(
         &self,
         graph: &RoadGraph,
         logistics: &LogisticsWorld,
         vehicle: &Vehicle,
     ) -> VehiclePose {
+        if let Some(drive) = vehicle.facility_drive {
+            match drive {
+                FacilityDrive::Entering {
+                    facility_id,
+                    bay_index,
+                    dist,
+                    from_road,
+                    from_lane,
+                } => {
+                    let fac = &logistics.facilities[facility_id];
+                    let host_r = graph.nodes[fac.host_node].radius;
+                    let sample = if dist < host_r {
+                        let u = (0.5 + 0.5 * (dist / host_r.max(0.1))).clamp(0.5, 1.0);
+                        let in_edge = &graph.edges[from_road];
+                        let p_start =
+                            in_edge.sample_lane((in_edge.length() - host_r).max(0.0), from_lane);
+                        let p_end = fac.driveway_inbound_sample(host_r);
+                        let rb = Self::roundabout_params_for_facility_entry(
+                            graph, logistics, from_road, from_lane, facility_id,
+                        );
+                        Self::sample_junction_blend(rb, p_start, p_end, u)
+                    } else {
+                        fac.sample_inbound_at(bay_index, dist)
+                    };
+                    return VehiclePose {
+                        position: sample.position,
+                        heading: sample.tangent,
+                    };
+                }
+                FacilityDrive::Exiting {
+                    facility_id,
+                    path_bay_index,
+                    dist,
+                    out_route,
+                    ..
+                } => {
+                    let fac = &logistics.facilities[facility_id];
+                    let host_r = graph.nodes[fac.host_node].radius;
+                    let safe_bay = path_bay_index.min(fac.bays.len().saturating_sub(1));
+                    let total_len = fac.outbound_total_length(safe_bay);
+                    let sample = if dist > total_len - host_r {
+                        if let Some((out_road, out_lane)) = out_route {
+                            let u = (0.5 * (dist - (total_len - host_r)) / host_r.max(0.1))
+                                .clamp(0.0, 0.5);
+                            let p_start = fac
+                                .driveway_outbound_sample((fac.driveway_length() - host_r).max(0.0));
+                            let out_edge = &graph.edges[out_road];
+                            let p_end =
+                                out_edge.sample_lane(host_r.min(out_edge.length()), out_lane);
+                            let rb = Self::roundabout_params_for_facility_exit(
+                                graph, logistics, facility_id, out_road, out_lane,
+                            );
+                            Self::sample_junction_blend(rb, p_start, p_end, u)
+                        } else {
+                            fac.sample_outbound_at(safe_bay, dist)
+                        }
+                    } else {
+                        fac.sample_outbound_at(safe_bay, dist)
+                    };
+                    return VehiclePose {
+                        position: sample.position,
+                        heading: sample.tangent,
+                    };
+                }
+            }
+        }
+
         if let Some(truck) = vehicle.as_truck() {
             if let Some((fid, bay_idx)) = truck.docked_bay() {
                 if let Some(bay) = logistics
@@ -1193,26 +1910,38 @@ impl TrafficSimulation {
         if d > edge_len - end_r {
             if let Some((next_road_id, next_lane)) = vehicle.next_route {
                 let u = (0.5 * (d - (edge_len - end_r)) / end_r.max(0.1)).clamp(0.0, 0.5);
-                let sample = if let Some(params) = Self::roundabout_params_for_transition(
+                let next_edge = &graph.edges[next_road_id];
+                let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
+                let p_end = next_edge.sample_lane(end_r.min(next_edge.length()), next_lane);
+                let rb = Self::roundabout_params_for_transition(
                     graph,
                     vehicle.road_id,
                     vehicle.lane_index,
                     next_road_id,
                     next_lane,
-                ) {
-                    sample_roundabout_turn(params, u)
-                } else {
-                    let next_edge = &graph.edges[next_road_id];
-                    let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
-                    let p_end = next_edge.sample_lane(end_r.min(next_edge.length()), next_lane);
-                    sample_hermite_turn(
-                        p_start.position,
-                        p_start.tangent,
-                        p_end.position,
-                        p_end.tangent,
-                        u,
-                    )
+                );
+                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
+                return VehiclePose {
+                    position: sample.position,
+                    heading: sample.tangent,
                 };
+            }
+            if let Some(fid) = vehicle
+                .as_truck()
+                .and_then(TruckState::driving_target_facility)
+                .filter(|&fid| logistics.facilities[fid].host_node == edge.end_node)
+            {
+                let u = (0.5 * (d - (edge_len - end_r)) / end_r.max(0.1)).clamp(0.0, 0.5);
+                let p_start = edge.sample_lane((edge_len - end_r).max(0.0), vehicle.lane_index);
+                let p_end = logistics.facilities[fid].driveway_inbound_sample(end_r);
+                let rb = Self::roundabout_params_for_facility_entry(
+                    graph,
+                    logistics,
+                    vehicle.road_id,
+                    vehicle.lane_index,
+                    fid,
+                );
+                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
                 return VehiclePose {
                     position: sample.position,
                     heading: sample.tangent,
@@ -1223,27 +1952,37 @@ impl TrafficSimulation {
         if d < start_r {
             if let Some((prev_road_id, prev_lane)) = vehicle.prev_route {
                 let u = (0.5 + 0.5 * (d / start_r.max(0.1))).clamp(0.5, 1.0);
-                let sample = if let Some(params) = Self::roundabout_params_for_transition(
+                let prev_edge = &graph.edges[prev_road_id];
+                let p_start =
+                    prev_edge.sample_lane((prev_edge.length() - start_r).max(0.0), prev_lane);
+                let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
+                let rb = Self::roundabout_params_for_transition(
                     graph,
                     prev_road_id,
                     prev_lane,
                     vehicle.road_id,
                     vehicle.lane_index,
-                ) {
-                    sample_roundabout_turn(params, u)
-                } else {
-                    let prev_edge = &graph.edges[prev_road_id];
-                    let p_start =
-                        prev_edge.sample_lane((prev_edge.length() - start_r).max(0.0), prev_lane);
-                    let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
-                    sample_hermite_turn(
-                        p_start.position,
-                        p_start.tangent,
-                        p_end.position,
-                        p_end.tangent,
-                        u,
-                    )
+                );
+                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
+                return VehiclePose {
+                    position: sample.position,
+                    heading: sample.tangent,
                 };
+            }
+            if let Some((fid, _)) = vehicle.prev_facility_exit {
+                let fac = &logistics.facilities[fid];
+                let u = (0.5 + 0.5 * (d / start_r.max(0.1))).clamp(0.5, 1.0);
+                let p_start =
+                    fac.driveway_outbound_sample((fac.driveway_length() - start_r).max(0.0));
+                let p_end = edge.sample_lane(start_r.min(edge_len), vehicle.lane_index);
+                let rb = Self::roundabout_params_for_facility_exit(
+                    graph,
+                    logistics,
+                    fid,
+                    vehicle.road_id,
+                    vehicle.lane_index,
+                );
+                let sample = Self::sample_junction_blend(rb, p_start, p_end, u);
                 return VehiclePose {
                     position: sample.position,
                     heading: sample.tangent,
@@ -1380,6 +2119,8 @@ impl TrafficSimulation {
                 brake_intensity: 0.0,
                 next_route: None,
                 prev_route: None,
+                prev_facility_exit: None,
+                facility_drive: None,
                 stop_wait_time: 0.0,
                 intersection_cleared: false,
                 claimed_node: None,
@@ -1423,6 +2164,8 @@ impl TrafficSimulation {
                 brake_intensity: 0.0,
                 next_route,
                 prev_route: None,
+                prev_facility_exit: None,
+                facility_drive: None,
                 stop_wait_time: 0.0,
                 intersection_cleared: false,
                 claimed_node: None,
@@ -1473,40 +2216,6 @@ impl TrafficSimulation {
         None
     }
 
-    /// Finds an outgoing shortest-path `(road_id, lane_index, entry_distance)` leaving `host_node`
-    /// toward `target_fid` that currently has safe clearance for a truck of length `veh_len`.
-    fn find_clear_dispatch_lane(
-        &mut self,
-        graph: &RoadGraph,
-        logistics: &LogisticsWorld,
-        host_node: NodeId,
-        target_fid: FacilityId,
-        veh_len: f32,
-    ) -> Option<(RoadId, LaneIndex, f32)> {
-        let dist_field = &logistics.facilities[target_fid].distances_to_host;
-        let node = &graph.nodes[host_node];
-        let curr_dist = dist_field[host_node];
-
-        let mut candidates: Vec<(RoadId, LaneIndex, f32)> = Vec::new();
-        for &out_road in &node.outgoing_roads {
-            let edge = &graph.edges[out_road];
-            if dist_field[edge.end_node] < curr_dist {
-                let entry_d = edge.entry_clearance_distance(node.radius) + 1.2;
-                for lane in &edge.lanes {
-                    if self.lane_entry_is_clear(out_road, lane.index, entry_d, veh_len) {
-                        candidates.push((out_road, lane.index, entry_d));
-                    }
-                }
-            }
-        }
-
-        if candidates.is_empty() {
-            return None;
-        }
-        let pick = self.rng.next_usize(candidates.len());
-        Some(candidates[pick])
-    }
-
     /// Returns true if no on-road vehicle occupies the entry zone around `entry_d`.
     fn lane_entry_is_clear(
         &self,
@@ -1530,17 +2239,14 @@ impl TrafficSimulation {
         true
     }
 
-    /// Picks a shortest-path outgoing `(road_id, lane_index)` toward `target_fid`.
-    fn choose_truck_route(
+    /// Picks a shortest-path outgoing `(road_id, lane_index)` leaving `curr_node` toward `target_fid`.
+    fn choose_truck_route_from_node(
         &mut self,
         graph: &RoadGraph,
         logistics: &LogisticsWorld,
-        road_id: RoadId,
-        current_lane: LaneIndex,
+        curr_node: NodeId,
         target_fid: FacilityId,
     ) -> Option<(RoadId, LaneIndex)> {
-        let edge = &graph.edges[road_id];
-        let curr_node = edge.end_node;
         let target_host = logistics.facilities[target_fid].host_node;
         if curr_node == target_host {
             return None;
@@ -1573,9 +2279,30 @@ impl TrafficSimulation {
         let next_lane = if lane_count > 1 && self.rng.next_f32() < 0.35 {
             self.rng.next_usize(lane_count)
         } else {
-            current_lane.min(lane_count - 1)
+            0
         };
 
+        Some((next_road, next_lane))
+    }
+
+    /// Picks a shortest-path outgoing `(road_id, lane_index)` toward `target_fid`.
+    fn choose_truck_route(
+        &mut self,
+        graph: &RoadGraph,
+        logistics: &LogisticsWorld,
+        road_id: RoadId,
+        current_lane: LaneIndex,
+        target_fid: FacilityId,
+    ) -> Option<(RoadId, LaneIndex)> {
+        let curr_node = graph.edges[road_id].end_node;
+        let (next_road, _) =
+            self.choose_truck_route_from_node(graph, logistics, curr_node, target_fid)?;
+        let lane_count = graph.edges[next_road].lanes.len().max(1);
+        let next_lane = if lane_count > 1 && self.rng.next_f32() < 0.35 {
+            self.rng.next_usize(lane_count)
+        } else {
+            current_lane.min(lane_count - 1)
+        };
         Some((next_road, next_lane))
     }
 
@@ -1673,6 +2400,8 @@ mod tests {
             brake_intensity: 0.0,
             next_route: None,
             prev_route: None,
+            prev_facility_exit: None,
+            facility_drive: None,
             stop_wait_time: 0.0,
             intersection_cleared: false,
             claimed_node: None,
@@ -2131,9 +2860,9 @@ mod tests {
         assert_eq!(sim.vehicles.len(), 1);
 
         let dt = 1.0 / 60.0;
-        // 300 simulated seconds -> enough for at least 2 full Farm <-> Market round trips
-        // when every intersection starts as an all-way stop.
-        for _ in 0..(300 * 60) {
+        // 400 simulated seconds -> enough for at least 2 full Farm <-> Market round trips
+        // including physical driveway, courtyard bay parking, and all-way stop waits.
+        for _ in 0..(400 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
         }
 
@@ -2335,7 +3064,7 @@ mod tests {
         sim.spawn_mixed_fleet(&graph, &mut logistics, 8, 40);
 
         let dt = 1.0 / 60.0;
-        for _ in 0..(45 * 60) {
+        for _ in 0..(65 * 60) {
             sim.update(&mut graph, &mut logistics, dt);
             for v in &sim.vehicles {
                 if v.is_on_road() {
@@ -2405,5 +3134,205 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn truck_physically_drives_into_structure_parks_in_bay_and_exits_smoothly() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let dest_id = logistics.dest_id;
+        let dest_host = logistics.facilities[dest_id].host_node;
+        let in_road = graph.nodes[dest_host].incoming_roads[0];
+        let dw_len = logistics.facilities[dest_id].driveway_length();
+
+        let mut sim = TrafficSimulation::new(77);
+        let mut truck = make_test_vehicle(
+            0,
+            in_road,
+            65.0,
+            12.0,
+            VehicleRole::DeliveryTruck(TruckState {
+                source_id: logistics.source_id,
+                dest_id,
+                commodity: CommodityKind::Circle,
+                cargo: 3,
+                max_load: TRUCK_MAX_LOAD,
+                phase: TruckPhase::HeadingToDestination,
+                round_trips_completed: 0,
+            }),
+        );
+        truck.length = TRUCK_LENGTH;
+        truck.width = TRUCK_WIDTH;
+        truck.target_speed = TRUCK_TARGET_SPEED;
+        sim.vehicles.push(truck);
+
+        let dt = 1.0 / 60.0;
+        let mut prev_pose = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[0]);
+        let mut saw_entering_inside_structure = false;
+        let mut saw_parked_in_bay = false;
+        let mut saw_exiting_drive = false;
+        let mut returned_to_road = false;
+
+        for _ in 0..(40 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+            let v = &sim.vehicles[0];
+            let pose = sim.vehicle_pose(&graph, &logistics, v);
+
+            let step = pose.position.distance(prev_pose.position);
+            let dot = pose.heading.dot(prev_pose.heading).clamp(-1.0, 1.0);
+            let heading_deg = dot.acos().to_degrees();
+            assert!(step < 0.35, "Pose jump during facility maneuver: {step}");
+            assert!(
+                heading_deg < 6.0,
+                "Heading snap during facility maneuver: {heading_deg} deg/frame"
+            );
+            prev_pose = pose;
+
+            match v.facility_drive {
+                Some(FacilityDrive::Entering {
+                    facility_id,
+                    dist,
+                    ..
+                }) if facility_id == dest_id && dist >= dw_len + 2.0 => {
+                    saw_entering_inside_structure = true;
+                }
+                Some(FacilityDrive::Exiting { facility_id, .. }) if facility_id == dest_id => {
+                    saw_exiting_drive = true;
+                }
+                None if v.is_on_road() && saw_exiting_drive => {
+                    returned_to_road = true;
+                    break;
+                }
+                None if !v.is_on_road() => {
+                    let t = v.as_truck().unwrap();
+                    if let TruckPhase::UnloadingAtDestination { bay_index, .. } = t.phase {
+                        let bay = &logistics.facilities[dest_id].bays[bay_index];
+                        assert!(
+                            pose.position.distance(bay.world_pos) < 0.25,
+                            "Docked truck off bay center: {:?}",
+                            pose.position - bay.world_pos
+                        );
+                        assert!(
+                            pose.heading.dot(bay.heading) > 0.995,
+                            "Docked truck misaligned with bay heading"
+                        );
+                        saw_parked_in_bay = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            saw_entering_inside_structure,
+            "Expected truck to physically drive past the gate inside the facility structure"
+        );
+        assert!(
+            saw_parked_in_bay,
+            "Expected truck to park squarely inside bay stall to unload"
+        );
+        assert!(
+            saw_exiting_drive && returned_to_road,
+            "Expected truck to exit via internal loop and driveway back onto road network"
+        );
+        assert_eq!(logistics.destination().total_delivered, 3);
+    }
+
+    #[test]
+    fn multiple_trucks_queue_on_driveway_and_clear_roundabout_host_node() {
+        let mut graph = RoadGraph::new_grid(4, 4, 95.0, 1);
+        let mut logistics = LogisticsWorld::new_farm_and_market(&graph);
+        let dest_id = logistics.dest_id;
+        let dest_host = logistics.facilities[dest_id].host_node;
+
+        // Convert the destination facility's host intersection to a Roundabout (Stop -> Signal -> Roundabout).
+        graph.cycle_intersection_rule(dest_host);
+        let rule = graph.cycle_intersection_rule(dest_host).unwrap();
+        let inner_r = match rule {
+            TrafficRule::Roundabout { inner_radius } => inner_radius,
+            other => panic!("Expected Roundabout at host node {dest_host}, got {other:?}"),
+        };
+        let host_pos = graph.nodes[dest_host].position;
+        let host_r = graph.nodes[dest_host].radius;
+
+        let in_roads = &graph.nodes[dest_host].incoming_roads;
+        assert!(in_roads.len() >= 2);
+
+        let mut sim = TrafficSimulation::new(1234);
+        for (i, (&in_road, cargo)) in in_roads.iter().take(2).zip([5u32, 2u32]).enumerate() {
+            let mut truck = make_test_vehicle(
+                i,
+                in_road,
+                if i == 0 { 68.0 } else { 52.0 },
+                11.0,
+                VehicleRole::DeliveryTruck(TruckState {
+                    source_id: logistics.source_id,
+                    dest_id,
+                    commodity: CommodityKind::Circle,
+                    cargo,
+                    max_load: TRUCK_MAX_LOAD,
+                    phase: TruckPhase::HeadingToDestination,
+                    round_trips_completed: 0,
+                }),
+            );
+            truck.length = TRUCK_LENGTH;
+            truck.width = TRUCK_WIDTH;
+            truck.target_speed = TRUCK_TARGET_SPEED;
+            sim.vehicles.push(truck);
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut saw_unassigned_wait = false;
+
+        for _ in 0..(45 * 60) {
+            sim.update(&mut graph, &mut logistics, dt);
+
+            let p0 = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[0]);
+            let p1 = sim.vehicle_pose(&graph, &logistics, &sim.vehicles[1]);
+            let sep = p0.position.distance(p1.position);
+            assert!(
+                sep >= 7.2,
+                "Trucks overlapped while approaching/maneuvering at facility: sep={sep}"
+            );
+
+            for v in &sim.vehicles {
+                let pose = sim.vehicle_pose(&graph, &logistics, v);
+                let dist_host = pose.position.distance(host_pos);
+                let in_hub = v.is_on_road()
+                    || matches!(
+                        v.facility_drive,
+                        Some(FacilityDrive::Entering { dist, .. }) if dist < host_r - 0.1
+                    )
+                    || matches!(
+                        v.facility_drive,
+                        Some(FacilityDrive::Exiting { dist, .. })
+                            if dist > logistics.facilities[dest_id].outbound_total_length(0) - host_r + 0.1
+                    );
+                if in_hub && dist_host < host_r + 0.2 {
+                    assert!(
+                        dist_host > inner_r + 0.8 + 0.2,
+                        "Truck {} clipped host roundabout island during facility entry/exit: dist={dist_host}",
+                        v.id
+                    );
+                }
+            }
+
+            if matches!(
+                sim.vehicles[1].facility_drive,
+                Some(FacilityDrive::Entering { bay_index: None, .. })
+            ) {
+                saw_unassigned_wait = true;
+            }
+        }
+
+        assert!(
+            saw_unassigned_wait,
+            "Expected second truck to wait in driveway without a bay while Level 1 bay was occupied"
+        );
+        assert_eq!(
+            logistics.destination().total_delivered,
+            7,
+            "Expected both trucks to sequentially park, unload, and depart"
+        );
     }
 }

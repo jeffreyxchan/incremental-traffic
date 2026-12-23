@@ -545,6 +545,65 @@ impl Spline1D {
     }
 }
 
+/// Piecewise cubic Bézier path parameterized continuously by total 1D arc length.
+#[derive(Clone, Debug, Default)]
+pub struct CompositeSpline1D {
+    segments: Vec<Spline1D>,
+    cumulative_lengths: Vec<f32>,
+    total_length: f32,
+}
+
+impl CompositeSpline1D {
+    pub fn new(segments: Vec<Spline1D>) -> Self {
+        let mut cumulative_lengths = Vec::with_capacity(segments.len());
+        let mut accum = 0.0f32;
+        for seg in &segments {
+            accum += seg.length();
+            cumulative_lengths.push(accum);
+        }
+        Self {
+            segments,
+            cumulative_lengths,
+            total_length: accum.max(0.001),
+        }
+    }
+
+    #[inline]
+    pub fn length(&self) -> f32 {
+        self.total_length
+    }
+
+    #[inline]
+    pub fn segments(&self) -> &[Spline1D] {
+        &self.segments
+    }
+
+    pub fn sample_at_distance(&self, distance: f32) -> SplineSample {
+        if self.segments.is_empty() {
+            return SplineSample {
+                position: Vec2::ZERO,
+                tangent: Vec2::X,
+                right: Vec2::Y,
+            };
+        }
+        let d = distance.clamp(0.0, self.total_length);
+        for (idx, &end_d) in self.cumulative_lengths.iter().enumerate() {
+            if d <= end_d || idx + 1 == self.segments.len() {
+                let start_d = if idx == 0 {
+                    0.0
+                } else {
+                    self.cumulative_lengths[idx - 1]
+                };
+                return self.segments[idx].sample_at_distance((d - start_d).max(0.0));
+            }
+        }
+        self.segments
+            .last()
+            .unwrap()
+            .sample_at_distance(self.segments.last().unwrap().length())
+    }
+}
+
 /// Evaluates a cubic Bézier curve connecting two poses (`start_pos`/`start_dir` -> `end_pos`/`end_dir`)
 /// at normalized parameter `u ∈ [0, 1]`. Used for smooth C1-continuous intersection turns.
 pub fn sample_hermite_turn(
@@ -1218,8 +1277,144 @@ impl RoadGraph {
             }
         }
 
-        // 3. Assign curvy cubic Bézier control points (S-curves & sweeping C-curves) with clearance checks.
+        // 2.5 Compute canonical per-node arm tangents so:
+        //     - 2-way nodes connect collinearly (180 deg continuous road)
+        //     - 3-way nodes form T-junctions (one 180 deg straight-through pair + ~90 deg stem)
+        //     - 4-way nodes form crossroads (two 180 deg straight-through pairs)
         let edge_count = undirected_edges.len();
+        let mut desired_dirs: Vec<(Vec2, Vec2)> = vec![(Vec2::X, -Vec2::X); edge_count];
+        for (e_idx, &(u, v)) in undirected_edges.iter().enumerate() {
+            let d = (positions[v] - positions[u]).normalize_or_zero();
+            desired_dirs[e_idx] = (d, -d);
+        }
+
+        let rotate_clamped_toward = |from: Vec2, to: Vec2, max_rad: f32| -> Vec2 {
+            let f = from.normalize_or_zero();
+            let t = to.normalize_or_zero();
+            if f.length_squared() < 0.5 || t.length_squared() < 0.5 {
+                return f;
+            }
+            let dot = f.dot(t).clamp(-1.0, 1.0);
+            let angle = dot.acos();
+            if angle <= max_rad {
+                return t;
+            }
+            let cross = f.x * t.y - f.y * t.x;
+            let signed_rot = if cross >= 0.0 { max_rad } else { -max_rad };
+            let (s, c) = signed_rot.sin_cos();
+            Vec2::new(f.x * c - f.y * s, f.x * s + f.y * c).normalize_or_zero()
+        };
+
+        for u in 0..n {
+            let mut arms: Vec<(usize, bool, Vec2)> = Vec::new();
+            for (e_idx, &(ea, eb)) in undirected_edges.iter().enumerate() {
+                if ea == u {
+                    let d = (positions[eb] - positions[u]).normalize_or_zero();
+                    arms.push((e_idx, true, d));
+                } else if eb == u {
+                    let d = (positions[ea] - positions[u]).normalize_or_zero();
+                    arms.push((e_idx, false, d));
+                }
+            }
+            let set_arm_dir = |desired: &mut [(Vec2, Vec2)], arm: (usize, bool, Vec2), dir: Vec2| {
+                if arm.1 {
+                    desired[arm.0].0 = dir;
+                } else {
+                    desired[arm.0].1 = dir;
+                }
+            };
+
+            match arms.len() {
+                2 => {
+                    let axis = (arms[0].2 - arms[1].2).normalize_or_zero();
+                    if axis.length_squared() > 0.5 {
+                        set_arm_dir(&mut desired_dirs, arms[0], axis);
+                        set_arm_dir(&mut desired_dirs, arms[1], -axis);
+                    }
+                }
+                3 => {
+                    let mut best_pair = (0usize, 1usize);
+                    let mut best_dot = f32::INFINITY;
+                    for i in 0..3 {
+                        for j in (i + 1)..3 {
+                            let d = arms[i].2.dot(arms[j].2);
+                            if d < best_dot {
+                                best_dot = d;
+                                best_pair = (i, j);
+                            }
+                        }
+                    }
+                    let c = 3 - best_pair.0 - best_pair.1;
+                    let axis = (arms[best_pair.0].2 - arms[best_pair.1].2).normalize_or_zero();
+                    if axis.length_squared() > 0.5 {
+                        set_arm_dir(&mut desired_dirs, arms[best_pair.0], axis);
+                        set_arm_dir(&mut desired_dirs, arms[best_pair.1], -axis);
+                        let perp = Vec2::new(-axis.y, axis.x);
+                        let stem_target = if arms[c].2.dot(perp) >= 0.0 { perp } else { -perp };
+                        let stem = rotate_clamped_toward(
+                            arms[c].2,
+                            stem_target,
+                            46.0f32.to_radians(),
+                        );
+                        set_arm_dir(&mut desired_dirs, arms[c], stem);
+                    }
+                }
+                4 => {
+                    arms.sort_by(|a, b| {
+                        a.2.y.atan2(a.2.x).total_cmp(&b.2.y.atan2(b.2.x))
+                    });
+                    let axis_02 = (arms[0].2 - arms[2].2).normalize_or_zero();
+                    let axis_13_raw = (arms[1].2 - arms[3].2).normalize_or_zero();
+                    if axis_02.length_squared() > 0.5 && axis_13_raw.length_squared() > 0.5 {
+                        let perp_02 = Vec2::new(-axis_02.y, axis_02.x);
+                        let perp_signed = if axis_13_raw.dot(perp_02) >= 0.0 {
+                            perp_02
+                        } else {
+                            -perp_02
+                        };
+                        let axis_13_snapped = rotate_clamped_toward(
+                            axis_13_raw,
+                            perp_signed,
+                            22.0f32.to_radians(),
+                        );
+                        let min_cos = 44.0f32.to_radians().cos();
+                        let axis_13 = if arms[1].2.dot(axis_13_snapped) >= min_cos
+                            && arms[3].2.dot(-axis_13_snapped) >= min_cos
+                        {
+                            axis_13_snapped
+                        } else {
+                            axis_13_raw
+                        };
+                        set_arm_dir(&mut desired_dirs, arms[0], axis_02);
+                        set_arm_dir(&mut desired_dirs, arms[2], -axis_02);
+                        set_arm_dir(&mut desired_dirs, arms[1], axis_13);
+                        set_arm_dir(&mut desired_dirs, arms[3], -axis_13);
+                    }
+                }
+                k if k >= 5 => {
+                    let mut best_pair = (0usize, 1usize);
+                    let mut best_dot = f32::INFINITY;
+                    for i in 0..k {
+                        for j in (i + 1)..k {
+                            let d = arms[i].2.dot(arms[j].2);
+                            if d < best_dot {
+                                best_dot = d;
+                                best_pair = (i, j);
+                            }
+                        }
+                    }
+                    let axis = (arms[best_pair.0].2 - arms[best_pair.1].2).normalize_or_zero();
+                    if axis.length_squared() > 0.5 {
+                        set_arm_dir(&mut desired_dirs, arms[best_pair.0], axis);
+                        set_arm_dir(&mut desired_dirs, arms[best_pair.1], -axis);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Assign curvy cubic Bézier control points matching aligned junction tangents,
+        //    falling back to relaxed tangents only if clearance requires it.
         let mut curve_controls: Vec<Option<(Vec2, Vec2)>> = vec![None; edge_count];
         let mut edge_samples: Vec<Vec<Vec2>> = vec![Vec::new(); edge_count];
 
@@ -1236,42 +1431,32 @@ impl RoadGraph {
             let chord = pb - pa;
             let len = chord.length().max(1.0);
             let dir = chord / len;
-            let perp = Vec2::new(-dir.y, dir.x);
+            let (aligned_u, aligned_v) = desired_dirs[e_idx];
 
-            // Pick a primary curve style (S-curve, sweeping C-curve, or asymmetric bend).
-            let roll = rng.next_f32();
-            let sign = if rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
-            let mag1 = rng.range_f32(0.17, 0.29);
-            let mag2 = rng.range_f32(0.17, 0.29);
-            let (base_o1, base_o2) = if roll < 0.48 {
-                (sign * mag1, -sign * mag2) // S-curve
-            } else if roll < 0.90 {
-                (sign * mag1, sign * mag2) // Sweeping C-curve
-            } else {
-                (sign * mag1, sign * rng.range_f32(0.06, 0.14)) // Asymmetric curve
-            };
-            let t1 = rng.range_f32(0.30, 0.40);
-            let t2 = rng.range_f32(0.30, 0.40);
+            let h1 = rng.range_f32(0.30, 0.39);
+            let h2 = rng.range_f32(0.30, 0.39);
 
-            let candidates = [
-                (base_o1, base_o2, t1, t2),
-                (-base_o1, -base_o2, t1, t2),
-                (base_o1, -base_o2, t1, t2),
-                (-base_o1, base_o2, t1, t2),
-                (base_o1 * 0.72, base_o2 * 0.72, t1, t2),
-                (-base_o1 * 0.72, -base_o2 * 0.72, t1, t2),
-                (base_o1 * 0.48, base_o2 * 0.48, t1, t2),
-                (-base_o1 * 0.48, -base_o2 * 0.48, t1, t2),
-                (base_o1 * 0.25, base_o2 * 0.25, 0.34, 0.34),
-                (0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0),
+            // First try keeping exact aligned junction tangents across handle scales;
+            // only blend toward chord if clearances prevent exact alignment.
+            let candidates: &[(f32, f32, f32)] = &[
+                (0.0, h1, h2),
+                (0.0, 0.34, 0.34),
+                (0.0, 0.28, 0.28),
+                (0.0, 0.41, 0.41),
+                (0.0, 0.23, 0.23),
+                (0.0, 0.18, 0.18),
+                (0.28, 0.32, 0.32),
+                (0.55, 0.32, 0.32),
+                (0.80, 0.33, 0.33),
+                (1.0, 1.0 / 3.0, 1.0 / 3.0),
             ];
 
             let mut chosen: Option<(Vec2, Vec2, Vec<Vec2>)> = None;
-            for &(o1, o2, ct1, ct2) in &candidates {
-                let p1 = pa + dir * (ct1 * len) + perp * (o1 * len);
-                let p2 = pb - dir * (ct2 * len) + perp * (o2 * len);
-                let exit_u = (p1 - pa).normalize_or_zero();
-                let exit_v = (p2 - pb).normalize_or_zero();
+            for &(relax, ct1, ct2) in candidates {
+                let exit_u = aligned_u.lerp(dir, relax).normalize_or_zero();
+                let exit_v = aligned_v.lerp(-dir, relax).normalize_or_zero();
+                let p1 = pa + exit_u * (ct1 * len);
+                let p2 = pb + exit_v * (ct2 * len);
 
                 // Verify tangent separation at both endpoints against all incident edges.
                 let mut angle_ok = true;
@@ -1283,14 +1468,15 @@ impl RoadGraph {
                         let other_dir = if let Some((op1, op2)) = curve_controls[other_idx] {
                             let target = if ou == u { op1 } else { op2 };
                             (target - pa).normalize_or_zero()
+                        } else if ou == u {
+                            desired_dirs[other_idx].0
                         } else {
-                            let other_node = if ou == u { ov } else { ou };
-                            (positions[other_node] - pa).normalize_or_zero()
+                            desired_dirs[other_idx].1
                         };
                         let min_deg = if curve_controls[other_idx].is_some() {
-                            48.0f32
+                            46.0f32
                         } else {
-                            42.0f32
+                            40.0f32
                         };
                         if exit_u.dot(other_dir) > min_deg.to_radians().cos() {
                             angle_ok = false;
@@ -1301,14 +1487,15 @@ impl RoadGraph {
                         let other_dir = if let Some((op1, op2)) = curve_controls[other_idx] {
                             let target = if ou == v { op1 } else { op2 };
                             (target - pb).normalize_or_zero()
+                        } else if ou == v {
+                            desired_dirs[other_idx].0
                         } else {
-                            let other_node = if ou == v { ov } else { ou };
-                            (positions[other_node] - pb).normalize_or_zero()
+                            desired_dirs[other_idx].1
                         };
                         let min_deg = if curve_controls[other_idx].is_some() {
-                            48.0f32
+                            46.0f32
                         } else {
-                            42.0f32
+                            40.0f32
                         };
                         if exit_v.dot(other_dir) > min_deg.to_radians().cos() {
                             angle_ok = false;
@@ -1334,7 +1521,7 @@ impl RoadGraph {
                     }
                     let tan = deriv.normalize();
                     if let Some(pt) = prev_tan {
-                        if pt.dot(tan) < 0.72 {
+                        if pt.dot(tan) < 0.70 {
                             smooth_ok = false;
                             break;
                         }
@@ -2183,4 +2370,51 @@ mod tests {
             assert!(min_radial > island_curb_r + 0.5);
         }
     }
+
+    #[test]
+    fn organic_junctions_align_opposing_roads_cleanly() {
+        let mut t_total = 0usize;
+        let mut t_aligned = 0usize;
+        let mut x4_total = 0usize;
+        let mut x4_aligned = 0usize;
+        let mut d2_total = 0usize;
+        let mut d2_aligned = 0usize;
+
+        for i in 0..30u64 {
+            let g = RoadGraph::new_organic(hash_seed(&format!("junction-seed-{i}")), 1);
+            for node in &g.nodes {
+                let dirs: Vec<Vec2> = node
+                    .outgoing_roads
+                    .iter()
+                    .map(|&rid| g.edges[rid].spline.sample_at_distance(0.5).tangent)
+                    .collect();
+
+                if dirs.len() == 2 {
+                    d2_total += 1;
+                    if dirs[0].dot(dirs[1]) <= -0.94 {
+                        d2_aligned += 1;
+                    }
+                } else if dirs.len() == 3 {
+                    t_total += 1;
+                    let has_straight_pair = (0..3)
+                        .any(|a| ((a + 1)..3).any(|b| dirs[a].dot(dirs[b]) <= -0.94));
+                    if has_straight_pair {
+                        t_aligned += 1;
+                    }
+                } else if dirs.len() == 4 {
+                    x4_total += 1;
+                    let mut sorted = dirs.clone();
+                    sorted.sort_by(|a, b| a.y.atan2(a.x).total_cmp(&b.y.atan2(b.x)));
+                    if sorted[0].dot(sorted[2]) <= -0.94 && sorted[1].dot(sorted[3]) <= -0.94 {
+                        x4_aligned += 1;
+                    }
+                }
+            }
+        }
+
+        assert!(d2_total > 0 && d2_aligned * 10 >= d2_total * 8, "2-way aligned: {d2_aligned}/{d2_total}");
+        assert!(t_total > 0 && t_aligned * 10 >= t_total * 8, "T-junctions aligned: {t_aligned}/{t_total}");
+        assert!(x4_total > 0 && x4_aligned * 10 >= x4_total * 7, "4-way aligned: {x4_aligned}/{x4_total}");
+    }
 }
+
