@@ -20,7 +20,7 @@ use macroquad::miniquad::{
 use macroquad::window::{screen_height, screen_width};
 
 use crate::logistics::{
-    BayActivity, FacilityId, FacilityKind, LogisticsWorld, DRIVEWAY_LANE_OFFSET,
+    BayActivity, FacilityId, FacilityKind, LogisticsFacility, LogisticsWorld, DRIVEWAY_LANE_OFFSET,
 };
 use crate::road_graph::{
     point_segment_dist_sq, DeterministicRng, IntersectionNode, LightPhase, NodeId, RoadGraph,
@@ -1346,11 +1346,23 @@ impl InstancedWorldRenderer {
             }
 
             if graph.is_procedural {
+                let attached_facilities = logistics
+                    .facilities
+                    .iter()
+                    .filter(|f| f.host_node == node.id);
                 match node.rule {
                     TrafficRule::Roundabout { .. } => unreachable!(),
                     TrafficRule::TrafficLight(_) => {
                         for &road_id in &node.incoming_roads {
-                            let p = approach_marker_pos(graph, node, road_id);
+                            let p = approach_marker_pos(graph, logistics, node, road_id);
+                            self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                p,
+                                3.0,
+                                [0.08, 0.10, 0.13, 1.0],
+                            ));
+                        }
+                        for fac in attached_facilities {
+                            let p = driveway_marker_pos(graph, node, fac);
                             self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
                                 p,
                                 3.0,
@@ -1360,7 +1372,20 @@ impl InstancedWorldRenderer {
                     }
                     TrafficRule::StopSign { .. } => {
                         for &road_id in &node.incoming_roads {
-                            let p = approach_marker_pos(graph, node, road_id);
+                            let p = approach_marker_pos(graph, logistics, node, road_id);
+                            self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                p,
+                                2.8,
+                                [0.84, 0.21, 0.22, 1.0],
+                            ));
+                            self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                p,
+                                1.05,
+                                [0.95, 0.96, 0.98, 0.95],
+                            ));
+                        }
+                        for fac in attached_facilities {
+                            let p = driveway_marker_pos(graph, node, fac);
                             self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
                                 p,
                                 2.8,
@@ -1376,7 +1401,15 @@ impl InstancedWorldRenderer {
                     TrafficRule::Yield => {
                         if node_arm_counts[node.id] >= 3 {
                             for &road_id in &node.incoming_roads {
-                                let p = approach_marker_pos(graph, node, road_id);
+                                let p = approach_marker_pos(graph, logistics, node, road_id);
+                                self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
+                                    p,
+                                    1.8,
+                                    [0.86, 0.66, 0.22, 0.78],
+                                ));
+                            }
+                            for fac in attached_facilities {
+                                let p = driveway_marker_pos(graph, node, fac);
                                 self.road_layer.cpu_staging.push(QuadInstance::flat_disc(
                                     p,
                                     1.8,
@@ -1614,22 +1647,11 @@ impl InstancedWorldRenderer {
                     FacilityKind::Source => [0.30, 0.96, 0.58, 0.20],
                     FacilityKind::Destination => [0.98, 0.76, 0.24, 0.20],
                 };
-                let ring_col = match fac.kind {
-                    FacilityKind::Source => [0.30, 0.96, 0.58, 0.88],
-                    FacilityKind::Destination => [0.98, 0.76, 0.24, 0.88],
-                };
                 self.dynamic_layer.cpu_staging.push(QuadInstance::rotated_tile(
                     fac.block_center,
                     Vec2::splat(fac.block_size + 2.5),
                     fac.fwd(),
                     hl_col,
-                    1.0,
-                ));
-                let host = &graph.nodes[fac.host_node];
-                self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
-                    host.position,
-                    host.radius * 2.55,
-                    ring_col,
                     1.0,
                 ));
             }
@@ -1654,7 +1676,18 @@ impl InstancedWorldRenderer {
                         let stop_sample = edge.spline.sample_at_distance(stop_d);
                         let axis = node.axis_for_approach(stop_sample.tangent);
                         let color = phase_color(light.signal_for_axis(axis));
-                        let p = approach_marker_pos(graph, node, road_id);
+                        let p = approach_marker_pos(graph, logistics, node, road_id);
+                        self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
+                            p,
+                            2.05,
+                            color,
+                            0.0,
+                        ));
+                    }
+                    for fac in logistics.facilities.iter().filter(|f| f.host_node == node.id) {
+                        let axis = node.axis_for_approach(-fac.fwd());
+                        let color = phase_color(light.signal_for_axis(axis));
+                        let p = driveway_marker_pos(graph, node, fac);
                         self.dynamic_layer.cpu_staging.push(QuadInstance::disc(
                             p,
                             2.05,
@@ -1865,8 +1898,13 @@ impl InstancedWorldRenderer {
 }
 
 /// Computes a curb-side marker position right beside an incoming road's stop bar,
-/// nudged along the curb if another incident road passes nearby.
-fn approach_marker_pos(graph: &RoadGraph, node: &IntersectionNode, road_id: RoadId) -> Vec2 {
+/// nudged along the curb if another incident road or facility driveway passes nearby.
+fn approach_marker_pos(
+    graph: &RoadGraph,
+    logistics: &LogisticsWorld,
+    node: &IntersectionNode,
+    road_id: RoadId,
+) -> Vec2 {
     let edge = &graph.edges[road_id];
     let stop_d = edge.stop_line_distance(node.radius);
     let stop_sample = edge.spline.sample_at_distance(stop_d);
@@ -1877,12 +1915,57 @@ fn approach_marker_pos(graph: &RoadGraph, node: &IntersectionNode, road_id: Road
             .spline
             .sample_at_distance((stop_d - back_shift).max(4.0));
         let candidate = s.position + s.right * (road_w + 2.0);
-        let clear = node.incoming_roads.iter().all(|&other_id| {
+        let clear_roads = node.incoming_roads.iter().all(|&other_id| {
             if other_id == road_id {
                 return true;
             }
             let oe = &graph.edges[other_id];
-            let p_a = oe.spline.sample_at_distance((oe.length() - node.radius * 2.0).max(0.0)).position;
+            let p_a = oe
+                .spline
+                .sample_at_distance((oe.length() - node.radius * 2.0).max(0.0))
+                .position;
+            let p_b = oe.spline.p3;
+            point_segment_dist_sq(candidate, p_a, p_b) >= (oe.total_width() + 1.3).powi(2)
+        });
+        let clear_driveways = logistics
+            .facilities
+            .iter()
+            .filter(|f| f.host_node == node.id)
+            .all(|f| {
+                point_segment_dist_sq(candidate, node.position, f.gate_center())
+                    >= (DRIVEWAY_LANE_OFFSET * 2.0 + 1.3).powi(2)
+            });
+        if clear_roads && clear_driveways {
+            return candidate;
+        }
+    }
+
+    stop_sample.position + stop_sample.right * (road_w + 1.6)
+}
+
+/// Computes a curb-side marker position right beside an attached facility driveway's outbound stop bar,
+/// nudged along the driveway curb if an incoming road passes nearby.
+fn driveway_marker_pos(
+    graph: &RoadGraph,
+    node: &IntersectionNode,
+    facility: &LogisticsFacility,
+) -> Vec2 {
+    let dw_len = facility.driveway_length();
+    let stop_d = (node.radius + 1.2).min(dw_len - 1.0);
+    let fwd = facility.fwd();
+    let right = facility.right();
+    let max_d = (dw_len - 2.2).max(stop_d);
+    let driveway_half_w = DRIVEWAY_LANE_OFFSET * 2.0;
+
+    for back_shift in [0.0f32, 2.2, 4.4] {
+        let d = (stop_d + back_shift).min(max_d);
+        let candidate = node.position + fwd * d - right * (driveway_half_w + 2.0);
+        let clear = node.incoming_roads.iter().all(|&other_id| {
+            let oe = &graph.edges[other_id];
+            let p_a = oe
+                .spline
+                .sample_at_distance((oe.length() - node.radius * 2.0).max(0.0))
+                .position;
             let p_b = oe.spline.p3;
             point_segment_dist_sq(candidate, p_a, p_b) >= (oe.total_width() + 1.3).powi(2)
         });
@@ -1891,7 +1974,7 @@ fn approach_marker_pos(graph: &RoadGraph, node: &IntersectionNode, road_id: Road
         }
     }
 
-    stop_sample.position + stop_sample.right * (road_w + 1.6)
+    node.position + fwd * stop_d - right * (driveway_half_w + 1.6)
 }
 
 #[inline]
@@ -2246,6 +2329,42 @@ mod tests {
         let (vp_hi, sc_hi) = compute_viewport_and_scissor_px(rect, 1280.0, 800.0, 2560.0, 1600.0);
         assert_eq!(vp_hi, (48, 440, 1200, 1000));
         assert_eq!(sc_hi, (48, 440, 1200, 1000));
+    }
+
+    #[test]
+    fn driveway_and_road_approach_markers_clear_buildings_and_opposite_approaches() {
+        use crate::road_graph::hash_seed;
+
+        for seed_name in ["harbor-7", "cedar-42", "tokyo-99", "river-42"] {
+            let mut graph = RoadGraph::new_organic(hash_seed(seed_name), 1);
+            let logistics = LogisticsWorld::new_farm_and_market(&graph);
+
+            for fac in &logistics.facilities {
+                let host_id = fac.host_node;
+                while !matches!(graph.nodes[host_id].rule, TrafficRule::TrafficLight(_)) {
+                    graph.cycle_intersection_rule(host_id);
+                }
+                let node = &graph.nodes[host_id];
+                let dw_marker = driveway_marker_pos(&graph, node, fac);
+
+                // Driveway marker stays outside the building compound and clear of driveway center.
+                let local = fac.to_local(dw_marker);
+                let half = fac.block_size * 0.5;
+                assert!(
+                    local.x < -half + 0.5,
+                    "Driveway marker entered facility building on {seed_name}: local={local:?}"
+                );
+                assert!(
+                    dw_marker.distance(node.position) > node.radius,
+                    "Driveway marker fell inside intersection on {seed_name}"
+                );
+
+                for &road_id in &node.incoming_roads {
+                    let rm = approach_marker_pos(&graph, &logistics, node, road_id);
+                    assert!(rm.x.is_finite() && rm.y.is_finite());
+                }
+            }
+        }
     }
 }
 

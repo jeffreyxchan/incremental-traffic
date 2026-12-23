@@ -833,22 +833,16 @@ impl LogisticsWorld {
         c == (graph.grid_cols as isize - 2) && r == (graph.grid_rows as isize - 2)
     }
 
-    /// Hit-tests `world_pos` against every Source/Destination facility lot, driveway, AND host node.
+    /// Hit-tests `world_pos` against every Source/Destination building footprint
+    /// (never matching the intersection node in front of the facility).
     pub fn pick_facility(&self, graph: &RoadGraph, world_pos: Vec2) -> Option<FacilityId> {
+        if graph.pick_intersection(world_pos).is_some() {
+            return None;
+        }
         for facility in &self.facilities {
             let half = facility.block_size * 0.5 + 2.0;
             let local = facility.to_local(world_pos);
-            let in_block = local.x.abs() <= half && local.y.abs() <= half;
-            let in_driveway = point_segment_dist_sq(
-                world_pos,
-                facility.host_position,
-                facility.gate_center(),
-            ) <= 6.5f32.powi(2);
-            let host = &graph.nodes[facility.host_node];
-            let in_host_node =
-                world_pos.distance_squared(host.position) <= (host.radius * 1.35).powi(2);
-
-            if in_block || in_driveway || in_host_node {
+            if local.x.abs() <= half && local.y.abs() <= half {
                 return Some(facility.id);
             }
         }
@@ -1374,15 +1368,66 @@ mod tests {
         assert!(world.buy_upgrade(dst, NodeUpgradeKind::CirclePayout, &mut graph));
         assert_eq!(world.payout_per_circle, BASE_CIRCLE_PAYOUT + 5);
 
-        // Picking either the facility pad or its host road node resolves the facility ID.
+        // Picking the facility building resolves the facility ID, while its host road node
+        // and approach driveway remain separate from the building.
         assert_eq!(
             world.pick_facility(&graph, world.source().block_center),
             Some(src)
         );
         assert_eq!(
             world.pick_facility(&graph, graph.nodes[world.destination().host_node].position),
-            Some(dst)
+            None
         );
+    }
+
+    #[test]
+    fn host_intersections_are_separate_from_buildings_and_selectable_across_rules() {
+        for i in 0..40u64 {
+            let seed_name = format!("seed-{i}");
+            let mut graph = RoadGraph::new_organic(hash_seed(&seed_name), 1);
+            let world = LogisticsWorld::new_farm_and_market(&graph);
+
+            for fac in &world.facilities {
+                let host_id = fac.host_node;
+                assert_eq!(world.pick_facility(&graph, fac.block_center), Some(fac.id));
+
+                // Host intersection center and edge remain pickable as an intersection, not a facility.
+                let host_pos = graph.nodes[host_id].position;
+                assert_eq!(world.pick_facility(&graph, host_pos), None);
+                assert_eq!(graph.pick_intersection(host_pos), Some(host_id));
+
+                let rim_pos = host_pos + fac.fwd() * (graph.nodes[host_id].radius * 1.1);
+                assert_eq!(world.pick_facility(&graph, rim_pos), None);
+                assert_eq!(graph.pick_intersection(rim_pos), Some(host_id));
+
+                // Verify that when a 2-road host node becomes a TrafficLight, the driveway
+                // gets its own signal phase distinct from the through-road.
+                if graph.nodes[host_id].incoming_roads.len() == 2 {
+                    let node = &graph.nodes[host_id];
+                    let dw_axis = node.axis_for_approach(-fac.fwd());
+                    for &rid in &node.incoming_roads {
+                        let e = &graph.edges[rid];
+                        let dir = e.spline.sample_at_distance(e.stop_line_distance(node.radius)).tangent;
+                        let road_axis = node.axis_for_approach(dir);
+                        assert_ne!(
+                            dw_axis, road_axis,
+                            "Seed {seed_name} node {host_id}: driveway axis matches 2-way road axis"
+                        );
+                    }
+                }
+
+                // Cycling all rules (including Roundabout expansion) keeps host node independent.
+                for _ in 0..4 {
+                    assert!(graph.cycle_intersection_rule(host_id).is_some());
+                    assert_eq!(world.pick_facility(&graph, host_pos), None);
+                    assert_eq!(graph.pick_intersection(host_pos), Some(host_id));
+                    let expanded_rim =
+                        host_pos + fac.fwd() * (graph.nodes[host_id].radius * 1.1);
+                    assert_eq!(world.pick_facility(&graph, expanded_rim), None);
+                    assert_eq!(graph.pick_intersection(expanded_rim), Some(host_id));
+                }
+            }
+        }
     }
 
     #[test]

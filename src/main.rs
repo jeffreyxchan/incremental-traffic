@@ -68,6 +68,44 @@ fn generate_world(seed_text: &str) -> (RoadGraph, LogisticsWorld, TrafficSimulat
     (graph, logistics, sim)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorldTarget {
+    Intersection(NodeId),
+    Facility(FacilityId),
+}
+
+/// Resolves what world object is under `world_pos`, giving intersections priority over
+/// facility buildings so intersections in front of Source/Destination buildings are never
+/// shadowed by the buildings.
+fn pick_world_target(
+    graph: &RoadGraph,
+    logistics: &LogisticsWorld,
+    world_pos: Vec2,
+) -> Option<WorldTarget> {
+    if let Some(node_id) = graph.pick_intersection(world_pos) {
+        Some(WorldTarget::Intersection(node_id))
+    } else {
+        logistics
+            .pick_facility(graph, world_pos)
+            .map(WorldTarget::Facility)
+    }
+}
+
+/// Cycles the traffic rule on `node_id` and clears stale occupancy claims referencing it.
+fn cycle_intersection_and_clear_claims(
+    graph: &mut RoadGraph,
+    sim: &mut TrafficSimulation,
+    node_id: NodeId,
+) -> Option<road_graph::TrafficRule> {
+    let next_rule = graph.cycle_intersection_rule(node_id)?;
+    for vehicle in &mut sim.vehicles {
+        if vehicle.claimed_node == Some(node_id) {
+            vehicle.claimed_node = None;
+        }
+    }
+    Some(next_rule)
+}
+
 fn window_conf() -> Conf {
     Conf {
         window_title: "Incremental Traffic — Circle Logistics".to_owned(),
@@ -1383,24 +1421,27 @@ async fn main() {
                     let camera = camera_rig.to_camera2d();
                     let mouse_world = camera.screen_to_world(Vec2::from(mouse_position()));
                     if !block_camera_mouse {
-                        hovered_facility = logistics.pick_facility(&graph, mouse_world);
-                        if hovered_facility.is_none() {
-                            hovered_node = graph.pick_intersection(mouse_world);
+                        match pick_world_target(&graph, &logistics, mouse_world) {
+                            Some(WorldTarget::Intersection(node_id)) => {
+                                hovered_node = Some(node_id);
+                            }
+                            Some(WorldTarget::Facility(fid)) => {
+                                hovered_facility = Some(fid);
+                            }
+                            None => {}
                         }
                     }
 
                     if let Some(click_pos) = clicked_world {
-                        if let Some(fid) = logistics.pick_facility(&graph, click_pos) {
-                            camera_rig.cancel_drag();
-                            node_menu.open(fid);
-                        } else if let Some(node_id) = graph.pick_intersection(click_pos) {
-                            if graph.cycle_intersection_rule(node_id).is_some() {
-                                for vehicle in &mut sim.vehicles {
-                                    if vehicle.claimed_node == Some(node_id) {
-                                        vehicle.claimed_node = None;
-                                    }
-                                }
+                        match pick_world_target(&graph, &logistics, click_pos) {
+                            Some(WorldTarget::Intersection(node_id)) => {
+                                cycle_intersection_and_clear_claims(&mut graph, &mut sim, node_id);
                             }
+                            Some(WorldTarget::Facility(fid)) => {
+                                camera_rig.cancel_drag();
+                                node_menu.open(fid);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -1633,5 +1674,77 @@ mod tests {
             auto_loaded.save_summary.as_ref().map(|s| s.seed.as_str()),
             Some("cedar-42")
         );
+    }
+
+    #[test]
+    fn clicking_intersection_in_front_of_buildings_cycles_rule_instead_of_opening_building() {
+        use road_graph::TrafficRule;
+
+        let (mut graph, mut logistics, mut sim) = generate_world(DEFAULT_SEED);
+        let farm_id = logistics.source_id;
+        let market_id = logistics.dest_id;
+        let farm_host = logistics.facilities[farm_id].host_node;
+        let market_host = logistics.facilities[market_id].host_node;
+
+        // Clicking the buildings themselves selects the facilities.
+        assert_eq!(
+            pick_world_target(&graph, &logistics, logistics.facilities[farm_id].block_center),
+            Some(WorldTarget::Facility(farm_id))
+        );
+        assert_eq!(
+            pick_world_target(
+                &graph,
+                &logistics,
+                logistics.facilities[market_id].block_center
+            ),
+            Some(WorldTarget::Facility(market_id))
+        );
+
+        // Clicking the intersections in front of Farm and Market selects the intersections
+        // and cycles them through all 4 intersection types cleanly.
+        for (fid, host_id) in [(farm_id, farm_host), (market_id, market_host)] {
+            let host_pos = graph.nodes[host_id].position;
+            let driveway_side_rim =
+                host_pos + logistics.facilities[fid].fwd() * (graph.nodes[host_id].radius * 1.1);
+
+            assert_eq!(
+                pick_world_target(&graph, &logistics, host_pos),
+                Some(WorldTarget::Intersection(host_id))
+            );
+            assert_eq!(
+                pick_world_target(&graph, &logistics, driveway_side_rim),
+                Some(WorldTarget::Intersection(host_id))
+            );
+
+            sim.vehicles[0].claimed_node = Some(host_id);
+            let mut seen_labels = Vec::new();
+            for _ in 0..4 {
+                let next_rule =
+                    cycle_intersection_and_clear_claims(&mut graph, &mut sim, host_id).unwrap();
+                seen_labels.push(next_rule.label());
+                assert_eq!(sim.vehicles[0].claimed_node, None);
+                assert_eq!(
+                    pick_world_target(&graph, &logistics, host_pos),
+                    Some(WorldTarget::Intersection(host_id))
+                );
+            }
+            for expected in ["Yield", "4-Way Stop", "Traffic Light", "Roundabout"] {
+                assert!(
+                    seen_labels.contains(&expected),
+                    "Expected cycling host node #{host_id} to visit {expected}, got {seen_labels:?}"
+                );
+            }
+
+            // Leave host intersection as a TrafficLight and verify simulation still runs cleanly.
+            while !matches!(graph.nodes[host_id].rule, TrafficRule::TrafficLight(_)) {
+                cycle_intersection_and_clear_claims(&mut graph, &mut sim, host_id).unwrap();
+            }
+        }
+
+        // Advance simulation with signalized host intersections and verify truck completes deliveries.
+        for _ in 0..(120 * 60) {
+            sim.update(&mut graph, &mut logistics, FIXED_DT);
+        }
+        assert!(logistics.destination().total_delivered > 0);
     }
 }
